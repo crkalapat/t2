@@ -1,0 +1,17 @@
+# KiCad: lock files, backups, autosaves, caches
+*.lck
+~*.lck
+*-backups/
+_autosave-*
+\#auto_saved_files\#
+*.bak
+fp-info-cache
+
+# Per-user UI state (open layers, zoom, window layout)
+*.kicad_prl
+
+# JLCPCB plugin: parts database (can be gigabytes)
+pcb/jlcpcb/
+
+# macOS
+.DS_Store
