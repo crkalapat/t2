@@ -7,7 +7,7 @@
 	(lib_symbols)
 	(sheet
 		(at 29.21 27.94)
-		(size 102.87 66.04)
+		(size 50.8 29.21)
 		(exclude_from_sim no)
 		(in_bom yes)
 		(on_board yes)
@@ -33,7 +33,7 @@
 			)
 		)
 		(property "Sheetfile" "power_in.kicad_sch"
-			(at 29.21 94.5646 0)
+			(at 29.21 57.7346 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -47,6 +47,98 @@
 			(project "T2"
 				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
 					(page "2")
+				)
+			)
+		)
+	)
+	(sheet
+		(at 92.71 27.94)
+		(size 52.07 29.21)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "ac7397cf-49f5-4789-b715-6652b63938a8")
+		(property "Sheetname" "Rails"
+			(at 92.71 27.2284 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "rails.kicad_sch"
+			(at 92.71 57.7346 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
+					(page "3")
+				)
+			)
+		)
+	)
+	(sheet
+		(at 157.48 27.94)
+		(size 57.15 29.21)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "e5283a5c-938b-4628-9419-9461884ef220")
+		(property "Sheetname" "ESP32"
+			(at 157.48 27.2284 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "esp32.kicad_sch"
+			(at 157.48 57.7346 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
+					(page "4")
 				)
 			)
 		)

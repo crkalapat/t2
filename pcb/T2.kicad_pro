@@ -648,7 +648,7 @@
         "uuid": "ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
       }
     ],
-    "used_designators": "#FLG1-3,C1-3,#PWR1-14,U1-2,R1-3,USBC1",
+    "used_designators": "SW1,L1-2,#FLG1-5,U1-4,TP1-3,#PWR1-32,#PWR37-40,C1-8,R1-5,R7,USBC1",
     "variants": []
   },
   "sheets": [
@@ -659,6 +659,14 @@
     [
       "7eb0e5c2-05ec-4385-b7c6-da0abc269374",
       "Power_In"
+    ],
+    [
+      "ac7397cf-49f5-4789-b715-6652b63938a8",
+      "Rails"
+    ],
+    [
+      "e5283a5c-938b-4628-9419-9461884ef220",
+      "ESP32"
     ]
   ],
   "text_variables": {},
