@@ -648,7 +648,7 @@
         "uuid": "ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
       }
     ],
-    "used_designators": "SW1,L1-2,#FLG1-5,U1-4,TP1-3,#PWR1-32,#PWR37-40,C1-8,R1-5,R7,USBC1",
+    "used_designators": "SW1,LED1,L1-2,#FLG1-5,U1-4,U6-8,TP1-3,#PWR1-32,#PWR37-70,C1-8,C12-28,R1-5,R7,USBC1",
     "variants": []
   },
   "sheets": [
@@ -667,6 +667,10 @@
     [
       "e5283a5c-938b-4628-9419-9461884ef220",
       "ESP32"
+    ],
+    [
+      "8cb2238b-65da-42cf-9415-9ffc6b4afcf0",
+      "Audio_In"
     ]
   ],
   "text_variables": {},

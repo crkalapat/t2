@@ -52,6 +52,52 @@
 		)
 	)
 	(sheet
+		(at 29.21 66.04)
+		(size 50.8 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "8cb2238b-65da-42cf-9415-9ffc6b4afcf0")
+		(property "Sheetname" "Audio_In"
+			(at 29.21 65.3284 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "audio_in.kicad_sch"
+			(at 29.21 97.1046 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
+					(page "5")
+				)
+			)
+		)
+	)
+	(sheet
 		(at 92.71 27.94)
 		(size 52.07 29.21)
 		(exclude_from_sim no)
