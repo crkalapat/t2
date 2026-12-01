@@ -1,8 +1,21 @@
 # T2 Journal
 
-### 11/30/2026: Start!
+### 11/30/2026: More Schematic Wiring
 
-_To be honest, the date really should be 11/29/2026, since I did most of the work then, but I'm up at 12:55 AM right now on 11/30/2026 writing this sooo..._
+_Once again, the date technically should be 12/1/2026, but I did most of the work 11/30/2026, even though I'm up at 12:15 AM right now. At this point, I'm probably just going to date entries based off of when most of the work was done so you don't have to see these disclaimers._
+
+It's late, and I want to sleep, so I'll keep this short. Today with the help of Claude I basically worked on Sheets 2-3 of the larger schematic, which had 3V3 rail wiring and ESP32 module wiring. I also used Claude to find component candidates for the schematic, which I verified were in stock at JLCPCB, and added them into the schematic as well. Right now, the audio input schematic is a work in progress. Should be done by tomorrow.
+
+Shout out Claude for spotting all my schematic errors so far and telling me how to fix them.
+
+**Total time spent: 3.5h**
+
+![ESP32 schematic wiring](assets/t2_schem_3.png)
+![Power rail schematic wiring](assets/t2_schem_2.png)
+
+### 11/29/2026: Start!
+
+_The date technically should be 11/30/2026, since I'm up at 12:55 AM right now on 11/30/2026 writing this and finished my work on 11/30, but most of the work was from 11/29. Oh well._
 
 Hi! I'm back again, journaling and building what I'm currently calling T2 (Tesseract 2). The name could (probably will) change, but I can't think of anything better right now, so we are just gonna roll with it. Honestly I probably should have updated the old Tesseract journal by now (I built it, but never described any of the build process in that JOURNAL.md), but rather than do that, I'm starting something new here with T2.
 
