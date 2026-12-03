@@ -15,3 +15,11 @@ pcb/jlcpcb/
 
 # macOS
 .DS_Store
+
+# Markdown files from working with Claude
+HANDOFF_LOG.md
+OPEN_QUESTIONS.md
+T2_SCHEMATIC_HANDOFF.md
+
+# Tools that Claude used
+tools/

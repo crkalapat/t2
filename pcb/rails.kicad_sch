@@ -4,6 +4,12 @@
 	(generator_version "10.0")
 	(uuid "88ee9ce1-4034-48fd-9ab3-2499fd9a9031")
 	(paper "A4")
+	(title_block
+		(title "T2")
+		(date "2026-12-03")
+		(rev "v2.0 EVT")
+		(company "Tesseract / Charlie Kalapati")
+	)
 	(lib_symbols
 		(symbol "Device:C"
 			(pin_numbers
@@ -1869,6 +1875,17 @@
 				)
 			)
 		)
+		(property "LCSC" "C79313"
+			(at 115.57 74.93 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
 		(property "Description" ""
 			(at 115.57 74.93 0)
 			(hide yes)
@@ -2127,7 +2144,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Capacitor_SMD:C_0402_1005Metric"
 			(at 138.7348 96.52 0)
 			(hide yes)
 			(show_name no)
@@ -2139,6 +2156,17 @@
 			)
 		)
 		(property "Datasheet" ""
+			(at 139.7 100.33 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C52923"
 			(at 139.7 100.33 0)
 			(hide yes)
 			(show_name no)
@@ -2288,7 +2316,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Capacitor_SMD:C_0603_1608Metric"
 			(at 133.0452 85.09 0)
 			(hide yes)
 			(show_name no)
@@ -2300,6 +2328,17 @@
 			)
 		)
 		(property "Datasheet" ""
+			(at 132.08 81.28 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C19702"
 			(at 132.08 81.28 0)
 			(hide yes)
 			(show_name no)
@@ -2449,7 +2488,7 @@
 				(justify left)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Capacitor_SMD:C_0603_1608Metric"
 			(at 70.8152 85.09 0)
 			(hide yes)
 			(show_name no)
@@ -2461,6 +2500,17 @@
 			)
 		)
 		(property "Datasheet" ""
+			(at 69.85 81.28 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C19702"
 			(at 69.85 81.28 0)
 			(hide yes)
 			(show_name no)
@@ -2688,7 +2738,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Capacitor_SMD:C_0603_1608Metric"
 			(at 80.3148 77.47 0)
 			(hide yes)
 			(show_name no)
@@ -2700,6 +2750,17 @@
 			)
 		)
 		(property "Datasheet" ""
+			(at 81.28 81.28 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C19702"
 			(at 81.28 81.28 0)
 			(hide yes)
 			(show_name no)
@@ -3634,7 +3695,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Resistor_SMD:R_0402_1005Metric"
 			(at 140.208 63.5 90)
 			(hide yes)
 			(show_name no)
@@ -3646,6 +3707,17 @@
 			)
 		)
 		(property "Datasheet" ""
+			(at 138.43 63.5 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C25768"
 			(at 138.43 63.5 0)
 			(hide yes)
 			(show_name no)
@@ -3716,7 +3788,7 @@
 				(justify right)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Capacitor_SMD:C_0402_1005Metric"
 			(at 95.5548 96.52 0)
 			(hide yes)
 			(show_name no)
@@ -3728,6 +3800,17 @@
 			)
 		)
 		(property "Datasheet" ""
+			(at 96.52 100.33 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C52923"
 			(at 96.52 100.33 0)
 			(hide yes)
 			(show_name no)
@@ -3874,7 +3957,7 @@
 				)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "T2:IND-SMD_L3.0-W3.0"
 			(at 96.52 77.47 0)
 			(hide yes)
 			(show_name no)
@@ -3886,6 +3969,17 @@
 			)
 		)
 		(property "Datasheet" ""
+			(at 96.52 77.47 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C354563"
 			(at 96.52 77.47 0)
 			(hide yes)
 			(show_name no)
@@ -3965,7 +4059,7 @@
 				)
 			)
 		)
-		(property "Footprint" ""
+		(property "Footprint" "Resistor_SMD:R_0402_1005Metric"
 			(at 115.57 61.468 90)
 			(hide yes)
 			(show_name no)
@@ -3977,6 +4071,17 @@
 			)
 		)
 		(property "Datasheet" ""
+			(at 115.57 59.69 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C25741"
 			(at 115.57 59.69 0)
 			(hide yes)
 			(show_name no)
@@ -4058,6 +4163,17 @@
 		)
 		(property "Datasheet" "https://www.lcsc.com/datasheet/C23380874.pdf"
 			(at 115.57 119.38 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C23380874"
+			(at 115.57 106.68 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)

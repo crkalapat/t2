@@ -4,6 +4,12 @@
 	(generator_version "10.0")
 	(uuid "ff0fe9b1-9deb-4dc1-badb-a55cf46710e4")
 	(paper "A4")
+	(title_block
+		(title "T2")
+		(date "2026-12-03")
+		(rev "v2.0 EVT")
+		(company "Tesseract / Charlie Kalapati")
+	)
 	(lib_symbols)
 	(sheet
 		(at 29.21 27.94)
@@ -34,6 +40,17 @@
 		)
 		(property "Sheetfile" "power_in.kicad_sch"
 			(at 29.21 57.7346 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(property "Description" "USB-C, ESD, SY6280 → +5V, CC sense"
+			(at 29.21 60.325 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -89,10 +106,78 @@
 				(justify left top)
 			)
 		)
+		(property "Description" "ES7210, 2× top-port mics, hardware mute latch"
+			(at 29.21 99.695 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
 		(instances
 			(project "T2"
 				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
 					(page "5")
+				)
+			)
+		)
+	)
+	(sheet
+		(at 92.71 66.04)
+		(size 52.07 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "9e42692c-6909-49c2-a79e-1f1490198aad")
+		(property "Sheetname" "Audio_Out"
+			(at 92.71 65.3284 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "audio_out.kicad_sch"
+			(at 92.71 97.1046 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(property "Description" "ES8311, NS4150B amp, speaker, echo ref"
+			(at 92.71 99.695 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
+					(page "6")
 				)
 			)
 		)
@@ -126,6 +211,17 @@
 		)
 		(property "Sheetfile" "rails.kicad_sch"
 			(at 92.71 57.7346 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(property "Description" "SY8088 → +3V3, LP5907 → +3.3VA"
+			(at 92.71 60.325 0)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -181,10 +277,135 @@
 				(justify left top)
 			)
 		)
+		(property "Description" "ESP32-S3-WROOM-1 N16R8, boot, UART pads"
+			(at 157.48 60.325 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
 		(instances
 			(project "T2"
 				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
 					(page "4")
+				)
+			)
+		)
+	)
+	(sheet
+		(at 157.48 66.04)
+		(size 57.15 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "b9c88652-0b55-4161-8525-9b5882cefc9b")
+		(property "Sheetname" "LEDs"
+			(at 157.48 65.3284 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "leds.kicad_sch"
+			(at 157.48 97.0846 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(property "Description" "74AHCT1G125 + 12× SK6812MINI-012"
+			(at 157.48 99.695 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
+					(page "7")
+				)
+			)
+		)
+	)
+	(sheet
+		(at 29.21 109.22)
+		(size 50.8 30.48)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "7aed5438-9d64-42a9-a40e-f7b1f604da62")
+		(property "Sheetname" "Controls"
+			(at 29.21 108.508 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "controls.kicad_sch"
+			(at 29.21 140.265 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(property "Description" "Buttons, test points, I2C pads"
+			(at 29.21 142.875 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4"
+					(page "8")
 				)
 			)
 		)
