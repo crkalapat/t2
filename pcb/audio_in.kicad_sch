@@ -3188,16 +3188,6 @@
 	)
 	(wire
 		(pts
-			(xy 182.88 85.09) (xy 182.88 80.01)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "0337eea2-0164-41a5-b7ec-a2509ba07698")
-	)
-	(wire
-		(pts
 			(xy 57.15 69.85) (xy 68.58 69.85)
 		)
 		(stroke
@@ -3218,16 +3208,6 @@
 	)
 	(wire
 		(pts
-			(xy 182.88 80.01) (xy 142.24 80.01)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "06bc3b43-1ce7-4a0b-99dc-16989377b716")
-	)
-	(wire
-		(pts
 			(xy 168.91 49.53) (xy 168.91 52.07)
 		)
 		(stroke
@@ -3235,16 +3215,6 @@
 			(type default)
 		)
 		(uuid "06db75f3-9d4c-4e43-877b-ed1962fb8b48")
-	)
-	(wire
-		(pts
-			(xy 68.58 85.09) (xy 96.52 85.09)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "06f94503-b702-434d-aa55-c26c236382d6")
 	)
 	(wire
 		(pts
@@ -3345,16 +3315,6 @@
 			(type default)
 		)
 		(uuid "12214f79-3771-41fd-a199-1e55a36f84a6")
-	)
-	(wire
-		(pts
-			(xy 81.28 87.63) (xy 96.52 87.63)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "147003de-39ce-417b-9143-4ffff1484a35")
 	)
 	(wire
 		(pts
@@ -3485,16 +3445,6 @@
 			(type default)
 		)
 		(uuid "2bfbdb44-2864-4680-93ce-b66bf12f47e4")
-	)
-	(wire
-		(pts
-			(xy 170.18 82.55) (xy 170.18 87.63)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "2ccbb6ce-f296-4688-85c9-2d533c73efdd")
 	)
 	(wire
 		(pts
@@ -4048,16 +3998,6 @@
 	)
 	(wire
 		(pts
-			(xy 142.24 82.55) (xy 170.18 82.55)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "a5ad38ef-e5f4-4405-9c10-5339656dff2e")
-	)
-	(wire
-		(pts
 			(xy 86.36 67.31) (xy 86.36 69.85)
 		)
 		(stroke
@@ -4125,16 +4065,6 @@
 			(type default)
 		)
 		(uuid "b83d4252-e412-4573-a6cc-501fa6c031ba")
-	)
-	(wire
-		(pts
-			(xy 68.58 87.63) (xy 68.58 85.09)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "b9d4c15a-4a04-4236-bf6a-c8fe709be7c4")
 	)
 	(wire
 		(pts
@@ -4540,30 +4470,6 @@
 			)
 		)
 	)
-	(global_label "MIC_VDD"
-		(shape input)
-		(at 123.19 105.41 0)
-		(fields_autoplaced yes)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left)
-		)
-		(uuid "04f21ad5-c9d5-456c-a382-8a53e345cd39")
-		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 134.0976 105.41 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-				(justify left)
-			)
-		)
-	)
 	(global_label "I2S_LRCK"
 		(shape input)
 		(at 50.8 85.09 180)
@@ -4609,30 +4515,6 @@
 					(size 1.27 1.27)
 				)
 				(justify right)
-			)
-		)
-	)
-	(global_label "MIC_VDD"
-		(shape input)
-		(at 219.71 105.41 0)
-		(fields_autoplaced yes)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left)
-		)
-		(uuid "3ecd39d5-1993-48a1-99ac-7e825a106dda")
-		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 230.6176 105.41 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-				(justify left)
 			)
 		)
 	)
@@ -14767,5 +14649,819 @@
 				)
 			)
 		)
+	)
+	(label "MIC1_VDD"
+		(at 123.19 105.41 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "966008e3-46a9-4ae0-a50d-2587d580a03a")
+	)
+	(label "MIC2_VDD"
+		(at 219.71 105.41 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "ff1328ea-eea4-4f57-b193-8bd5042130cc")
+	)
+	(text "Mic supply filters (330R + 1u at each mic, keeps mute fast)"
+		(exclude_from_sim no)
+		(at 236.22 134.62 0)
+		(effects
+			(font
+				(size 1.5 1.5)
+				(bold yes)
+			)
+			(justify left bottom)
+		)
+		(uuid "77a5cf79-9b58-4f42-8d70-be45d2d92556")
+	)
+	(symbol
+		(lib_id "Device:R")
+		(at 238.76 152.4 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "9810e6a4-90cc-43fc-8a7c-a0e072bb2413")
+		(property "Reference" "R33"
+			(at 241.3 151.13 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "330"
+			(at 241.3 153.67 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Resistor_SMD:R_0402_1005Metric"
+			(at 238.76 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 238.76 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 238.76 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C25104"
+			(at 238.76 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "2642aa44-480d-44b4-8183-51e7a75392d8")
+		)
+		(pin "2"
+			(uuid "ceff5702-f2d6-4ce2-a403-05fa46d0c3fb")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/8cb2238b-65da-42cf-9415-9ffc6b4afcf0"
+					(reference "R33")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 238.76 148.59) (xy 238.76 146.05)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "81e5ffa5-e790-45eb-8717-80e4fe7cd9b7")
+	)
+	(global_label "MIC_VDD"
+		(shape passive)
+		(at 238.76 146.05 90)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "c0316189-a528-4a3d-b584-481c1916f1af")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 238.76 146.05 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 238.76 156.21) (xy 238.76 158.75)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "a32ad8a5-77fd-4512-9879-a42d6a1c1ed5")
+	)
+	(label "MIC1_VDD"
+		(at 238.76 158.75 270)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "43bf2f65-bdd3-4817-93af-994d606dc68d")
+	)
+	(symbol
+		(lib_id "Device:C")
+		(at 251.46 152.4 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "d51bc237-831e-4338-970d-47fa0a31e69a")
+		(property "Reference" "C84"
+			(at 254 151.13 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "1u"
+			(at 254 153.67 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Capacitor_SMD:C_0402_1005Metric"
+			(at 251.46 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 251.46 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 251.46 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C52923"
+			(at 251.46 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "8a938ce3-a206-4c8c-a1f2-43baf890d541")
+		)
+		(pin "2"
+			(uuid "76874f2e-2ab9-4a07-91de-bbdd8d19a924")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/8cb2238b-65da-42cf-9415-9ffc6b4afcf0"
+					(reference "C84")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 251.46 148.59) (xy 251.46 146.05)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "341fe306-c5f8-4d9e-85ef-cd563937dcf1")
+	)
+	(label "MIC1_VDD"
+		(at 251.46 146.05 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "99cb32bd-f5e0-4668-a743-12324456fbdc")
+	)
+	(wire
+		(pts
+			(xy 251.46 156.21) (xy 251.46 158.75)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "6e2e37bf-82b7-4e06-848a-7f10d85fcb02")
+	)
+	(symbol
+		(lib_id "power:GND")
+		(at 251.46 158.75 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "f966eadf-f678-4371-a9f3-5fd54a440c2c")
+		(property "Reference" "#PWR399"
+			(at 251.46 158.75 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "GND"
+			(at 251.46 163.83 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 251.46 158.75 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 251.46 158.75 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 251.46 158.75 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "f99b5710-9bb5-4ba7-ab91-2e8b02a4d3c7")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/8cb2238b-65da-42cf-9415-9ffc6b4afcf0"
+					(reference "#PWR399")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Device:R")
+		(at 264.16 152.4 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "8d3448b6-72c1-4ecc-8a00-3d6ac7abee15")
+		(property "Reference" "R34"
+			(at 266.7 151.13 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "330"
+			(at 266.7 153.67 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Resistor_SMD:R_0402_1005Metric"
+			(at 264.16 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 264.16 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 264.16 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C25104"
+			(at 264.16 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "8c7f5e09-edc3-48b2-985d-bd3f75d11a6a")
+		)
+		(pin "2"
+			(uuid "79760c91-472d-45fa-b0f8-46d1712ada77")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/8cb2238b-65da-42cf-9415-9ffc6b4afcf0"
+					(reference "R34")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 264.16 148.59) (xy 264.16 146.05)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "234200cd-7f25-47f9-b05f-af7f32695701")
+	)
+	(global_label "MIC_VDD"
+		(shape passive)
+		(at 264.16 146.05 90)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "0fbf10c3-91b3-41a3-8bdb-f0bd3e403c51")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 264.16 146.05 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 264.16 156.21) (xy 264.16 158.75)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "8d4e2535-d346-43eb-ae75-c78959c0d0b3")
+	)
+	(label "MIC2_VDD"
+		(at 264.16 158.75 270)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "6169886c-c0b6-4a83-8779-390049c20c1c")
+	)
+	(symbol
+		(lib_id "Device:C")
+		(at 276.86 152.4 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "1928f7c3-02e8-43b9-83d8-3bbb2303ee2e")
+		(property "Reference" "C85"
+			(at 279.4 151.13 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "1u"
+			(at 279.4 153.67 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Capacitor_SMD:C_0402_1005Metric"
+			(at 276.86 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 276.86 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 276.86 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C52923"
+			(at 276.86 152.4 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "991d902f-3ba3-4202-bdba-5e9b4ee52832")
+		)
+		(pin "2"
+			(uuid "c65d3590-25ab-40fb-9fd9-53e4081be21b")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/8cb2238b-65da-42cf-9415-9ffc6b4afcf0"
+					(reference "C85")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 276.86 148.59) (xy 276.86 146.05)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "9bfb9215-b62a-4449-b95e-6ea7b93c3b0e")
+	)
+	(label "MIC2_VDD"
+		(at 276.86 146.05 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "01db50d9-37e4-4c60-b2f0-26aeedfafb00")
+	)
+	(wire
+		(pts
+			(xy 276.86 156.21) (xy 276.86 158.75)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "a946affa-64f1-4055-b7f3-c9747cca2cef")
+	)
+	(symbol
+		(lib_id "power:GND")
+		(at 276.86 158.75 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "847579f9-0ee7-4046-8d1d-d17ce63b26f1")
+		(property "Reference" "#PWR400"
+			(at 276.86 158.75 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "GND"
+			(at 276.86 163.83 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 276.86 158.75 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 276.86 158.75 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 276.86 158.75 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "ae172a6a-5a8d-4e6c-8775-08ab14cb6193")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/8cb2238b-65da-42cf-9415-9ffc6b4afcf0"
+					(reference "#PWR400")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(label "MICR_N"
+		(at 96.52 85.09 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "ab0ae094-bd73-4171-925b-6924da46173e")
+	)
+	(label "MICR_P"
+		(at 96.52 87.63 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "d62b79f5-dc0a-4f2f-8133-a25955f3ba98")
+	)
+	(label "MICL_P"
+		(at 142.24 82.55 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "0e7e313c-c0b6-4cf4-9306-d2a859da2fc4")
+	)
+	(label "MICL_N"
+		(at 142.24 80.01 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "637e7155-c8e4-4c80-b4eb-47d0b16e51b1")
+	)
+	(label "MICL_N"
+		(at 68.58 87.63 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "69ecc028-9cf5-4d90-80a1-0c2abce12bac")
+	)
+	(label "MICL_P"
+		(at 81.28 87.63 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "ca9ddab2-c4f2-43aa-a4e9-0efdb13c7f32")
+	)
+	(label "MICR_P"
+		(at 170.18 87.63 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "dbd16f89-e08a-49f9-8780-769fc34e0e96")
+	)
+	(label "MICR_N"
+		(at 182.88 85.09 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "24c18cee-6693-439f-b434-8deb96d5fd6e")
+	)
+	(text "Routing swap: left mic -> ch2, right mic -> ch1 (see HANDOFF_LOG)"
+		(exclude_from_sim no)
+		(at 101.6 50.8 0)
+		(effects
+			(font
+				(size 1.5 1.5)
+				(bold yes)
+			)
+			(justify left bottom)
+		)
+		(uuid "099c9594-eefc-4e04-8b29-2acf498664f7")
 	)
 )

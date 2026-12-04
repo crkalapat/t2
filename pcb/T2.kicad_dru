@@ -1,0 +1,8 @@
+(version 1)
+# JLCPCB 4-layer can do 0.09 mm; the EasyEDA USB-C footprint has pads closer than the board default.
+(rule "USB-C fine pitch"
+	(condition "A.memberOfFootprint('USBC1') && B.memberOfFootprint('USBC1')")
+	(constraint clearance (min 0.09mm)))
+(rule "USB-C locating pegs"
+	(condition "A.memberOfFootprint('USBC1')")
+	(constraint annular_width (min 0mm)))

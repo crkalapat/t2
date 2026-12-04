@@ -1956,10 +1956,6 @@
 		(uuid "027f8aca-bae5-4140-836b-cdb3f1056193")
 	)
 	(no_connect
-		(at 144.78 91.44)
-		(uuid "1eeba2c7-f335-4c20-85b6-74d315a7dda8")
-	)
-	(no_connect
 		(at 161.29 125.73)
 		(uuid "445028ad-76f6-416f-b221-dc821850dacd")
 	)
@@ -2002,10 +1998,6 @@
 	(no_connect
 		(at 153.67 125.73)
 		(uuid "f9b44f40-1873-4ab8-9cbb-edc3f346f0ee")
-	)
-	(no_connect
-		(at 144.78 93.98)
-		(uuid "fdbd6783-b283-483f-b54a-bd9c618a14d3")
 	)
 	(wire
 		(pts
@@ -2171,30 +2163,6 @@
 			)
 		)
 	)
-	(global_label "I2S_MCLK"
-		(shape input)
-		(at 187.96 83.82 0)
-		(fields_autoplaced yes)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify left)
-		)
-		(uuid "0f382920-450c-47b2-9588-e2ec70f5f066")
-		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 199.9561 83.82 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-				(justify left)
-			)
-		)
-	)
 	(global_label "I2S_DIN"
 		(shape input)
 		(at 144.78 99.06 180)
@@ -2232,30 +2200,6 @@
 		(uuid "4a403cf4-b8a3-494c-9709-f338e5ac3c5c")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
 			(at 156.21 135.9723 90)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-				(justify right)
-			)
-		)
-	)
-	(global_label "I2S_LRCK"
-		(shape input)
-		(at 181.61 125.73 270)
-		(fields_autoplaced yes)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right)
-		)
-		(uuid "4b4eafb4-911c-43b2-9a14-82362b9169c8")
-		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 181.61 137.5447 90)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -2387,30 +2331,6 @@
 			)
 		)
 	)
-	(global_label "I2S_BCLK"
-		(shape input)
-		(at 144.78 101.6 180)
-		(fields_autoplaced yes)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right)
-		)
-		(uuid "6d0fd773-6863-433c-857c-747cd2560b73")
-		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 132.9653 101.6 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-				(justify right)
-			)
-		)
-	)
 	(global_label "UART_RX"
 		(shape input)
 		(at 119.38 105.41 180)
@@ -2424,30 +2344,6 @@
 		(uuid "7550e8fa-84e9-4e54-8dd7-eb1f8691d4d8")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
 			(at 108.291 105.41 0)
-			(hide yes)
-			(show_name no)
-			(do_not_autoplace no)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-				(justify right)
-			)
-		)
-	)
-	(global_label "I2S_DOUT"
-		(shape input)
-		(at 144.78 96.52 180)
-		(fields_autoplaced yes)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right)
-		)
-		(uuid "8727b810-4a6c-4fc8-84f5-7cf747b1bd3c")
-		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 132.9048 96.52 0)
 			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
@@ -4065,7 +3961,7 @@
 				)
 			)
 		)
-		(property "Value" "ESP32-S3-WROOM-1"
+		(property "Value" "ESP32-S3-WROOM-1U-N16R8"
 			(at 166.37 50.8 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -4075,7 +3971,7 @@
 				)
 			)
 		)
-		(property "Footprint" "T2:WIRELM-SMD_ESP32-S3-WROOM-1"
+		(property "Footprint" "T2:WIRELM-SMD_ESP32-S3-WROOM-1U"
 			(at 166.37 133.35 0)
 			(hide yes)
 			(show_name no)
@@ -4097,7 +3993,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C2913202"
+		(property "LCSC" "C3013946"
 			(at 166.37 90.17 0)
 			(hide yes)
 			(show_name no)
@@ -4141,7 +4037,7 @@
 				)
 			)
 		)
-		(property "LCSC Part" "C2913202"
+		(property "LCSC Part" "C3013946"
 			(at 166.37 143.51 0)
 			(hide yes)
 			(show_name no)
@@ -4551,6 +4447,662 @@
 					(size 1.27 1.27)
 				)
 				(justify left)
+			)
+		)
+	)
+	(text "U5 = WROOM-1U (U.FL). Plug in a 2.4 GHz antenna with gain <= the one in FCC grant 2AC7Z-ESPS3WROOM1U."
+		(exclude_from_sim no)
+		(at 101.6 50.8 0)
+		(effects
+			(font
+				(size 1.5 1.5)
+				(bold yes)
+			)
+			(justify left bottom)
+		)
+		(uuid "f7937116-840f-43a6-bda9-82dcc7b1d939")
+	)
+	(no_connect
+		(at 187.96 83.82)
+		(uuid "46814a71-7187-4cbb-a829-da6f8fb4e72d")
+	)
+	(no_connect
+		(at 181.61 125.73)
+		(uuid "fd568643-9e97-4a0a-9459-ffa0f659112b")
+	)
+	(label "I2S_MCLK_ESP"
+		(at 144.78 91.44 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "0087a40f-3328-4cf7-830b-5c277039f799")
+	)
+	(label "I2S_LRCK_ESP"
+		(at 144.78 93.98 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "45377d8d-853f-4988-a42b-2b46a4f09bfb")
+	)
+	(label "I2S_DOUT_ESP"
+		(at 144.78 96.52 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "c8b9aabb-2985-4b5f-896a-e0cc844d4c78")
+	)
+	(label "I2S_BCLK_ESP"
+		(at 144.78 101.6 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "956cd7cc-f81e-4997-987c-0777e60b7cc3")
+	)
+	(text "I2S series termination - place R29-R32 at U5"
+		(exclude_from_sim no)
+		(at 96.52 144.78 0)
+		(effects
+			(font
+				(size 1.5 1.5)
+				(bold yes)
+			)
+			(justify left bottom)
+		)
+		(uuid "abd89a6a-b4c8-4004-b140-665193a22ee5")
+	)
+	(symbol
+		(lib_id "Device:R")
+		(at 101.6 157.48 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "11313035-7a04-4d44-ad7e-7fb4fa0bbdf7")
+		(property "Reference" "R29"
+			(at 104.14 156.21 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "22"
+			(at 104.14 158.75 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Resistor_SMD:R_0402_1005Metric"
+			(at 101.6 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 101.6 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 101.6 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C25092"
+			(at 101.6 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "a6cd6589-0b59-48ef-8582-3d1d9342ab0c")
+		)
+		(pin "2"
+			(uuid "646318b3-6435-4bfd-885d-2a2742fa9764")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/e5283a5c-938b-4628-9419-9461884ef220"
+					(reference "R29")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 101.6 153.67) (xy 101.6 151.13)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "cdb3fec8-6d8d-495f-9bdc-5348f4a2896e")
+	)
+	(label "I2S_MCLK_ESP"
+		(at 101.6 151.13 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "e5826e68-fb08-4ea9-863c-087ce9f6bd24")
+	)
+	(wire
+		(pts
+			(xy 101.6 161.29) (xy 101.6 163.83)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "f9f18aeb-75a1-47bd-ae91-2beca693a1a9")
+	)
+	(global_label "I2S_MCLK"
+		(shape input)
+		(at 101.6 163.83 270)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "44f9a457-8e74-48e3-abfd-389d58ee00ac")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 101.6 163.83 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify right)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Device:R")
+		(at 119.38 157.48 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "018777a8-17a7-4f8d-a790-31e48702551d")
+		(property "Reference" "R30"
+			(at 121.92 156.21 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "22"
+			(at 121.92 158.75 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Resistor_SMD:R_0402_1005Metric"
+			(at 119.38 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 119.38 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 119.38 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C25092"
+			(at 119.38 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "6ff3b187-9d53-4e9d-82cf-823bc9a506ba")
+		)
+		(pin "2"
+			(uuid "772ce6f5-343f-4b49-87c0-267ce826b833")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/e5283a5c-938b-4628-9419-9461884ef220"
+					(reference "R30")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 119.38 153.67) (xy 119.38 151.13)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "296854bd-2108-4974-bafc-cfd57bf04320")
+	)
+	(label "I2S_LRCK_ESP"
+		(at 119.38 151.13 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "bfe54010-8073-4474-aff4-945ebc8abca9")
+	)
+	(wire
+		(pts
+			(xy 119.38 161.29) (xy 119.38 163.83)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "7f3d1a3d-5d5d-4690-aaf2-164f78f279bc")
+	)
+	(global_label "I2S_LRCK"
+		(shape input)
+		(at 119.38 163.83 270)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "4583a59c-77f1-43b8-9f14-95ba489c195c")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 119.38 163.83 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify right)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Device:R")
+		(at 137.16 157.48 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "e035c323-b3e4-4c67-b896-14aa801b85c7")
+		(property "Reference" "R31"
+			(at 139.7 156.21 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "22"
+			(at 139.7 158.75 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Resistor_SMD:R_0402_1005Metric"
+			(at 137.16 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 137.16 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 137.16 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C25092"
+			(at 137.16 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "760de29e-1183-4d21-bd15-c46fcdb31d14")
+		)
+		(pin "2"
+			(uuid "b9fc88b1-5b1c-4d0a-bc3b-713682b06a51")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/e5283a5c-938b-4628-9419-9461884ef220"
+					(reference "R31")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 137.16 153.67) (xy 137.16 151.13)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "0b01b546-d227-4a57-b811-505d192cf157")
+	)
+	(label "I2S_BCLK_ESP"
+		(at 137.16 151.13 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "9bc8db19-9cdc-4771-8293-c4e94585e550")
+	)
+	(wire
+		(pts
+			(xy 137.16 161.29) (xy 137.16 163.83)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "f7b1b676-668f-4d33-a21d-d759cd4d5bfe")
+	)
+	(global_label "I2S_BCLK"
+		(shape input)
+		(at 137.16 163.83 270)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "d9403605-12f2-425a-9044-4c4dec70aaa7")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 137.16 163.83 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify right)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Device:R")
+		(at 154.94 157.48 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "06cf84a3-e7d7-409d-b3d2-496c1e4b135e")
+		(property "Reference" "R32"
+			(at 157.48 156.21 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "22"
+			(at 157.48 158.75 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" "Resistor_SMD:R_0402_1005Metric"
+			(at 154.94 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 154.94 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 154.94 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "LCSC" "C25092"
+			(at 154.94 157.48 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "bb59e074-ae06-40db-9cb7-a8613a111f79")
+		)
+		(pin "2"
+			(uuid "cd9f920f-2b68-44ec-bc1c-3dcbc5261b63")
+		)
+		(instances
+			(project "T2"
+				(path "/ff0fe9b1-9deb-4dc1-badb-a55cf46710e4/e5283a5c-938b-4628-9419-9461884ef220"
+					(reference "R32")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(wire
+		(pts
+			(xy 154.94 153.67) (xy 154.94 151.13)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "d0d6c82a-55b7-4aae-819f-203f5adf3c4a")
+	)
+	(label "I2S_DOUT_ESP"
+		(at 154.94 151.13 90)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "1a44ccac-531e-4fb8-a158-1a5a12740ddd")
+	)
+	(wire
+		(pts
+			(xy 154.94 161.29) (xy 154.94 163.83)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "d8acbdd2-7edb-4b6b-8fbd-f927c7f21085")
+	)
+	(global_label "I2S_DOUT"
+		(shape input)
+		(at 154.94 163.83 270)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "b0fc648d-85dc-4d0e-be19-e110ea4bfe63")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 154.94 163.83 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify right)
 			)
 		)
 	)
