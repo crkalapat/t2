@@ -2180,7 +2180,7 @@
 				)
 			)
 		)
-		(property "Value" "NS4150"
+		(property "Value" "PAM8302AASCR"
 			(at 82.55 77.47 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -2201,7 +2201,7 @@
 				)
 			)
 		)
-		(property "Datasheet" "https://lcsc.com/product-detail/Audio-Power-OpAmps_Shenzhen-Nsiway-Tech-NS4150_C189961.html"
+		(property "Datasheet" "https://www.diodes.com/assets/Datasheets/PAM8302A.pdf"
 			(at 82.55 100.33 0)
 			(hide yes)
 			(show_name no)
@@ -2212,7 +2212,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C189961"
+		(property "LCSC" "C113367"
 			(at 82.55 86.36 0)
 			(hide yes)
 			(show_name no)
@@ -2234,7 +2234,7 @@
 				)
 			)
 		)
-		(property "Manufacturer" "Nsiway(纳芯威)"
+		(property "Manufacturer" "Diodes Incorporated"
 			(at 82.55 102.87 0)
 			(hide yes)
 			(show_name no)
@@ -2245,7 +2245,7 @@
 				)
 			)
 		)
-		(property "MPN" "NS4150B"
+		(property "MPN" "PAM8302AASCR"
 			(at 82.55 105.41 0)
 			(hide yes)
 			(show_name no)
@@ -2256,7 +2256,7 @@
 				)
 			)
 		)
-		(property "LCSC Part" "C189961"
+		(property "LCSC Part" "C113367"
 			(at 82.55 107.95 0)
 			(hide yes)
 			(show_name no)
@@ -4867,10 +4867,10 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
-		(dnp no)
+		(dnp yes)
 		(uuid "6c8886ca-6040-43c7-9c21-7d9c8333493d")
 		(property "Reference" "C58"
 			(at 119.38 119.38 0)
@@ -5348,7 +5348,7 @@
 				(justify left)
 			)
 		)
-		(property "Value" "10u"
+		(property "Value" "22u"
 			(at 149.86 121.92 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -5392,7 +5392,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C19702"
+		(property "LCSC" "C86295"
 			(at 147.32 120.65 0)
 			(hide yes)
 			(show_name no)
@@ -5614,7 +5614,7 @@
 				(justify left)
 			)
 		)
-		(property "Value" "10u"
+		(property "Value" "22u"
 			(at 165.1 121.92 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -5658,7 +5658,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C19702"
+		(property "LCSC" "C86295"
 			(at 162.56 120.65 0)
 			(hide yes)
 			(show_name no)
@@ -6689,7 +6689,7 @@
 				)
 			)
 		)
-		(property "Value" "1u"
+		(property "Value" "0"
 			(at 38.1 144.78 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -6732,7 +6732,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C52923"
+		(property "LCSC" "C17168"
 			(at 38.1 142.24 0)
 			(hide yes)
 			(show_name no)
@@ -6819,7 +6819,7 @@
 				)
 			)
 		)
-		(property "Value" "1u"
+		(property "Value" "0"
 			(at 88.9 144.78 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -6862,7 +6862,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C52923"
+		(property "LCSC" "C17168"
 			(at 88.9 142.24 0)
 			(hide yes)
 			(show_name no)
@@ -6949,7 +6949,7 @@
 				)
 			)
 		)
-		(property "Value" "0"
+		(property "Value" "4.7k"
 			(at 139.7 144.78 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -6992,7 +6992,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C17168"
+		(property "LCSC" "C25900"
 			(at 139.7 142.24 0)
 			(hide yes)
 			(show_name no)
@@ -7093,7 +7093,7 @@
 				)
 			)
 		)
-		(property "Value" "0"
+		(property "Value" "4.7k"
 			(at 190.5 144.78 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7136,7 +7136,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C17168"
+		(property "LCSC" "C25900"
 			(at 190.5 142.24 0)
 			(hide yes)
 			(show_name no)
@@ -7497,7 +7497,7 @@
 				)
 			)
 		)
-		(property "Value" "150k"
+		(property "Value" "100k"
 			(at 139.7 160.02 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7540,7 +7540,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C25755"
+		(property "LCSC" "C25741"
 			(at 139.7 157.48 0)
 			(hide yes)
 			(show_name no)
@@ -7627,7 +7627,7 @@
 				)
 			)
 		)
-		(property "Value" "150k"
+		(property "Value" "100k"
 			(at 190.5 160.02 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -7670,7 +7670,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C25755"
+		(property "LCSC" "C25741"
 			(at 190.5 157.48 0)
 			(hide yes)
 			(show_name no)
@@ -8146,7 +8146,7 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
 		(dnp yes)
@@ -8345,7 +8345,7 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
 		(dnp yes)
@@ -8544,7 +8544,7 @@
 		(unit 1)
 		(body_style 1)
 		(exclude_from_sim no)
-		(in_bom yes)
+		(in_bom no)
 		(on_board yes)
 		(in_pos_files yes)
 		(dnp yes)
@@ -8887,7 +8887,7 @@
 		(in_bom yes)
 		(on_board yes)
 		(in_pos_files yes)
-		(dnp yes)
+		(dnp no)
 		(uuid "8cd4e825-82d9-45c6-a537-5a839e233297")
 		(property "Reference" "R35"
 			(at 243.84 119.38 0)

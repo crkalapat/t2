@@ -31,4 +31,9 @@
 	(fp_line (start -1.48 -1.88) (end 1.47 -1.88) (layer F.CrtYd) (width 0.05))
 	(fp_line (start 1.47 -1.88) (end 1.47 1.88) (layer F.CrtYd) (width 0.05))
 	(fp_line (start 1.47 1.88) (end -1.48 1.88) (layer F.CrtYd) (width 0.05))
+	(model "lib/T2.3dshapes/LGA-4_L3.8-W3.0-H1.25_MSM381AKT003.wrl"
+		(offset (xyz 0.000 0.000 0.000))
+		(scale (xyz 1 1 1))
+		(rotate (xyz 0 0 0))
+	)
 )

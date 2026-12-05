@@ -5309,7 +5309,7 @@
 				(justify right)
 			)
 		)
-		(property "Value" "10k"
+		(property "Value" "100k"
 			(at 99.06 146.0499 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -5342,7 +5342,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C25744"
+		(property "LCSC" "C25741"
 			(at 96.52 144.78 0)
 			(hide yes)
 			(show_name no)
@@ -9940,7 +9940,7 @@
 				)
 			)
 		)
-		(property "Value" "4.7k"
+		(property "Value" "2.2k"
 			(at 72.39 50.8 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -9972,7 +9972,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C25900"
+		(property "LCSC" "C25879"
 			(at 72.39 54.61 0)
 			(hide yes)
 			(show_name no)
@@ -14012,7 +14012,7 @@
 				)
 			)
 		)
-		(property "Value" "4.7k"
+		(property "Value" "2.2k"
 			(at 53.34 53.34 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -14044,7 +14044,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C25900"
+		(property "LCSC" "C25879"
 			(at 53.34 57.15 0)
 			(hide yes)
 			(show_name no)

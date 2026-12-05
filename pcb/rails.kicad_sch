@@ -2133,7 +2133,7 @@
 				(justify right)
 			)
 		)
-		(property "Value" "1u"
+		(property "Value" "4.7u"
 			(at 143.51 101.5999 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -2166,7 +2166,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C52923"
+		(property "LCSC" "C23733"
 			(at 139.7 100.33 0)
 			(hide yes)
 			(show_name no)
@@ -2305,7 +2305,7 @@
 				(justify left)
 			)
 		)
-		(property "Value" "10u"
+		(property "Value" "22u"
 			(at 135.89 82.5499 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -2338,7 +2338,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C19702"
+		(property "LCSC" "C86295"
 			(at 132.08 81.28 0)
 			(hide yes)
 			(show_name no)
@@ -3777,7 +3777,7 @@
 				(justify right)
 			)
 		)
-		(property "Value" "1u"
+		(property "Value" "4.7u"
 			(at 100.33 101.5999 0)
 			(show_name no)
 			(do_not_autoplace no)
@@ -3810,7 +3810,7 @@
 				)
 			)
 		)
-		(property "LCSC" "C52923"
+		(property "LCSC" "C23733"
 			(at 96.52 100.33 0)
 			(hide yes)
 			(show_name no)
