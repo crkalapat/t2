@@ -1,0 +1,135 @@
+# T2 USB protocol
+
+How T2 talks to a computer over USB-C, and how Franklin Core uses that link. The firmware
+(`firmware/main/t2_cli.c`, `t2_usb_link.c`), Core (`core/franklin/usb_bridge.py`,
+`discover.py`, `setup_ui.py`) and Junto's setup wizard (`packages/hub/src/device/` in the
+Junto repo) all depend on this, so change them together.
+
+Status: written against firmware 0.1.0. Not yet tested on a real v2.0 board.
+
+## Overview
+
+T2 uses the ESP32-S3's built-in USB Serial/JTAG port (VID `0x303A`, PID `0x1001`). It shows
+up as a serial port with no driver needed on macOS, Linux or Windows 10+. The port has two
+modes:
+
+- **Mode A, the console** (default): a text command line. Humans use it for bring-up
+  (`idf.py monitor`), and programs use its `t2cfg` commands to read and change settings.
+- **Mode B, USB Link**: binary frames carrying the same messages and audio as the Wi-Fi
+  link to Core, so T2 can use the computer it's plugged into instead of Wi-Fi.
+
+## Mode A: `t2cfg` commands
+
+Each command answers with one line starting `@T2 ` followed by JSON. Lines without that
+prefix are log output and can be ignored. A command line can be at most 1024 characters.
+
+| Command | Reply |
+| --- | --- |
+| `t2cfg get` | Device state: `device`, `firmware`, `name`, `wifi_ssid`, `wifi_connected`, `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
+| `t2cfg scan` | Nearby 2.4 GHz networks: `{"networks":[{"ssid":"…","rssi":-54,"auth":true}, …]}` (up to 16, duplicates removed) |
+| `t2cfg set <json>` | `{"ok":true}`, or `{"ok":false,"error":"invalid_json"\|"nvs"}` |
+| `usb_link` | `{"usb_link":true}`, then switches to Mode B |
+
+`t2cfg set` accepts any of `wifi_ssid`, `wifi_pass`, `core_url`, `core_token`, `mode`
+(`duplex`/`classic`) and `volume` (0–100). Settings are saved to flash immediately.
+Giving `wifi_ssid` or `wifi_pass` reconnects Wi-Fi; changing `core_url` or `core_token`
+reconnects to Core.
+
+A malformed command gets `{"error":"…"}`. The console also has human-only commands such
+as `status`, `leds`, `vol`, `tone` and `wifi setup`; run `help` for the list.
+
+## Mode B: USB Link
+
+After printing `@T2 {"usb_link":true}`, T2 turns off its log output (so logs can't corrupt
+frames), sends a `hello`, and from then on speaks only in frames:
+
+```
+0xA5 0x5A | type | len lo | len hi | payload (0–4096 bytes) | CRC-8
+```
+
+- **Length** is 16-bit little-endian, at most 4096.
+- **CRC-8** uses polynomial `0x07` (SMBus), initial value 0, over type, both length bytes
+  and the payload. A frame with a bad CRC is dropped, and the reader looks for the next
+  `0xA5 0x5A`.
+
+| Type | Meaning |
+| --- | --- |
+| `0x01` JSON | One UTF-8 JSON message, the same messages as the Wi-Fi link (below) |
+| `0x02` Audio | Raw 16 kHz mono 16-bit little-endian PCM, both directions. T2 sends at most 1024 bytes per frame. |
+| `0x03` Heartbeat | Empty. The computer sends one every second, and T2 echoes it. |
+| `0x04` Close | Empty. Ends Mode B. |
+
+T2 leaves Mode B when it gets a Close frame, or when it has received nothing for 4.5
+seconds (for example, it was unplugged or Core quit). It then turns its logs back on,
+prints `@T2 {"usb_link":false}`, and goes back to Mode A.
+
+### Which link T2 uses
+
+T2's Wi-Fi connection to Core stays up the whole time. While Mode B is active, everything
+T2 sends goes over USB instead, and the device counts as connected to Core. When Mode B
+ends, T2 goes back to sending over Wi-Fi if that connection is up.
+
+### Messages
+
+Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
+
+- **T2 to Core:** `hello`, `wake`, `barge_in`, `vad`, `stop`, `mute`, `volume`,
+  `read_held`, `wifi_scan_result`, `config_saved`
+- **Core to T2:** `state`, `live`, `task`, `audio_stop`, `wake_reject`, `sound`,
+  `set_volume`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `stream_ctrl`,
+  `wifi_scan`, `config_update`
+
+`wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
+port is in Mode B. `config_update` takes the same fields as `t2cfg set` except `volume`
+(use `set_volume`), and T2 answers with `config_saved` before applying a Wi-Fi or Core
+change, since that change may drop the link it came in on.
+
+## What Core does when T2 is plugged in
+
+Core watches for T2 by default (`--no-usb` turns this off, `--usb-port` pins a port). About
+every 1.2 seconds it looks for Espressif serial ports. For each new one it:
+
+1. Sends `t2cfg get` to confirm the device is running T2 firmware.
+2. Looks for an AI agent on this computer (below).
+3. Sends `usb_link`, then runs the session over USB exactly like a Wi-Fi connection,
+   sending a heartbeat every second.
+
+T2 then talks to this computer's Core and agent until it's unplugged. Voice still goes
+through the cloud model Core is set up with (GPT-Live or Gemini Live, or the classic
+speech-to-text path through OpenRouter), so T2 needs the computer to be online. USB only
+replaces the device's Wi-Fi hop.
+
+### Agent discovery
+
+Core checks these at the same time and keeps every one that answers, in this order of
+preference. The first is used unless one is pinned through the setup API.
+
+1. **Override:** `~/.config/t2/agent.json`, or the `T2_LOCAL_AGENT_URL` environment variable
+   (with optional `T2_LOCAL_AGENT_KEY`, `_MODEL`, `_NAME`).
+2. **Hermes:** `http://127.0.0.1:<port>/v1`, with the port from `API_SERVER_PORT` in
+   `~/.hermes/.env` (default 8642) and the key from `API_SERVER_KEY` there, or the
+   `HERMES_API_KEY` environment variable.
+3. **Any OpenAI-compatible server** on port 8000 or 3000.
+4. **LM Studio** on port 1234, if it has a model loaded (uses the first).
+5. **Ollama** on port 11434, if it has a model (uses the first).
+6. **Fallback:** the `[agent]` section of `config.toml`.
+
+A server counts as found if `GET /v1/models` answers. Failing that, a `GET /health` on the
+server's root also counts. Discovery runs again every time T2 is plugged in, so an agent
+started after Core is picked up on the next plug-in.
+
+## Setup API
+
+With USB enabled, Core also serves a setup page and JSON API on `http://127.0.0.1:8791`
+(`--ui-port`, 0 turns it off). Junto's setup wizard uses this API when Core is running,
+because Core then owns the serial port; otherwise Junto talks to T2 directly with `t2cfg`.
+
+| Endpoint | Does |
+| --- | --- |
+| `GET /` | The setup page |
+| `GET /api/status` | USB port, device info, link, discovered agents, the agent in use and the voice provider |
+| `GET /api/agents` | Runs discovery again and lists the results |
+| `POST /api/agents/select` | Pins an agent by id, or `auto` |
+| `POST /api/provider` | Switches the voice provider (`openai_live` or `gemini_live`) |
+| `GET /api/device/scan` | Wi-Fi scan from the plugged-in T2 (503 if none is attached) |
+| `POST /api/device/config` | Sends `wifi_ssid`, `wifi_pass`, `core_url`, `core_token` and `mode` to T2 (503 if none is attached) |
