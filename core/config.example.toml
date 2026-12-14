@@ -1,0 +1,78 @@
+# Franklin Core configuration for T2
+# Copy to config.toml and put API keys in .env (see .env.example).
+
+[server]
+host = "0.0.0.0"
+port = 8790
+token_env = "T2_CORE_TOKEN"          # optional shared bearer token; empty = LAN open
+
+[assistant]
+name = "Franklin"
+location = "College Station, Texas"  # used for instant Open-Meteo weather & local time context
+units = "imperial"                   # "imperial" (F, mph) or "metric" (C, km/h)
+extra_instructions = ""
+
+[voice]
+# "duplex": full-duplex realtime conversation using [duplex].provider (falls back to classic on error)
+# "classic": turn-based STT -> local skills / direct Agent -> streamed TTS
+mode = "duplex"
+
+[duplex]
+# Plug-and-play duplex model provider:
+#   "openai_live" -> OpenAI GPT-Live (gpt-live-1.1)
+#   "gemini_live" -> Google Gemini Live (BidiGenerateContent)
+provider = "openai_live"
+linger_s = 7.0                       # close billed duplex session after this many seconds of quiet
+standby_s = 25.0                     # free follow-up window on T2 (just talk to reopen with context)
+max_session_s = 600.0
+context_minutes = 10.0
+
+[duplex.openai_live]
+api_key_env = "OPENAI_API_KEY"
+url = "wss://api.openai.com/v1/live/sessions"
+model = "gpt-live-1.1"
+voice = "vesper"                     # meridian, stone, vesper, ripple, cinder, beacon, marin, gleam, ...
+ack_delay_ms = 400
+
+[duplex.gemini_live]
+api_key_env = "GEMINI_API_KEY"
+model = "gemini-2.5-flash-native-audio-preview-09-2025"
+voice = "Puck"                       # Puck, Charon, Kore, Fenrir, Aoede
+
+# Direct agent backend: practically everything outside small instant skills
+# (weather, timers, alarms, reminders, volume, time) routes straight here.
+[agent]
+name = "Hermes"
+url = "http://127.0.0.1:8642/v1"     # Hermes API server or any OpenAI-compatible /v1/chat/completions
+api_key_env = "HERMES_API_KEY"
+model = "hermes-agent"
+session_key = "t2"
+reasoning_effort = "low"
+timeout_s = 600.0
+spoken_progress_s = 10.0
+
+# Classic turn-based fallback (OpenRouter STT + TTS)
+[classic]
+api_key_env = "OPENROUTER_API_KEY"
+stt_model = "openai/whisper-large-v3-turbo"
+stt_provider_order = ["groq"]
+tts_model = "microsoft/mai-voice-2.1-flash"
+tts_voice = "en-US-Grant:MAI-Voice-2.1-Flash"
+tts_sample_rate = 24000
+end_silence_s = 0.85
+
+# Stage-2 Wake Word Confirmation (runs v1's Nov 24 franklin.onnx + Sherpa KWS + Silero VAD
+# on T2's 1.4 s preroll in ~20 ms, filtering TV/podcast/noise false wakes before billing!)
+[wake]
+stage2_enabled = true
+models_dir = "models"
+oww_model = "franklin.onnx"
+oww_threshold = 0.60
+barge_in_threshold = 0.45            # lower threshold when interrupting Franklin mid-sentence
+oww_frames = 2
+sherpa_threshold = 0.30
+sherpa_boost = 0.50
+keyword_variants = ["Franken", "Franklyn", "Frankin#0.45"]
+speech_min_ms = 120
+save_clips_dir = ""                  # e.g. "~/t2-wake-clips" to harvest real T2 mic clips for training
+

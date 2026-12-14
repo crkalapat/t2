@@ -1,0 +1,93 @@
+"""Pluggable full-duplex realtime voice provider interface.
+
+Allows T2 / Franklin Core to swap between OpenAI GPT-Live, Google Gemini Live,
+or any future bidirectional speech-to-speech model with zero firmware changes.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import AsyncIterator
+
+
+@dataclass
+class SessionContext:
+    assistant_name: str
+    agent_name: str
+    now_str: str
+    location: str = ""
+    units: str = "imperial"
+    extra_instructions: str = ""
+    follow_up: bool = False
+    history: list[tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class DuplexEvent:
+    """Uniform event emitted by any DuplexProvider -> Franklin Core."""
+    kind: str                       # ready | audio | transcript | delegate | tool_call | interrupted | usage | error | closed
+    audio_pcm16: bytes = b""        # Always 16 kHz mono signed 16-bit PCM
+    role: str = ""                  # "user" | "assistant"
+    text: str = ""
+    call_id: str = ""
+    tool_name: str = ""             # For native tool-calling models (Gemini Live)
+    tool_args: dict = field(default_factory=dict)
+    usage_s: float | None = None
+    fatal: bool = False
+    reason: str = ""
+
+
+def build_system_instructions(ctx: SessionContext) -> str:
+    loc = f" The user is in {ctx.location}." if ctx.location else ""
+    units = f" Use {ctx.units} units." if ctx.units else ""
+    extra = f"\n{ctx.extra_instructions}" if ctx.extra_instructions else ""
+    return (
+        f"You are {ctx.assistant_name}, the voice of T2: a compact, screenless voice puck on the user's desk. "
+        f"It is {ctx.now_str}.{loc}{units}\n\n"
+        "Personality: friendly, quick, sharp, a little dry. Natural spoken tone—never robotic, never sycophantic. "
+        "Keep answers concise (usually 1-2 sentences, plain speech, no markdown or raw links). "
+        "Do not ask unnecessary follow-up questions; silence after an answer is completely fine. "
+        "Never produce backchannel interjections while the user is talking. Stop immediately when interrupted.\n\n"
+        f"Routing policy: Handle small talk and quick general knowledge yourself. "
+        f"Use local device tools for timers, alarms, reminders, weather, volume, quiet mode, and night mode. "
+        f"For practically everything else—personal tasks, calendar, email, files, research, web lookups, coding, "
+        f"multi-step actions, or anything about the user—route straight to {ctx.agent_name} right away. "
+        "Never claim a delegated action succeeded until the backend result confirms it. "
+        "Before anything irreversible, ask one short yes/no confirmation question first."
+        f"{extra}"
+    ).strip()
+
+
+class DuplexProvider(ABC):
+    """Abstract full-duplex speech-to-speech provider."""
+
+    name: str = "base"
+
+    @abstractmethod
+    async def connect(self, ctx: SessionContext) -> None:
+        """Open the upstream realtime WebSocket and start the session."""
+
+    @abstractmethod
+    async def send_audio(self, pcm16_16k: bytes) -> None:
+        """Stream 16 kHz mono PCM16 microphone audio upstream."""
+
+    @abstractmethod
+    async def interrupt(self) -> None:
+        """Notify upstream that the user barged in / cut off playback."""
+
+    @abstractmethod
+    async def send_progress(self, call_id: str, text: str) -> None:
+        """Pass silent background progress context to the model while an agent runs."""
+
+    @abstractmethod
+    async def send_tool_result(self, call_id: str, tool_name: str, result_text: str) -> None:
+        """Deliver a completed local skill or backend agent result to be spoken naturally."""
+
+    @abstractmethod
+    async def close(self, reason: str = "client_close") -> None:
+        """Cleanly terminate the billed realtime session."""
+
+    @abstractmethod
+    def events(self) -> AsyncIterator[DuplexEvent]:
+        """Async iterator yielding uniform DuplexEvent objects until closed."""

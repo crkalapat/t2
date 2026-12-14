@@ -1,0 +1,209 @@
+"""Configuration loader for Franklin Core (TOML + .env)."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+def _env(name: str) -> str:
+    return os.environ.get(name, "").strip() if name else ""
+
+
+@dataclass
+class OpenAILiveCfg:
+    api_key_env: str = "OPENAI_API_KEY"
+    url: str = "wss://api.openai.com/v1/live/sessions"
+    model: str = "gpt-live-1.1"
+    voice: str = "vesper"
+    ack_delay_ms: int = 400
+
+    @property
+    def api_key(self) -> str:
+        return _env(self.api_key_env)
+
+
+@dataclass
+class GeminiLiveCfg:
+    api_key_env: str = "GEMINI_API_KEY"
+    model: str = "gemini-2.5-flash-native-audio-preview-09-2025"
+    voice: str = "Puck"
+
+    @property
+    def api_key(self) -> str:
+        return _env(self.api_key_env)
+
+
+@dataclass
+class DuplexCfg:
+    provider: str = "openai_live"
+    linger_s: float = 7.0
+    standby_s: float = 25.0
+    max_session_s: float = 600.0
+    context_minutes: float = 10.0
+    openai_live: OpenAILiveCfg = field(default_factory=OpenAILiveCfg)
+    gemini_live: GeminiLiveCfg = field(default_factory=GeminiLiveCfg)
+
+
+@dataclass
+class AgentCfg:
+    name: str = "Hermes"
+    url: str = "http://127.0.0.1:8642/v1"
+    api_key_env: str = "HERMES_API_KEY"
+    model: str = "hermes-agent"
+    session_key: str = "t2"
+    reasoning_effort: str = "low"
+    timeout_s: float = 600.0
+    spoken_progress_s: float = 10.0
+
+    @property
+    def api_key(self) -> str:
+        return _env(self.api_key_env)
+
+
+@dataclass
+class ClassicCfg:
+    api_key_env: str = "OPENROUTER_API_KEY"
+    stt_model: str = "openai/whisper-large-v3-turbo"
+    stt_provider_order: list[str] = field(default_factory=lambda: ["groq"])
+    tts_model: str = "microsoft/mai-voice-2.1-flash"
+    tts_voice: str = "en-US-Grant:MAI-Voice-2.1-Flash"
+    tts_sample_rate: int = 24000
+    end_silence_s: float = 0.85
+
+    @property
+    def api_key(self) -> str:
+        return _env(self.api_key_env)
+
+
+@dataclass
+class WakeCfg:
+    stage2_enabled: bool = True
+    models_dir: str = "models"
+    oww_model: str = "franklin.onnx"
+    oww_threshold: float = 0.60
+    barge_in_threshold: float = 0.45
+    oww_frames: int = 2
+    sherpa_threshold: float = 0.30
+    sherpa_boost: float = 0.50
+    keyword_variants: list[str] = field(default_factory=lambda: ["Franken", "Franklyn", "Frankin#0.45"])
+    speech_min_ms: int = 120
+    save_clips_dir: str = ""
+
+
+@dataclass
+class CoreConfig:
+    host: str = "0.0.0.0"
+    port: int = 8790
+    token_env: str = "T2_CORE_TOKEN"
+    name: str = "Franklin"
+    location: str = ""
+    units: str = "imperial"
+    extra_instructions: str = ""
+    voice_mode: str = "duplex"
+    duplex: DuplexCfg = field(default_factory=DuplexCfg)
+    agent: AgentCfg = field(default_factory=AgentCfg)
+    classic: ClassicCfg = field(default_factory=ClassicCfg)
+    wake: WakeCfg = field(default_factory=WakeCfg)
+
+    @property
+    def token(self) -> str:
+        return _env(self.token_env)
+
+
+def load_config(path: str | Path | None = None) -> CoreConfig:
+    cfg_path = Path(path) if path else Path("config.toml")
+    _load_dotenv(cfg_path.parent / ".env")
+    _load_dotenv(Path(".env"))
+
+    data: dict = {}
+    if cfg_path.is_file():
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+
+    srv = data.get("server", {})
+    ast = data.get("assistant", {})
+    vc = data.get("voice", {})
+    dp = data.get("duplex", {})
+    oa = dp.get("openai_live", {})
+    gm = dp.get("gemini_live", {})
+    ag = data.get("agent", {})
+    cl = data.get("classic", {})
+    wk = data.get("wake", {})
+
+    return CoreConfig(
+        host=srv.get("host", "0.0.0.0"),
+        port=int(srv.get("port", 8790)),
+        token_env=srv.get("token_env", "T2_CORE_TOKEN"),
+        name=ast.get("name", "Franklin"),
+        location=ast.get("location", ""),
+        units=ast.get("units", "imperial"),
+        extra_instructions=ast.get("extra_instructions", ""),
+        voice_mode=os.environ.get("VOICE_MODE", vc.get("mode", "duplex")).strip(),
+        duplex=DuplexCfg(
+            provider=os.environ.get("DUPLEX_PROVIDER", dp.get("provider", "openai_live")).strip(),
+            linger_s=float(dp.get("linger_s", 7.0)),
+            standby_s=float(dp.get("standby_s", 25.0)),
+            max_session_s=float(dp.get("max_session_s", 600.0)),
+            context_minutes=float(dp.get("context_minutes", 10.0)),
+            openai_live=OpenAILiveCfg(
+                api_key_env=oa.get("api_key_env", "OPENAI_API_KEY"),
+                url=oa.get("url", "wss://api.openai.com/v1/live/sessions"),
+                model=oa.get("model", "gpt-live-1.1"),
+                voice=oa.get("voice", "vesper"),
+                ack_delay_ms=int(oa.get("ack_delay_ms", 400)),
+            ),
+            gemini_live=GeminiLiveCfg(
+                api_key_env=gm.get("api_key_env", "GEMINI_API_KEY"),
+                model=gm.get("model", "gemini-2.5-flash-native-audio-preview-09-2025"),
+                voice=gm.get("voice", "Puck"),
+            ),
+        ),
+        agent=AgentCfg(
+            name=ag.get("name", "Hermes"),
+            url=ag.get("url", "http://127.0.0.1:8642/v1"),
+            api_key_env=ag.get("api_key_env", "HERMES_API_KEY"),
+            model=ag.get("model", "hermes-agent"),
+            session_key=ag.get("session_key", "t2"),
+            reasoning_effort=ag.get("reasoning_effort", "low"),
+            timeout_s=float(ag.get("timeout_s", 600.0)),
+            spoken_progress_s=float(ag.get("spoken_progress_s", 10.0)),
+        ),
+        classic=ClassicCfg(
+            api_key_env=cl.get("api_key_env", "OPENROUTER_API_KEY"),
+            stt_model=cl.get("stt_model", "openai/whisper-large-v3-turbo"),
+            stt_provider_order=list(cl.get("stt_provider_order", ["groq"])),
+            tts_model=cl.get("tts_model", "microsoft/mai-voice-2.1-flash"),
+            tts_voice=cl.get("tts_voice", "en-US-Grant:MAI-Voice-2.1-Flash"),
+            tts_sample_rate=int(cl.get("tts_sample_rate", 24000)),
+            end_silence_s=float(cl.get("end_silence_s", 0.85)),
+        ),
+        wake=WakeCfg(
+            stage2_enabled=bool(wk.get("stage2_enabled", True)),
+            models_dir=wk.get("models_dir", "models"),
+            oww_model=wk.get("oww_model", "franklin.onnx"),
+            oww_threshold=float(wk.get("oww_threshold", 0.60)),
+            barge_in_threshold=float(wk.get("barge_in_threshold", 0.45)),
+            oww_frames=int(wk.get("oww_frames", 2)),
+            sherpa_threshold=float(wk.get("sherpa_threshold", 0.30)),
+            sherpa_boost=float(wk.get("sherpa_boost", 0.50)),
+            keyword_variants=list(wk.get("keyword_variants", ["Franken", "Franklyn", "Frankin#0.45"])),
+            speech_min_ms=int(wk.get("speech_min_ms", 120)),
+            save_clips_dir=wk.get("save_clips_dir", ""),
+        ),
+    )

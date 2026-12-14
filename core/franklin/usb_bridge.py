@@ -1,0 +1,339 @@
+"""Automatic USB-C plug-in bridge for T2 (implements USB_SETUP_SPEC.md).
+
+Watches for an ESP32-S3 USB-Serial/JTAG port (VID 0x303A, PID 0x1001). When T2
+is plugged into this PC:
+  1. Probes device status via `t2cfg get`
+  2. Automatically discovers the best local AI agent on this PC (e.g. Hermes)
+  3. Enters framed binary USB Link mode (`usb_link`)
+  4. Runs a full T2DeviceSession directly over USB-C (16 kHz PCM + JSON)
+     routed straight to the PC's agent — zero Wi-Fi or manual config needed!
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import struct
+import threading
+import time
+from typing import Any
+
+import serial
+from serial.tools import list_ports
+
+from .agent import AgentClient
+from .config import CoreConfig
+from .discover import DiscoveredAgent, discover_local_agents
+from .server import T2DeviceSession
+from .wake_confirm import WakeConfirmer
+
+log = logging.getLogger("franklin.usb")
+
+USB_SYNC = b"\xA5\x5A"
+USB_TYPE_JSON = 0x01
+USB_TYPE_AUDIO = 0x02
+USB_TYPE_HEARTBEAT = 0x03
+USB_TYPE_CLOSE = 0x04
+
+ESPRESSIF_VID = 0x303A
+ESP32S3_JTAG_PID = 0x1001
+
+
+def crc8_smbus(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if (crc & 0x80) else (crc << 1) & 0xFF
+    return crc
+
+
+def encode_usb_frame(frame_type: int, payload: bytes = b"") -> bytes:
+    header = struct.pack("<BH", frame_type, len(payload))
+    crc = crc8_smbus(header + payload)
+    return USB_SYNC + header + payload + bytes([crc])
+
+
+class FrameDecoder:
+    """Incremental parser for Mode B binary USB Link frames."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+
+    def feed(self, chunk: bytes) -> list[tuple[int, bytes]]:
+        self._buf.extend(chunk)
+        frames: list[tuple[int, bytes]] = []
+        while True:
+            idx = self._buf.find(USB_SYNC)
+            if idx < 0:
+                if len(self._buf) > 1:
+                    del self._buf[:-1]
+                break
+            if idx > 0:
+                del self._buf[:idx]
+            if len(self._buf) < 6:
+                break
+            ftype, flen = struct.unpack_from("<BH", self._buf, 2)
+            if flen > 4096:
+                del self._buf[:2]
+                continue
+            total = 2 + 3 + flen + 1
+            if len(self._buf) < total:
+                break
+            body = bytes(self._buf[2 : 5 + flen])
+            got_crc = self._buf[5 + flen]
+            del self._buf[:total]
+            if crc8_smbus(body) == got_crc:
+                frames.append((ftype, body[3:]))
+        return frames
+
+
+def find_t2_serial_ports() -> list[str]:
+    """Return candidate serial device paths for ESP32-S3 USB-Serial/JTAG."""
+    ports: list[str] = []
+    for p in list_ports.comports():
+        if p.vid == ESPRESSIF_VID and (p.pid == ESP32S3_JTAG_PID or p.pid is None):
+            ports.append(p.device)
+        elif p.vid == ESPRESSIF_VID:
+            ports.append(p.device)
+    return ports
+
+
+class UsbLinkTransport:
+    """WebSocket-compatible async transport wrapper around a framed pyserial port."""
+
+    def __init__(self, ser: serial.Serial, loop: asyncio.AbstractEventLoop):
+        self.ser = ser
+        self.loop = loop
+        self.remote_address = (ser.port, 0)
+        self.request = None
+        self._rx_q: asyncio.Queue[str | bytes | None] = asyncio.Queue(maxsize=256)
+        self._tx_lock = threading.Lock()
+        self._closed = False
+        self._decoder = FrameDecoder()
+        self._rx_thread = threading.Thread(target=self._reader_loop, name="t2-usb-rx", daemon=True)
+        self._hb_task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        self._rx_thread.start()
+        self._hb_task = self.loop.create_task(self._heartbeat_loop())
+
+    def _write_raw(self, frame_type: int, payload: bytes) -> None:
+        if self._closed:
+            return
+        pkt = encode_usb_frame(frame_type, payload)
+        with self._tx_lock:
+            try:
+                self.ser.write(pkt)
+            except Exception:
+                self._closed = True
+
+    async def send(self, item: str | bytes) -> None:
+        if self._closed:
+            return
+        if isinstance(item, str):
+            data = item.encode("utf-8")
+            await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_JSON, data)
+        else:
+            # Chunk audio payloads <= 1024 B so framing stays low-latency
+            for i in range(0, len(item), 1024):
+                await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_AUDIO, item[i : i + 1024])
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(1.0)
+                await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_HEARTBEAT, b"")
+        except asyncio.CancelledError:
+            pass
+
+    def _reader_loop(self) -> None:
+        while not self._closed:
+            try:
+                data = self.ser.read(512)
+                if not data:
+                    continue
+                for ftype, payload in self._decoder.feed(data):
+                    if ftype == USB_TYPE_JSON:
+                        txt = payload.decode("utf-8", errors="ignore")
+                        self.loop.call_soon_threadsafe(self._enqueue, txt)
+                    elif ftype == USB_TYPE_AUDIO:
+                        self.loop.call_soon_threadsafe(self._enqueue, payload)
+                    elif ftype == USB_TYPE_CLOSE:
+                        self._closed = True
+                        break
+            except Exception:
+                self._closed = True
+                break
+        self.loop.call_soon_threadsafe(self._enqueue, None)
+
+    def _enqueue(self, item: str | bytes | None) -> None:
+        if self._rx_q.full():
+            try:
+                self._rx_q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        self._rx_q.put_nowait(item)
+
+    async def close(self, *args, **kwargs) -> None:
+        if not self._closed:
+            try:
+                await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_CLOSE, b"")
+            except Exception:
+                pass
+            self._closed = True
+        if self._hb_task:
+            self._hb_task.cancel()
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+        self._enqueue(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str | bytes:
+        item = await self._rx_q.get()
+        if item is None:
+            raise StopAsyncIteration
+        return item
+
+
+def _probe_t2_line_cmd(ser: serial.Serial, cmd: str, timeout_s: float = 2.0) -> dict | None:
+    """Run one Mode A CLI command (`t2cfg get`, `usb_link`, etc.) and parse the `@T2 {...}` line."""
+    ser.reset_input_buffer()
+    ser.write(f"\r\n{cmd}\r\n".encode("ascii"))
+    ser.flush()
+    deadline = time.monotonic() + timeout_s
+    buf = ""
+    while time.monotonic() < deadline:
+        raw = ser.read(256)
+        if not raw:
+            continue
+        buf += raw.decode("utf-8", errors="ignore")
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            line = line.strip()
+            idx = line.find("@T2 ")
+            if idx >= 0:
+                try:
+                    return json.loads(line[idx + 4 :])
+                except json.JSONDecodeError:
+                    pass
+    return None
+
+
+class UsbAutoConnector:
+    """Watches USB ports, auto-discovers this PC's agent, and bridges T2 seamlessly."""
+
+    def __init__(self, cfg: CoreConfig, fixed_port: str = "", wake_confirmer: WakeConfirmer | None = None):
+        self.cfg = cfg
+        self.fixed_port = fixed_port
+        self.wake_confirmer = wake_confirmer
+        self.connected_port: str = ""
+        self.device_info: dict[str, Any] = {}
+        self.discovered_agents: list[DiscoveredAgent] = []
+        self.active_agent: DiscoveredAgent | None = None
+        self.pinned_agent_id: str = "auto"
+        self.active_session: T2DeviceSession | None = None
+        self._stop = asyncio.Event()
+
+    async def refresh_agents(self) -> list[DiscoveredAgent]:
+        self.discovered_agents = await discover_local_agents(fallback_cfg=self.cfg.agent)
+        if self.pinned_agent_id != "auto":
+            match = next((a for a in self.discovered_agents if a.id == self.pinned_agent_id), None)
+            self.active_agent = match or (self.discovered_agents[0] if self.discovered_agents else None)
+        else:
+            self.active_agent = self.discovered_agents[0] if self.discovered_agents else None
+
+        # Hot-swap active session's agent if T2 is currently plugged in!
+        if self.active_session is not None and self.active_agent is not None:
+            self.active_session.agent = AgentClient(
+                self.active_agent.to_agent_cfg(self.cfg.agent.timeout_s),
+                assistant_name=self.cfg.name,
+            )
+            log.info("Switched active T2 backend agent -> %s (%s)",
+                     self.active_agent.name, self.active_agent.url)
+        return self.discovered_agents
+
+    async def select_agent(self, agent_id: str) -> DiscoveredAgent | None:
+        self.pinned_agent_id = agent_id or "auto"
+        await self.refresh_agents()
+        return self.active_agent
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return {
+            "usb_connected": bool(self.connected_port),
+            "usb_port": self.connected_port,
+            "device": self.device_info,
+            "voice_mode": self.cfg.voice_mode,
+            "duplex_provider": self.cfg.duplex.provider,
+            "pinned_agent_id": self.pinned_agent_id,
+            "active_agent": self.active_agent.public_dict() if self.active_agent else None,
+            "agents": [a.public_dict() for a in self.discovered_agents],
+        }
+
+    async def run(self) -> None:
+        await self.refresh_agents()
+        log.info("USB auto-connect watcher active (detected %d agent(s); active=%s)",
+                 len(self.discovered_agents),
+                 self.active_agent.name if self.active_agent else "none")
+
+        while not self._stop.is_set():
+            ports = [self.fixed_port] if self.fixed_port else find_t2_serial_ports()
+            for port in ports:
+                if self._stop.is_set():
+                    break
+                await self._try_attach(port)
+            await asyncio.sleep(1.2)
+
+    async def _try_attach(self, port: str) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            ser = serial.Serial(port, baudrate=115200, timeout=0.05, write_timeout=0.5)
+        except Exception:
+            return
+
+        # 1. Confirm this ESP32-S3 is running T2 firmware (`t2cfg get`)
+        info = await loop.run_in_executor(None, _probe_t2_line_cmd, ser, "t2cfg get", 1.8)
+        if not info or info.get("device") != "t2":
+            ser.close()
+            return
+
+        self.connected_port = port
+        self.device_info = info
+        log.info("T2 detected on %s (fw=%s, power=%s, wifi=%s)",
+                 port, info.get("firmware"), info.get("power_tier"), info.get("wifi_ssid") or "unset")
+
+        # 2. Auto-discover local PC agent right now (so newly started Hermes is picked up!)
+        await self.refresh_agents()
+        agent_cfg = self.active_agent.to_agent_cfg(self.cfg.agent.timeout_s) if self.active_agent else self.cfg.agent
+        log.info("Routing plugged-in T2 -> %s (%s)", agent_cfg.name, agent_cfg.url)
+
+        # 3. Switch T2 into Mode B framed binary USB Link
+        ack = await loop.run_in_executor(None, _probe_t2_line_cmd, ser, "usb_link", 1.8)
+        if not ack or not ack.get("usb_link"):
+            log.warning("T2 on %s did not enter usb_link mode", port)
+            ser.close()
+            self.connected_port = ""
+            return
+
+        transport = UsbLinkTransport(ser, loop)
+        transport.start()
+        session = T2DeviceSession(
+            transport,  # type: ignore[arg-type]
+            self.cfg,
+            agent=AgentClient(agent_cfg, assistant_name=self.cfg.name),
+            wake_confirmer=self.wake_confirmer,
+        )
+        self.active_session = session
+
+        try:
+            await session.run()
+        finally:
+            self.active_session = None
+            await transport.close()
+            self.connected_port = ""
+            log.info("T2 unplugged from %s (watching for reconnect...)", port)

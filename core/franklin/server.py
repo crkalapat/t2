@@ -1,0 +1,661 @@
+"""Franklin Link WebSocket Server — bridges T2 (ESP32-S3) to pluggable Duplex
+models (GPT-Live / Gemini Live), local skills, and direct Agent routing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import hmac
+import json
+import logging
+import time
+from typing import Callable
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
+
+from .agent import AgentClient
+from .classic import ClassicSpeech
+from .config import CoreConfig
+from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
+from .skills import LocalSkills, SkillResult
+from .wake_confirm import WakeConfirmer
+
+log = logging.getLogger("franklin.server")
+
+
+class ConversationMemory:
+    def __init__(self, max_age_min: float = 10.0):
+        self.max_age_s = max_age_min * 60.0
+        self.turns: list[tuple[str, str]] = []
+        self.last_ts = 0.0
+
+    def reset(self) -> None:
+        self.turns.clear()
+        self.last_ts = 0.0
+
+    def add(self, role: str, delta: str) -> None:
+        now = time.monotonic()
+        if self.last_ts and (now - self.last_ts > self.max_age_s):
+            self.turns.clear()
+        self.last_ts = now
+        if self.turns and self.turns[-1][0] == role:
+            self.turns[-1] = (role, self.turns[-1][1] + delta)
+        else:
+            self.turns.append((role, delta))
+        if len(self.turns) > 40:
+            self.turns = self.turns[-40:]
+
+    def latest_user(self) -> str:
+        for role, text in reversed(self.turns):
+            if role == "user" and text.strip():
+                return text.strip()
+        return ""
+
+
+class T2DeviceSession:
+    """Handles one connected T2 ESP32-S3 unit over Franklin Link."""
+
+    def __init__(
+        self,
+        ws: ServerConnection,
+        cfg: CoreConfig,
+        agent: AgentClient | None = None,
+        skills: LocalSkills | None = None,
+        speech: ClassicSpeech | None = None,
+        duplex_factory: Callable[[], DuplexProvider] | None = None,
+        wake_confirmer: WakeConfirmer | None = None,
+    ):
+        self.ws = ws
+        self.cfg = cfg
+        self.agent = agent or AgentClient(cfg.agent, assistant_name=cfg.name)
+        self.skills = skills or LocalSkills(location=cfg.location, units=cfg.units, on_reminder=self._on_reminder)
+        self.speech = speech or ClassicSpeech(cfg.classic)
+        self._duplex_factory = duplex_factory or (lambda: create_duplex_provider(cfg.duplex))
+        self.wake_confirmer = wake_confirmer
+
+        self.memory = ConversationMemory(cfg.duplex.context_minutes)
+        self.mode = cfg.voice_mode
+        self.volume_pct = 60
+        self.quiet_mode = False
+        self.muted = False
+
+        # Stage-2 wake confirmation buffer (collects T2's preroll burst ~15-40 ms before verifying)
+        self._pending_wake_buf = bytearray()
+        self._pending_wake_target_bytes = 0
+        self._pending_wake_barge = False
+        self._pending_wake_active = False
+        self._pending_wake_timer: asyncio.Task | None = None
+
+        # Duplex state
+        self._provider: DuplexProvider | None = None
+        self._provider_task: asyncio.Task | None = None
+        self._linger_task: asyncio.Task | None = None
+        self._standby_task: asyncio.Task | None = None
+        self._last_activity = 0.0
+        self._active_jobs: dict[str, asyncio.Task] = {}
+        self._held_results: list[str] = []      # Quiet mode waiting announcements
+
+        # Classic turn state
+        self._classic_buf = bytearray()
+        self._classic_listening = False
+        self._classic_silence_task: asyncio.Task | None = None
+        self._classic_turn_task: asyncio.Task | None = None
+
+        # Live setup RPC futures (used by local Setup UI / Desktop App over active USB Link)
+        self._scan_fut: asyncio.Future[list[dict]] | None = None
+        self._cfg_fut: asyncio.Future[bool] | None = None
+
+    # ── Franklin Link framing ────────────────────────────────────────────────
+
+    async def send_json(self, obj: dict) -> None:
+        try:
+            await self.ws.send(json.dumps(obj))
+        except ConnectionClosed:
+            pass
+
+    async def send_audio(self, pcm16_16k: bytes) -> None:
+        if not pcm16_16k:
+            return
+        try:
+            # Chunk into <= 2048 bytes (~64 ms) to match ESP32 WS RX buffer cleanly
+            for i in range(0, len(pcm16_16k), 2048):
+                await self.ws.send(pcm16_16k[i : i + 2048])
+        except ConnectionClosed:
+            pass
+
+    async def set_state(self, state: str, tint: str = "none") -> None:
+        await self.send_json({"type": "state", "state": state, "tint": tint})
+
+    async def request_wifi_scan(self, timeout_s: float = 8.0) -> list[dict]:
+        loop = asyncio.get_running_loop()
+        self._scan_fut = loop.create_future()
+        await self.send_json({"type": "wifi_scan"})
+        try:
+            return await asyncio.wait_for(self._scan_fut, timeout=timeout_s)
+        except asyncio.TimeoutError:
+            return []
+        finally:
+            self._scan_fut = None
+
+    async def push_config_update(self, fields: dict, timeout_s: float = 4.0) -> bool:
+        loop = asyncio.get_running_loop()
+        self._cfg_fut = loop.create_future()
+        payload = {"type": "config_update"}
+        for k in ("wifi_ssid", "wifi_pass", "core_url", "core_token", "mode"):
+            if k in fields and fields[k] is not None:
+                payload[k] = fields[k]
+        await self.send_json(payload)
+        try:
+            return await asyncio.wait_for(self._cfg_fut, timeout=timeout_s)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._cfg_fut = None
+
+    async def apply_skill_result(self, res: SkillResult) -> None:
+        for cmd in res.device_cmds:
+            await self.send_json(cmd)
+            if cmd.get("type") == "set_volume":
+                self.volume_pct = int(cmd["pct"])
+            elif cmd.get("type") == "set_quiet":
+                self.quiet_mode = bool(cmd["quiet"])
+
+    async def _speak_classic(self, text: str, tint: str = "none") -> None:
+        if not text.strip():
+            return
+        await self.set_state("speaking", tint=tint)
+        try:
+            async for pcm in self.speech.synthesize_stream(text):
+                await self.send_audio(pcm)
+        except Exception as e:
+            log.warning("TTS failed (%s): %s", type(e).__name__, e)
+            await self.send_json({"type": "sound", "id": "error"})
+        finally:
+            await self.set_state("idle")
+
+    async def _on_reminder(self, text: str) -> None:
+        await self.send_json({"type": "sound", "id": "timer"})
+        await self._speak_classic(f"Reminder: {text}", tint="done")
+
+    # ── Duplex Realtime Session (GPT-Live / Gemini Live) ─────────────────────
+
+    async def _start_duplex(self, follow_up: bool) -> bool:
+        if self._provider is not None:
+            return True
+
+        if self._standby_task:
+            self._standby_task.cancel()
+            self._standby_task = None
+
+        ctx = SessionContext(
+            assistant_name=self.cfg.name,
+            agent_name=self.cfg.agent.name,
+            now_str=dt.datetime.now().strftime("%A, %B %d, %Y, %I:%M %p"),
+            location=self.cfg.location,
+            units=self.cfg.units,
+            extra_instructions=self.cfg.extra_instructions,
+            follow_up=follow_up,
+            history=list(self.memory.turns),
+        )
+        try:
+            provider = self._duplex_factory()
+            await provider.connect(ctx)
+        except Exception as e:
+            log.warning("Duplex provider (%s) failed to connect: %s — falling back to classic",
+                        self.cfg.duplex.provider, e)
+            return False
+
+        self._provider = provider
+        self._last_activity = time.monotonic()
+        await self.send_json({"type": "live", "active": True, "standby": False})
+        self._provider_task = asyncio.create_task(self._duplex_reader(provider))
+        self._linger_task = asyncio.create_task(self._duplex_watchdog())
+        return True
+
+    async def _close_duplex(self, reason: str, enter_standby: bool = True) -> None:
+        provider, self._provider = self._provider, None
+        if self._linger_task:
+            self._linger_task.cancel()
+            self._linger_task = None
+        if provider is not None:
+            await provider.close(reason)
+        if self._provider_task and self._provider_task is not asyncio.current_task():
+            self._provider_task.cancel()
+            self._provider_task = None
+
+        await self.send_json({"type": "live", "active": False, "standby": enter_standby})
+        await self.set_state("idle")
+
+        if enter_standby and self.cfg.duplex.standby_s > 0:
+            if self._standby_task:
+                self._standby_task.cancel()
+            self._standby_task = asyncio.create_task(self._standby_timer())
+
+    async def _standby_timer(self) -> None:
+        try:
+            await asyncio.sleep(self.cfg.duplex.standby_s)
+            await self.send_json({"type": "live", "active": False, "standby": False})
+        except asyncio.CancelledError:
+            pass
+
+    async def _duplex_watchdog(self) -> None:
+        started = time.monotonic()
+        try:
+            while self._provider is not None:
+                await asyncio.sleep(0.5)
+                now = time.monotonic()
+                if now - started >= self.cfg.duplex.max_session_s:
+                    await self._close_duplex("max_session", enter_standby=False)
+                    return
+                if not self._active_jobs and (now - self._last_activity) >= self.cfg.duplex.linger_s:
+                    await self._close_duplex("idle_linger", enter_standby=True)
+                    return
+        except asyncio.CancelledError:
+            pass
+
+    async def _duplex_reader(self, provider: DuplexProvider) -> None:
+        speaking = False
+        try:
+            async for ev in provider.events():
+                await self._handle_duplex_event(provider, ev, speaking_ref=[speaking])
+                if ev.kind == "audio" and ev.audio_pcm16.strip(b"\x00"):
+                    speaking = True
+                elif ev.kind in ("interrupted", "closed"):
+                    speaking = False
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log.warning("Duplex reader error: %s", e)
+        finally:
+            if self._provider is provider:
+                await self._close_duplex("provider_ended", enter_standby=True)
+
+    async def _handle_duplex_event(self, provider: DuplexProvider, ev: DuplexEvent, speaking_ref: list[bool]) -> None:
+        if ev.kind == "ready":
+            log.info("Duplex session ready (%s)", provider.name)
+            await self.set_state("listening")
+
+        elif ev.kind == "audio":
+            if ev.audio_pcm16.strip(b"\x00"):
+                self._last_activity = time.monotonic()
+                if not speaking_ref[0]:
+                    await self.set_state("speaking")
+            await self.send_audio(ev.audio_pcm16)
+
+        elif ev.kind == "transcript":
+            self._last_activity = time.monotonic()
+            self.memory.add(ev.role or "assistant", ev.text)
+
+        elif ev.kind == "interrupted":
+            self._last_activity = time.monotonic()
+            await self.send_json({"type": "audio_stop"})
+            await self.set_state("listening")
+
+        elif ev.kind == "delegate":
+            # OpenAI GPT-Live client delegation -> try fast local skill first, else straight to Agent!
+            self._last_activity = time.monotonic()
+            task = asyncio.create_task(self._run_delegated_job(provider, ev.call_id, "", {}))
+            self._active_jobs[ev.call_id or f"job-{id(task)}"] = task
+
+        elif ev.kind == "tool_call":
+            # Gemini Live native function call -> local skill or ask_agent!
+            self._last_activity = time.monotonic()
+            task = asyncio.create_task(self._run_delegated_job(provider, ev.call_id, ev.tool_name, ev.tool_args))
+            self._active_jobs[ev.call_id or f"tool-{id(task)}"] = task
+
+        elif ev.kind == "error":
+            log.warning("Duplex error: %s", ev.text)
+            if ev.fatal:
+                await self.send_json({"type": "sound", "id": "error"})
+                await self.set_state("error")
+
+    async def _run_delegated_job(
+        self, provider: DuplexProvider, call_id: str, tool_name: str, tool_args: dict
+    ) -> None:
+        key = call_id or f"job-{time.monotonic_ns()}"
+        try:
+            # 1. Explicit local tool call from Gemini Live
+            if tool_name and tool_name != "ask_agent":
+                res = await self._exec_named_skill(tool_name, tool_args)
+                await self.apply_skill_result(res)
+                await provider.send_tool_result(call_id, tool_name, res.reply)
+                return
+
+            # 2. Extract request text (either explicit ask_agent arg or latest user transcript)
+            request = str(tool_args.get("request", "")).strip() if tool_args else ""
+            if not request:
+                await asyncio.sleep(0.25)  # let final transcript delta settle
+                request = self.memory.latest_user()
+            if not request:
+                await provider.send_tool_result(call_id, tool_name or "agent", "I didn't catch the request.")
+                return
+
+            # 3. Check fast local skills first (weather, timer, alarm, reminder, volume, quiet/night)
+            local = await self.skills.try_match_text(request, current_volume=self.volume_pct)
+            if local.handled:
+                await self.apply_skill_result(local)
+                await provider.send_tool_result(call_id, tool_name or "local", local.reply)
+                return
+
+            # 4. Route EVERYTHING ELSE directly to the Agent (Hermes / OpenAI-compatible)!
+            await self.send_json({"type": "task", "state": "running", "progress": 0.12})
+            await self.set_state("working")
+
+            async def on_progress(label: str, prog: float) -> None:
+                self._last_activity = time.monotonic()
+                await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
+                await provider.send_progress(call_id, label)
+
+            result = await self.agent.ask(request, recent_turns=self.memory.turns, on_progress=on_progress)
+            self._last_activity = time.monotonic()
+
+            if self.quiet_mode:
+                self._held_results.append(result)
+                await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+                await self.set_state("idle")
+                await provider.send_tool_result(call_id, tool_name or "ask_agent",
+                                                "Done. Result saved in quiet mode.")
+            elif self._provider is provider:
+                await self.send_json({"type": "task", "state": "done", "progress": 1.0})
+                await provider.send_tool_result(call_id, tool_name or "ask_agent", result)
+                await asyncio.sleep(4.0)
+                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+            else:
+                # Session closed while agent worked -> announce via classic TTS!
+                await self.send_json({"type": "sound", "id": "done"})
+                await self._speak_classic(result, tint="done")
+                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+
+        except asyncio.CancelledError:
+            await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+            raise
+        except Exception as e:
+            log.warning("Agent job failed: %s", e)
+            await self.send_json({"type": "task", "state": "failed", "progress": 0.0})
+            await provider.send_tool_result(call_id, tool_name or "ask_agent",
+                                            f"I couldn't reach {self.cfg.agent.name}: {e}")
+        finally:
+            self._active_jobs.pop(key, None)
+
+    async def _exec_named_skill(self, name: str, args: dict) -> SkillResult:
+        if name == "get_weather":
+            return await self.skills.get_weather(str(args.get("location", "")))
+        if name == "set_timer":
+            return self.skills.set_timer(int(args.get("seconds", 0)), str(args.get("label", "Timer")))
+        if name == "cancel_timer":
+            return self.skills.cancel_timer(str(args.get("label", "")))
+        if name == "set_alarm":
+            return self.skills.set_alarm(
+                int(args.get("seconds_from_now", 0)),
+                str(args.get("display_time", "")),
+                str(args.get("label", "Alarm")),
+            )
+        if name == "set_reminder":
+            return self.skills.set_reminder(str(args.get("text", "")), int(args.get("seconds_from_now", 0)))
+        if name == "set_volume":
+            return self.skills.set_volume(int(args.get("pct", self.volume_pct)))
+        return SkillResult(False)
+
+    # ── Classic Turn-Based Pipeline ──────────────────────────────────────────
+
+    async def _finish_classic_turn(self) -> None:
+        self._classic_listening = False
+        await self.send_json({"type": "stream_ctrl", "streaming": False})
+        pcm = bytes(self._classic_buf)
+        self._classic_buf.clear()
+        if len(pcm) < 3200:  # < 100 ms
+            await self.set_state("idle")
+            return
+
+        await self.set_state("transcribing")
+        try:
+            text = await self.speech.transcribe(pcm, wake_name=self.cfg.name)
+        except Exception as e:
+            log.warning("Classic STT error: %s", e)
+            await self.send_json({"type": "sound", "id": "error"})
+            await self.set_state("error")
+            await asyncio.sleep(1.2)
+            await self.set_state("idle")
+            return
+
+        if not text:
+            await self.set_state("idle")
+            return
+
+        log.info("Classic heard: %r", text)
+        self.memory.add("user", text)
+
+        # 1. Small known local tasks (weather, timers, alarms, reminders, volume, time, quiet/night)
+        local = await self.skills.try_match_text(text, current_volume=self.volume_pct)
+        if local.handled:
+            await self.apply_skill_result(local)
+            self.memory.add("assistant", local.reply)
+            await self._speak_classic(local.reply)
+            return
+
+        # 2. Everything else -> straight to Agent!
+        await self.set_state("working")
+        await self.send_json({"type": "task", "state": "running", "progress": 0.15})
+
+        async def on_progress(label: str, prog: float) -> None:
+            await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
+
+        try:
+            reply = await self.agent.ask(text, recent_turns=self.memory.turns, on_progress=on_progress)
+            self.memory.add("assistant", reply)
+            if self.quiet_mode:
+                self._held_results.append(reply)
+                await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+                await self.set_state("idle")
+            else:
+                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                await self._speak_classic(reply, tint="done")
+        except Exception as e:
+            log.warning("Agent failed: %s", e)
+            await self.send_json({"type": "task", "state": "failed", "progress": 0.0})
+            await self.send_json({"type": "sound", "id": "error"})
+            await self._speak_classic(f"Sorry, I couldn't reach {self.cfg.agent.name}.", tint="failed")
+
+    async def _begin_confirmed_turn(self, follow_up: bool, preroll: bytes = b"") -> None:
+        if self.mode == "duplex":
+            ok = await self._start_duplex(follow_up=follow_up)
+            if ok:
+                if preroll and self._provider is not None:
+                    await self._provider.send_audio(preroll)
+                return
+        # Classic mode (or automatic duplex fallback)
+        self._classic_buf.clear()
+        if preroll:
+            self._classic_buf.extend(preroll)
+        self._classic_listening = True
+        await self.set_state("listening")
+
+    async def _finalize_stage2_wake(self) -> None:
+        if not self._pending_wake_active:
+            return
+        self._pending_wake_active = False
+        if self._pending_wake_timer and self._pending_wake_timer is not asyncio.current_task():
+            self._pending_wake_timer.cancel()
+        self._pending_wake_timer = None
+
+        preroll = bytes(self._pending_wake_buf)
+        self._pending_wake_buf.clear()
+        barge_in = self._pending_wake_barge
+
+        if self.wake_confirmer and self.wake_confirmer.ready:
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, self.wake_confirmer.verify, preroll, barge_in)
+            if not res.accepted:
+                await self.send_json({"type": "wake_reject"})
+                return
+
+        await self._begin_confirmed_turn(follow_up=False, preroll=preroll)
+
+    # ── Incoming WebSocket message router ────────────────────────────────────
+
+    async def handle_json(self, msg: dict) -> None:
+        t = msg.get("type", "")
+
+        if t == "hello":
+            self.mode = msg.get("mode", self.cfg.voice_mode)
+            self.volume_pct = int(msg.get("volume", 60))
+            self.quiet_mode = bool(msg.get("quiet", False))
+            self.muted = bool(msg.get("muted", False))
+            log.info("T2 hello: mode=%s vol=%d%% muted=%s quiet=%s stage2=%s",
+                     self.mode, self.volume_pct, self.muted, self.quiet_mode,
+                     bool(self.wake_confirmer and self.wake_confirmer.ready))
+            await self.set_state("idle")
+
+        elif t == "wake":
+            source = str(msg.get("source", "voice"))
+            follow_up = bool(msg.get("follow_up", False))
+            barge_in = bool(msg.get("barge_in", False))
+            preroll_ms = int(msg.get("preroll_ms", 1400))
+
+            # Button taps & standby follow-ups skip Stage-2 (always instant & 100% intentional)
+            need_stage2 = (
+                source == "voice"
+                and not follow_up
+                and preroll_ms >= 300
+                and self.wake_confirmer is not None
+                and self.wake_confirmer.ready
+            )
+            if need_stage2:
+                self._pending_wake_buf.clear()
+                self._pending_wake_target_bytes = int(preroll_ms * 16000 / 1000) * 2
+                self._pending_wake_barge = barge_in
+                self._pending_wake_active = True
+                if self._pending_wake_timer:
+                    self._pending_wake_timer.cancel()
+
+                async def _timeout_stage2() -> None:
+                    await asyncio.sleep(0.35)
+                    if self._pending_wake_active:
+                        await self._finalize_stage2_wake()
+
+                self._pending_wake_timer = asyncio.create_task(_timeout_stage2())
+                return
+
+            await self._begin_confirmed_turn(follow_up=follow_up)
+
+        elif t == "barge_in":
+            self._last_activity = time.monotonic()
+            if self._provider is not None:
+                await self._provider.interrupt()
+            elif self._classic_turn_task and not self._classic_turn_task.done():
+                self._classic_turn_task.cancel()
+                self._classic_buf.clear()
+                self._classic_listening = True
+
+        elif t == "vad":
+            speech = bool(msg.get("speech", False))
+            self._last_activity = time.monotonic()
+            if self._classic_listening:
+                if speech:
+                    if self._classic_silence_task:
+                        self._classic_silence_task.cancel()
+                        self._classic_silence_task = None
+                else:
+                    if self._classic_silence_task:
+                        self._classic_silence_task.cancel()
+
+                    async def _end_after_silence() -> None:
+                        await asyncio.sleep(self.cfg.classic.end_silence_s)
+                        if self._classic_listening:
+                            self._classic_turn_task = asyncio.create_task(self._finish_classic_turn())
+
+                    self._classic_silence_task = asyncio.create_task(_end_after_silence())
+
+        elif t == "stop":
+            cancel_all = bool(msg.get("cancel_all", False))
+            self._classic_listening = False
+            if self._classic_silence_task:
+                self._classic_silence_task.cancel()
+            if cancel_all:
+                for task in list(self._active_jobs.values()):
+                    task.cancel()
+                self._active_jobs.clear()
+                self.memory.reset()
+                self.agent.reset_session()
+                await self._close_duplex("user_cancel_all", enter_standby=False)
+            elif self._provider is not None:
+                await self._close_duplex("user_stop", enter_standby=False)
+
+        elif t == "volume":
+            self.volume_pct = int(msg.get("pct", self.volume_pct))
+
+        elif t == "mute":
+            self.muted = bool(msg.get("muted", False))
+            if self.muted and self._provider is not None:
+                await self._close_duplex("hw_muted", enter_standby=False)
+
+        elif t == "read_held":
+            if self._held_results:
+                text = self._held_results.pop(0)
+                if not self._held_results:
+                    await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                await self._speak_classic(text, tint="done")
+
+        elif t == "wifi_scan_result":
+            if self._scan_fut and not self._scan_fut.done():
+                nets = (msg.get("data") or {}).get("networks") or []
+                self._scan_fut.set_result(nets)
+
+        elif t == "config_saved":
+            if self._cfg_fut and not self._cfg_fut.done():
+                self._cfg_fut.set_result(bool(msg.get("ok", True)))
+
+    async def handle_audio(self, pcm16: bytes) -> None:
+        if self._pending_wake_active:
+            self._pending_wake_buf.extend(pcm16)
+            if len(self._pending_wake_buf) >= self._pending_wake_target_bytes:
+                await self._finalize_stage2_wake()
+            return
+        if self._provider is not None:
+            self._last_activity = time.monotonic()
+            await self._provider.send_audio(pcm16)
+        elif self._classic_listening:
+            if len(self._classic_buf) < 16000 * 2 * 60:  # 60 s cap
+                self._classic_buf.extend(pcm16)
+
+    async def run(self) -> None:
+        self.skills.start()
+        try:
+            async for raw in self.ws:
+                if isinstance(raw, bytes):
+                    await self.handle_audio(raw)
+                else:
+                    try:
+                        await self.handle_json(json.loads(raw))
+                    except json.JSONDecodeError:
+                        log.warning("Ignoring malformed JSON from T2")
+        except ConnectionClosed:
+            pass
+        finally:
+            self.skills.stop()
+            for task in list(self._active_jobs.values()):
+                task.cancel()
+            await self._close_duplex("device_disconnected", enter_standby=False)
+
+
+async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = None) -> None:
+    confirmer = wake_confirmer if wake_confirmer is not None else WakeConfirmer(cfg.wake, wake_word=cfg.name)
+
+    async def handler(ws: ServerConnection) -> None:
+        if cfg.token:
+            auth = ws.request.headers.get("Authorization", "") if ws.request else ""
+            expected = f"Bearer {cfg.token}"
+            if not hmac.compare_digest(auth, expected):
+                await ws.close(4401, "Unauthorized")
+                return
+        log.info("T2 connected from %s", ws.remote_address)
+        session = T2DeviceSession(ws, cfg, wake_confirmer=confirmer)
+        await session.run()
+        log.info("T2 disconnected")
+
+    log.info("Franklin Core listening on ws://%s:%d (mode=%s, duplex=%s, agent=%s, stage2=%s)",
+             cfg.host, cfg.port, cfg.voice_mode, cfg.duplex.provider, cfg.agent.name, confirmer.ready)
+    async with serve(handler, cfg.host, cfg.port, max_size=None, ping_interval=20, ping_timeout=15):
+        await asyncio.Future()

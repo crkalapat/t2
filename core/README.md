@@ -1,0 +1,32 @@
+# Franklin Core (T2 Companion Server)
+
+Fast, async companion server for T2 rebuilt from scratch for the ESP32-S3:
+
+- **2-Stage Wake Word Verification (`franklin/wake_confirm.py`):** Verifies T2's 1.4 s post-AEC preroll in ~20–70 ms using v1's Nov 24 `franklin.onnx` + `sherpa-onnx` KWS + `silero_vad.onnx` (separate lower threshold during barge-in), rejecting false wakes (`wake_reject`) before any billed GPT-Live/Gemini session opens.
+- **Zero-Setup USB Plug-in & PC Agent Auto-Discovery (`franklin/usb_bridge.py`, `franklin/discover.py`):** Plugging T2 into your laptop via USB-C automatically detects T2, discovers the local agent running on your PC (Hermes via `~/.hermes/.env`, LM Studio, Ollama, or OpenAI-compatible local servers), and switches T2 straight onto that PC's agent over USB—even before Wi-Fi is configured.
+- **Built-in Setup Web UI & Desktop App API (`http://127.0.0.1:8791`, `franklin/setup_ui.py`):** Scan 2.4 GHz Wi-Fi networks from T2 over USB, save Wi-Fi/Core settings, switch duplex providers, and view/select discovered PC agents. Full protocol & Desktop App contract in [../USB_SETUP_SPEC.md](../USB_SETUP_SPEC.md).
+- **Binary PCM + JSON Franklin Link WebSocket:** Streams raw 16 kHz mono PCM both ways with zero base64 overhead on the ESP32.
+- **Plug-and-Play Full-Duplex Realtime Models (`franklin/duplex/`):**
+  - `openai_live` — OpenAI GPT-Live (`gpt-live-1.1`), with cost-saving idle session close + free follow-up standby window.
+  - `gemini_live` — Google Gemini Live (`BidiGenerateContent`), with built-in 24 kHz → 16 kHz resampling, native barge-in, and function calling.
+  - Swap providers in one line in `config.toml` (`provider = "openai_live"` or `"gemini_live"`) or `--provider gemini_live`.
+- **Agent-First Routing (No "Switch to Hermes" Mode):** Small, known tasks (weather via Open-Meteo, timers synced to T2's LED ring, alarms, reminders, time/date, volume, quiet/night mode) execute instantly; practically everything else routes directly to your configured Agent (Hermes or any OpenAI-compatible `/v1/chat/completions` endpoint) with live progress pushed to T2's gold LED ring.
+- **Classic Mode Fallback:** Automatically falls back to OpenRouter Whisper STT → Skills/Agent → streamed TTS if the duplex model is unavailable or `mode = "classic"`.
+
+## Quick Start
+
+```bash
+cd core
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+cp config.example.toml config.toml
+cp .env.example .env
+# Edit .env with OPENAI_API_KEY / GEMINI_API_KEY / HERMES_API_KEY / OPENROUTER_API_KEY
+.venv/bin/franklin-core
+```
+
+Run tests:
+
+```bash
+.venv/bin/pytest tests/
+```

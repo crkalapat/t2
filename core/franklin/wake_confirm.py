@@ -1,0 +1,278 @@
+"""Stage-2 wake word verifier for Franklin Core (reuses v1's battle-tested models).
+
+When T2's on-device Stage-1 fires on "Franklin", T2 lights up immediately (< 10 ms),
+ducks playback locally, and flushes its 1.4 s post-AEC preroll burst (~15-30 ms over
+USB/LAN). This module runs three complementary checks on that exact clip in ~20 ms:
+
+  1. Custom-trained `franklin.onnx` (openWakeWord 3-model chain, Nov 24 mumbled-aware)
+  2. `sherpa-onnx` streaming zipformer keyword spotter ("FRANKLIN" + fast variants)
+  3. `silero_vad.onnx` speech detector (rejects fans, hum, bangs, clicks with no voice)
+
+If rejected, Core sends `{"type":"wake_reject"}` so T2 restores ducked audio / returns
+to idle without opening a billed GPT-Live or Gemini Live session.
+"""
+
+from __future__ import annotations
+
+import collections
+import logging
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .audio_util import pcm16_to_wav
+from .config import WakeCfg
+
+log = logging.getLogger("franklin.wake_confirm")
+
+RATE = 16_000
+OWW_CHUNK = 1280  # 80 ms @ 16 kHz
+KWS_DIR_NAME = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+KWS_NET = "epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+
+
+@dataclass
+class WakeConfirmResult:
+    accepted: bool
+    oww_score: float = 0.0
+    sherpa_hit: bool = False
+    speech_ms: int = 0
+    elapsed_ms: float = 0.0
+    reason: str = ""
+
+
+class WakeConfirmer:
+    """Thread-safe Stage-2 wake verifier using ONNX Runtime + Sherpa-ONNX + Silero VAD."""
+
+    def __init__(self, cfg: WakeCfg, wake_word: str = "Franklin"):
+        self.cfg = cfg
+        self.wake_word = wake_word or "Franklin"
+        self.ready = False
+
+        self._np = None
+        self._mel = None
+        self._emb = None
+        self._ww = None
+        self._ww_in = ""
+        self._n_feats = 16
+        self._silero = None
+        self._kws = None
+
+        if not cfg.stage2_enabled:
+            log.info("Stage-2 wake confirmation disabled in config")
+            return
+
+        self._load_models(Path(cfg.models_dir))
+
+    def _load_models(self, models_dir: Path) -> None:
+        if not models_dir.is_dir():
+            # Fallback to package-adjacent `models/` directory
+            alt = Path(__file__).resolve().parent.parent / "models"
+            if alt.is_dir():
+                models_dir = alt
+            else:
+                log.warning("Stage-2 models dir not found (%s); running Stage-1 only", models_dir)
+                return
+
+        try:
+            import numpy as np
+            import onnxruntime as ort
+        except ImportError:
+            log.warning("numpy/onnxruntime not installed; Stage-2 wake confirm disabled (pip install '.[wake]')")
+            return
+
+        self._np = np
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        opts.log_severity_level = 3
+
+        def load_ort(path: Path):
+            return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+
+        # 1. openWakeWord 3-model chain (melspectrogram + embedding_model + franklin.onnx)
+        mel_p = models_dir / "melspectrogram.onnx"
+        emb_p = models_dir / "embedding_model.onnx"
+        ww_p = models_dir / self.cfg.oww_model
+        if mel_p.is_file() and emb_p.is_file() and ww_p.is_file():
+            self._mel = load_ort(mel_p)
+            self._emb = load_ort(emb_p)
+            self._ww = load_ort(ww_p)
+            self._ww_in = self._ww.get_inputs()[0].name
+            self._n_feats = int(self._ww.get_inputs()[0].shape[1])
+            log.info("Stage-2 openWakeWord loaded: %s", ww_p.name)
+
+        # 2. Silero VAD v6 speech check
+        sil_p = models_dir / "silero_vad.onnx"
+        if sil_p.is_file():
+            self._silero = load_ort(sil_p)
+            log.info("Stage-2 Silero VAD loaded: %s", sil_p.name)
+
+        # 3. Sherpa-ONNX keyword spotter
+        kws_dir = models_dir / KWS_DIR_NAME
+        if kws_dir.is_dir():
+            try:
+                import sentencepiece
+                import sherpa_onnx
+
+                bpe = sentencepiece.SentencePieceProcessor(model_file=str(kws_dir / "bpe.model"))
+                label = self.wake_word.upper().replace(" ", "_")
+                lines = []
+                for spelling in [self.wake_word, *self.cfg.keyword_variants]:
+                    word, _, thr = spelling.partition("#")
+                    toks = " ".join(bpe.encode(word.strip().upper(), out_type=str))
+                    t_val = float(thr) if thr else self.cfg.sherpa_threshold
+                    lines.append(f"{toks} :{self.cfg.sherpa_boost} #{t_val} @{label}")
+                kw_file = kws_dir / "keywords_t2.txt"
+                kw_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                self._kws = sherpa_onnx.KeywordSpotter(
+                    tokens=str(kws_dir / "tokens.txt"),
+                    encoder=str(kws_dir / f"encoder-{KWS_NET}"),
+                    decoder=str(kws_dir / f"decoder-{KWS_NET}"),
+                    joiner=str(kws_dir / f"joiner-{KWS_NET}"),
+                    keywords_file=str(kw_file),
+                    keywords_threshold=self.cfg.sherpa_threshold,
+                    keywords_score=self.cfg.sherpa_boost,
+                    num_threads=2,
+                    max_active_paths=4,
+                    num_trailing_blanks=1,
+                )
+                log.info("Stage-2 Sherpa KWS loaded for '%s' (+%d variants)",
+                         self.wake_word, len(self.cfg.keyword_variants))
+            except Exception as e:
+                log.warning("Stage-2 Sherpa KWS skipped: %s", e)
+
+        self.ready = (self._ww is not None) or (self._kws is not None)
+
+    def _run_oww(self, pcm_i16, hold_frames: int) -> float:
+        np = self._np
+        if self._ww is None or np is None:
+            return 0.0
+
+        # Pad with 1.6 s leading silence (warms up the 16-embedding window cleanly before speech!)
+        # and 0.32 s trailing silence so final syllables complete their mel window.
+        lead = np.zeros(OWW_CHUNK * (self._n_feats + 4), dtype=np.int16)
+        trail = np.zeros(OWW_CHUNK * 4, dtype=np.int16)
+        full = np.concatenate((lead, pcm_i16, trail))
+
+        raw = np.zeros(480, dtype=np.float32)
+        mel_buf = np.ones((76, 32), dtype=np.float32)
+        feats = np.zeros((self._n_feats, 96), dtype=np.float32)
+        recent: collections.deque[float] = collections.deque(maxlen=max(1, hold_frames))
+        warmup = self._n_feats + 4
+        best = 0.0
+
+        n_chunks = len(full) // OWW_CHUNK
+        for idx in range(n_chunks):
+            chunk = full[idx * OWW_CHUNK : (idx + 1) * OWW_CHUNK].astype(np.float32)
+            raw = np.concatenate((raw, chunk))[-(OWW_CHUNK + 480):]
+            mel = self._mel.run(None, {"input": raw[None, :]})[0]
+            mel = np.squeeze(mel) / 10.0 + 2.0
+            mel_buf = np.vstack((mel_buf, mel))[-76:]
+            emb = self._emb.run(None, {"input_1": mel_buf[None, :, :, None]})[0].reshape(-1)
+            feats = np.vstack((feats[1:], emb))
+            if warmup > 0:
+                warmup -= 1
+                continue
+            score = float(self._ww.run(None, {self._ww_in: feats[None]})[0].reshape(-1)[0])
+            recent.append(score)
+            if len(recent) == recent.maxlen:
+                sustained = min(recent)
+                if sustained > best:
+                    best = sustained
+        return best
+
+    def _run_sherpa(self, pcm_i16) -> bool:
+        np = self._np
+        if self._kws is None or np is None:
+            return False
+        # Pad 320 ms trailing silence so streaming zipformer flushes the final word piece
+        padded = np.concatenate((pcm_i16, np.zeros(int(RATE * 0.32), dtype=np.int16)))
+        stream = self._kws.create_stream()
+        stream.accept_waveform(RATE, padded.astype(np.float32) / 32768.0)
+        stream.input_finished()
+        while self._kws.is_ready(stream):
+            self._kws.decode_stream(stream)
+            if self._kws.get_result(stream):
+                return True
+        return False
+
+    def _run_silero_speech_ms(self, pcm_i16) -> int:
+        np = self._np
+        if self._silero is None or np is None:
+            return 999  # No Silero loaded -> don't block
+        audio = pcm_i16.astype(np.float32) / 32768.0
+        state = np.zeros((2, 1, 128), dtype=np.float32)
+        ctx = np.zeros((1, 64), dtype=np.float32)
+        sr = np.array(RATE, dtype=np.int64)
+        speech_chunks = 0
+        for off in range(0, len(audio) - 512 + 1, 512):
+            x = np.concatenate((ctx, audio[None, off : off + 512]), axis=1)
+            p, state = self._silero.run(None, {"input": x, "state": state, "sr": sr})
+            ctx = x[:, -64:]
+            if float(p[0, 0]) >= 0.45:
+                speech_chunks += 1
+        return speech_chunks * 32
+
+    def verify(self, pcm16_bytes: bytes, barge_in: bool = False) -> WakeConfirmResult:
+        """Synchronously verify a 16 kHz mono PCM16 preroll clip (call in executor)."""
+        t0 = time.monotonic()
+        if not self.ready or self._np is None:
+            return WakeConfirmResult(accepted=True, reason="stage2_unavailable")
+
+        n_samples = len(pcm16_bytes) // 2
+        if n_samples < 1600:  # < 100 ms
+            return WakeConfirmResult(accepted=False, reason="clip_too_short")
+
+        pcm_i16 = self._np.frombuffer(pcm16_bytes[: n_samples * 2], dtype=self._np.int16)
+
+        # 1. Silero voice check first on non-barge-in wakes (fast-rejects empty-room noise!)
+        speech_ms = self._run_silero_speech_ms(pcm_i16)
+        if not barge_in and speech_ms < self.cfg.speech_min_ms:
+            ms = (time.monotonic() - t0) * 1000.0
+            res = WakeConfirmResult(
+                accepted=False, speech_ms=speech_ms, elapsed_ms=ms, reason="no_speech",
+            )
+            log.info("Stage-2 REJECTED (no speech: %d ms < %d ms, %.0f ms)",
+                     speech_ms, self.cfg.speech_min_ms, ms)
+            return res
+
+        # 2. Custom Nov 24 openWakeWord "franklin.onnx"
+        thr = self.cfg.barge_in_threshold if barge_in else self.cfg.oww_threshold
+        frames = max(1, self.cfg.oww_frames - (1 if barge_in else 0))
+        oww_score = self._run_oww(pcm_i16, hold_frames=frames)
+
+        # 3. Sherpa KWS (runs only if openWakeWord didn't already clearly pass -> saves ~10 ms!)
+        sherpa_hit = False
+        if oww_score < thr:
+            sherpa_hit = self._run_sherpa(pcm_i16)
+
+        accepted = (oww_score >= thr) or sherpa_hit
+        ms = (time.monotonic() - t0) * 1000.0
+        reason = "oww" if oww_score >= thr else ("sherpa" if sherpa_hit else "below_threshold")
+
+        log.info("Stage-2 %s (%s: oww=%.2f [thr=%.2f], sherpa=%s, speech=%dms, barge=%s, %.0fms)",
+                 "ACCEPTED" if accepted else "REJECTED",
+                 reason, oww_score, thr, sherpa_hit, speech_ms, barge_in, ms)
+
+        # Optional real-room clip harvesting for training future on-device T2 neural models
+        if self.cfg.save_clips_dir and (accepted or oww_score >= 0.25):
+            self._save_clip(pcm16_bytes, accepted, oww_score)
+
+        return WakeConfirmResult(
+            accepted=accepted,
+            oww_score=oww_score,
+            sherpa_hit=sherpa_hit,
+            speech_ms=speech_ms,
+            elapsed_ms=ms,
+            reason=reason,
+        )
+
+    def _save_clip(self, pcm16_bytes: bytes, accepted: bool, score: float) -> None:
+        try:
+            d = Path(self.cfg.save_clips_dir).expanduser() / ("pos" if accepted else "near_miss")
+            d.mkdir(parents=True, exist_ok=True)
+            name = f"{time.strftime('%Y%m%d-%H%M%S')}_{int(score * 100):02d}.wav"
+            (d / name).write_bytes(pcm16_to_wav(pcm16_bytes, RATE))
+        except OSError:
+            pass
