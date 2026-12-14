@@ -1,0 +1,233 @@
+/**
+ * @file t2_usb_link.c
+ * @brief Framed binary full-duplex Franklin Link over USB-Serial/JTAG.
+ */
+
+#include "t2_usb_link.h"
+
+#include <stdio.h>
+#include <string.h>
+#include "driver/usb_serial_jtag.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+#define USB_SYNC_0          0xA5
+#define USB_SYNC_1          0x5A
+#define USB_TYPE_JSON       0x01
+#define USB_TYPE_AUDIO      0x02
+#define USB_TYPE_HEARTBEAT  0x03
+#define USB_TYPE_CLOSE      0x04
+
+#define USB_MAX_PAYLOAD     4096
+#define USB_HEARTBEAT_TO_US 4500000LL   /* 4.5 s without host frame -> exit back to CLI + Wi-Fi */
+
+static t2_link_callbacks_t s_cbs = {0};
+static SemaphoreHandle_t s_tx_lock = NULL;
+static volatile bool s_active = false;
+
+static uint8_t crc8_smbus(uint8_t init, const uint8_t *data, size_t len)
+{
+    uint8_t crc = init;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static esp_err_t send_frame(uint8_t type, const uint8_t *payload, uint16_t len)
+{
+    if (!s_active || !s_tx_lock || len > USB_MAX_PAYLOAD) return ESP_ERR_INVALID_STATE;
+
+    uint8_t hdr[5] = {
+        USB_SYNC_0,
+        USB_SYNC_1,
+        type,
+        (uint8_t)(len & 0xFF),
+        (uint8_t)((len >> 8) & 0xFF),
+    };
+    uint8_t crc = crc8_smbus(0x00, &hdr[2], 3);
+    if (len > 0 && payload) {
+        crc = crc8_smbus(crc, payload, len);
+    }
+
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    int w = usb_serial_jtag_write_bytes(hdr, sizeof(hdr), pdMS_TO_TICKS(30));
+    if (w == (int)sizeof(hdr) && len > 0 && payload) {
+        size_t off = 0;
+        while (off < len) {
+            size_t chunk = len - off;
+            if (chunk > 512) chunk = 512;
+            int n = usb_serial_jtag_write_bytes(payload + off, chunk, pdMS_TO_TICKS(30));
+            if (n <= 0) {
+                w = -1;
+                break;
+            }
+            off += (size_t)n;
+        }
+    }
+    if (w >= 0) {
+        w = usb_serial_jtag_write_bytes(&crc, 1, pdMS_TO_TICKS(20));
+    }
+    xSemaphoreGive(s_tx_lock);
+    return (w >= 0) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t t2_usb_link_init(const t2_link_callbacks_t *cbs)
+{
+    if (!s_tx_lock) {
+        s_tx_lock = xSemaphoreCreateMutex();
+        if (!s_tx_lock) return ESP_ERR_NO_MEM;
+    }
+    if (cbs) s_cbs = *cbs;
+    return ESP_OK;
+}
+
+bool t2_usb_link_is_active(void)
+{
+    return s_active;
+}
+
+esp_err_t t2_usb_link_send_json(const char *json)
+{
+    if (!s_active || !json) return ESP_ERR_INVALID_STATE;
+    size_t len = strlen(json);
+    if (len > USB_MAX_PAYLOAD) len = USB_MAX_PAYLOAD;
+    return send_frame(USB_TYPE_JSON, (const uint8_t *)json, (uint16_t)len);
+}
+
+esp_err_t t2_usb_link_send_pcm(const int16_t *pcm16, size_t samples)
+{
+    if (!s_active || !pcm16 || samples == 0) return ESP_ERR_INVALID_STATE;
+    size_t bytes = samples * sizeof(int16_t);
+    const uint8_t *p = (const uint8_t *)pcm16;
+    while (bytes > 0) {
+        uint16_t chunk = (bytes > 1024) ? 1024 : (uint16_t)bytes;
+        esp_err_t err = send_frame(USB_TYPE_AUDIO, p, chunk);
+        if (err != ESP_OK) return err;
+        p += chunk;
+        bytes -= chunk;
+    }
+    return ESP_OK;
+}
+
+void t2_usb_link_run_blocking(void)
+{
+    uint8_t *payload = heap_caps_malloc(USB_MAX_PAYLOAD + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!payload) payload = malloc(USB_MAX_PAYLOAD + 1);
+    if (!payload) return;
+
+    /* Handshake line before entering raw binary framing */
+    printf("@T2 {\"usb_link\":true}\n");
+    fflush(stdout);
+
+    /* Silence ESP_LOG so log lines never corrupt binary frames on USB-Serial/JTAG */
+    esp_log_level_set("*", ESP_LOG_NONE);
+
+    s_active = true;
+    t2_link_send_hello();
+    if (s_cbs.on_connected) {
+        s_cbs.on_connected(true, s_cbs.ctx);
+    }
+
+    enum { ST_SYNC0, ST_SYNC1, ST_TYPE, ST_LEN0, ST_LEN1, ST_PAYLOAD, ST_CRC } state = ST_SYNC0;
+    uint8_t ftype = 0;
+    uint16_t flen = 0;
+    uint16_t fpos = 0;
+    uint8_t rx_buf[256];
+    int64_t last_rx_us = esp_timer_get_time();
+
+    while (s_active) {
+        int n = usb_serial_jtag_read_bytes(rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(50));
+        int64_t now_us = esp_timer_get_time();
+
+        if (n <= 0) {
+            if ((now_us - last_rx_us) > USB_HEARTBEAT_TO_US) {
+                break; /* Host disconnected or stopped heartbeating */
+            }
+            continue;
+        }
+
+        for (int i = 0; i < n; i++) {
+            uint8_t b = rx_buf[i];
+            switch (state) {
+                case ST_SYNC0:
+                    if (b == USB_SYNC_0) state = ST_SYNC1;
+                    break;
+                case ST_SYNC1:
+                    if (b == USB_SYNC_1) state = ST_TYPE;
+                    else if (b != USB_SYNC_0) state = ST_SYNC0;
+                    break;
+                case ST_TYPE:
+                    ftype = b;
+                    state = ST_LEN0;
+                    break;
+                case ST_LEN0:
+                    flen = b;
+                    state = ST_LEN1;
+                    break;
+                case ST_LEN1:
+                    flen |= (uint16_t)b << 8;
+                    fpos = 0;
+                    if (flen > USB_MAX_PAYLOAD) {
+                        state = ST_SYNC0;
+                    } else if (flen == 0) {
+                        state = ST_CRC;
+                    } else {
+                        state = ST_PAYLOAD;
+                    }
+                    break;
+                case ST_PAYLOAD:
+                    payload[fpos++] = b;
+                    if (fpos >= flen) {
+                        state = ST_CRC;
+                    }
+                    break;
+                case ST_CRC: {
+                    uint8_t meta[3] = { ftype, (uint8_t)(flen & 0xFF), (uint8_t)((flen >> 8) & 0xFF) };
+                    uint8_t expect = crc8_smbus(0x00, meta, 3);
+                    if (flen > 0) expect = crc8_smbus(expect, payload, flen);
+                    state = ST_SYNC0;
+
+                    if (b != expect) {
+                        break; /* Bad CRC -> drop frame, resync on next 0xA5 0x5A */
+                    }
+
+                    last_rx_us = esp_timer_get_time();
+                    if (ftype == USB_TYPE_HEARTBEAT) {
+                        send_frame(USB_TYPE_HEARTBEAT, NULL, 0);
+                    } else if (ftype == USB_TYPE_CLOSE) {
+                        s_active = false;
+                        break;
+                    } else if (ftype == USB_TYPE_JSON && flen > 0) {
+                        payload[flen] = '\0';
+                        if (s_cbs.on_json) {
+                            s_cbs.on_json((const char *)payload, flen, s_cbs.ctx);
+                        }
+                    } else if (ftype == USB_TYPE_AUDIO && flen >= 2) {
+                        if (s_cbs.on_audio) {
+                            s_cbs.on_audio((const int16_t *)payload, flen / 2, s_cbs.ctx);
+                        }
+                    }
+                    break;
+                }
+            }
+            if (!s_active) break;
+        }
+    }
+
+    s_active = false;
+    if (s_cbs.on_connected) {
+        s_cbs.on_connected(false, s_cbs.ctx);
+    }
+
+    free(payload);
+    esp_log_level_set("*", ESP_LOG_INFO);
+    printf("\n@T2 {\"usb_link\":false}\n");
+    fflush(stdout);
+}

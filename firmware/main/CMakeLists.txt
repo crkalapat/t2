@@ -1,0 +1,37 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "t2_state.c"
+        "t2_power.c"
+        "t2_dsp.c"
+        "t2_sounds.c"
+        "t2_codec.c"
+        "t2_wake.c"
+        "t2_neural_wake.c"
+        "t2_audio.c"
+        "t2_leds.c"
+        "t2_buttons.c"
+        "t2_timers.c"
+        "t2_wifi.c"
+        "t2_link.c"
+        "t2_usb_link.c"
+        "t2_cli.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        driver
+        esp_adc
+        esp_event
+        esp_http_server
+        esp_netif
+        esp_timer
+        esp_wifi
+        nvs_flash
+        spiffs
+        console
+        json
+        mbedtls
+        esp-sr
+        esp_codec_dev
+        led_strip
+        esp_websocket_client
+)

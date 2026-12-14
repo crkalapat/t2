@@ -1,0 +1,454 @@
+/**
+ * @file t2_cli.c
+ * @brief USB-Serial/JTAG bring-up & configuration console (`status`, `power`, `i2c`,
+ *        `mic`, `tone`, `vol`, `leds`, `wifi`, `server`, `mode`, `gain`, `reboot`).
+ */
+
+#include "t2_cli.h"
+#include "t2_audio.h"
+#include "t2_board.h"
+#include "t2_codec.h"
+#include "t2_leds.h"
+#include "t2_link.h"
+#include "t2_power.h"
+#include "t2_state.h"
+#include "t2_timers.h"
+#include "t2_usb_link.h"
+#include "t2_wifi.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cJSON.h"
+#include "esp_console.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static const char *TAG = "t2_cli";
+
+static int cmd_status(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    t2_status_t st;
+    t2_config_t cfg;
+    t2_power_info_t pwr;
+    t2_audio_meters_t m;
+    t2_status_get(&st);
+    t2_config_get(&cfg);
+    t2_power_get_info(&pwr);
+    t2_audio_get_meters(&m);
+
+    printf("\n=== T2 Status ===\n");
+    printf("State:     %s (muted=%d, quiet=%d, night=%d)\n",
+           t2_state_name(st.state), st.muted, st.quiet_mode, st.night_mode);
+    printf("Mode:      %s (live_active=%d, standby=%d)\n",
+           cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
+           st.live_active, st.live_standby);
+    printf("Network:   wifi=%d core=%d url=%s\n",
+           st.wifi_connected, st.core_connected, cfg.core_url);
+    printf("Volume:    %u%% (USB-C cap=%u%%)\n", st.volume_pct, st.volume_cap_pct);
+    printf("Power:     %s (CC1=%dmV CC2=%dmV, LED cap=%umA)\n",
+           t2_power_tier_name(pwr.tier), pwr.cc1_mv, pwr.cc2_mv, pwr.max_led_ma);
+    printf("Audio:     codec=%d R=%.1fdBFS L=%.1fdBFS EchoRef=%.1fdBFS Clean=%.1fdBFS VAD=%d\n",
+           t2_codec_is_ready(), m.mic_right_dbfs, m.mic_left_dbfs,
+           m.echo_ref_dbfs, m.clean_dbfs, m.vad_active);
+    printf("Free Heap: internal=%lu PSRAM=%lu\n",
+           (unsigned long)esp_get_free_internal_heap_size(),
+           (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    return 0;
+}
+
+static int cmd_power(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    t2_power_info_t pwr;
+    t2_power_sample(&pwr);
+    printf("CC1=%d mV, CC2=%d mV -> %s (LED cap=%u mA, vol cap=%u%%)\n",
+           pwr.cc1_mv, pwr.cc2_mv, t2_power_tier_name(pwr.tier),
+           pwr.max_led_ma, pwr.max_volume_pct);
+    return 0;
+}
+
+static int cmd_i2c(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    int n = t2_codec_i2c_scan(true);
+    printf("I2C scan complete: %d device(s) found (expect 0x18 ES8311, 0x40 ES7210)\n", n);
+    return 0;
+}
+
+static int cmd_mic(int argc, char **argv)
+{
+    int secs = (argc >= 2) ? atoi(argv[1]) : 5;
+    if (secs < 1) secs = 1;
+    if (secs > 30) secs = 30;
+    printf("Live ES7210 meters for %d s (Ch1=Right, Ch2=Left, Ch3=EchoRef)...\n", secs);
+    for (int i = 0; i < secs * 4; i++) {
+        t2_audio_meters_t m;
+        t2_audio_get_meters(&m);
+        printf("  R=%6.1f dBFS | L=%6.1f dBFS | EchoRef=%6.1f dBFS | PostAEC=%6.1f dBFS | VAD=%d\n",
+               m.mic_right_dbfs, m.mic_left_dbfs, m.echo_ref_dbfs, m.clean_dbfs, m.vad_active);
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    return 0;
+}
+
+static int cmd_tone(int argc, char **argv)
+{
+    float freq = (argc >= 2) ? strtof(argv[1], NULL) : 1000.0f;
+    int ms     = (argc >= 3) ? atoi(argv[2]) : 1500;
+    float amp  = (argc >= 4) ? strtof(argv[3], NULL) : 0.5f;
+    printf("Playing %.0f Hz tone for %d ms (amp=%.2f) — run `mic` to check EchoRef peak (-3..-5 dBFS)\n",
+           freq, ms, amp);
+    t2_audio_play_test_tone(freq, ms, amp);
+    return 0;
+}
+
+static int cmd_vol(int argc, char **argv)
+{
+    if (argc < 2) {
+        t2_status_t st;
+        t2_status_get(&st);
+        printf("Volume: %u%% (cap %u%%)\n", st.volume_pct, st.volume_cap_pct);
+        return 0;
+    }
+    int v = atoi(argv[1]);
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    t2_status_set_volume((uint8_t)v, true);
+    t2_status_t st;
+    t2_status_get(&st);
+    t2_audio_set_volume(st.volume_pct);
+    t2_config_save_volume(st.volume_pct);
+    t2_leds_notify_change();
+    t2_audio_play_sound(T2_SOUND_TICK);
+    printf("Volume set to %u%%\n", st.volume_pct);
+    return 0;
+}
+
+static int cmd_leds(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: leds <idle|wake|listen|think|work|speak|error|alarm|setup>\n");
+        return 0;
+    }
+    const char *s = argv[1];
+    if (strcmp(s, "wake") == 0) {
+        t2_leds_trigger_wake_instant();
+        t2_status_set_state(T2_STATE_LISTENING);
+    } else if (strcmp(s, "idle") == 0)   t2_status_set_state(T2_STATE_IDLE);
+    else if (strcmp(s, "listen") == 0)   t2_status_set_state(T2_STATE_LISTENING);
+    else if (strcmp(s, "think") == 0)    t2_status_set_state(T2_STATE_THINKING);
+    else if (strcmp(s, "work") == 0)     t2_status_set_state(T2_STATE_WORKING);
+    else if (strcmp(s, "speak") == 0)    t2_status_set_state(T2_STATE_SPEAKING);
+    else if (strcmp(s, "error") == 0)    t2_status_set_state(T2_STATE_ERROR);
+    else if (strcmp(s, "alarm") == 0)    t2_status_set_state(T2_STATE_ALARM);
+    else if (strcmp(s, "setup") == 0)    t2_status_set_state(T2_STATE_SETUP);
+    else {
+        printf("Unknown LED state: %s\n", s);
+        return 1;
+    }
+    t2_leds_notify_change();
+    return 0;
+}
+
+static int cmd_wifi(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: wifi <ssid> [password] | wifi setup\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "setup") == 0) {
+        t2_wifi_start_setup_portal();
+        printf("SoftAP setup portal started (SSID: T2-Setup, http://192.168.4.1)\n");
+        return 0;
+    }
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+    strncpy(cfg.wifi_ssid, argv[1], sizeof(cfg.wifi_ssid) - 1);
+    cfg.wifi_ssid[sizeof(cfg.wifi_ssid) - 1] = '\0';
+    if (argc >= 3) {
+        strncpy(cfg.wifi_pass, argv[2], sizeof(cfg.wifi_pass) - 1);
+        cfg.wifi_pass[sizeof(cfg.wifi_pass) - 1] = '\0';
+    } else {
+        cfg.wifi_pass[0] = '\0';
+    }
+    t2_config_set(&cfg);
+    printf("Saved Wi-Fi SSID '%s'. Connecting...\n", cfg.wifi_ssid);
+    t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
+    return 0;
+}
+
+static int cmd_server(int argc, char **argv)
+{
+    if (argc < 2) {
+        t2_config_t cfg;
+        t2_config_get(&cfg);
+        printf("Core URL: %s (token set=%d)\n", cfg.core_url, cfg.core_token[0] != '\0');
+        printf("Usage: server <ws://host:port/ws> [token]\n");
+        return 0;
+    }
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+    strncpy(cfg.core_url, argv[1], sizeof(cfg.core_url) - 1);
+    cfg.core_url[sizeof(cfg.core_url) - 1] = '\0';
+    if (argc >= 3) {
+        strncpy(cfg.core_token, argv[2], sizeof(cfg.core_token) - 1);
+        cfg.core_token[sizeof(cfg.core_token) - 1] = '\0';
+    }
+    t2_config_set(&cfg);
+    t2_link_restart(cfg.core_url, cfg.core_token);
+    printf("Saved Core URL '%s' (reconnecting if Wi-Fi is up).\n", cfg.core_url);
+    return 0;
+}
+
+static int cmd_mode(int argc, char **argv)
+{
+    if (argc < 2) {
+        t2_config_t cfg;
+        t2_config_get(&cfg);
+        printf("Voice mode: %s (use: mode duplex | mode classic)\n",
+               cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic");
+        return 0;
+    }
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+    if (strcmp(argv[1], "duplex") == 0) cfg.voice_mode = T2_VOICE_DUPLEX;
+    else if (strcmp(argv[1], "classic") == 0) cfg.voice_mode = T2_VOICE_CLASSIC;
+    else {
+        printf("Unknown mode (expected duplex or classic)\n");
+        return 1;
+    }
+    t2_config_set(&cfg);
+    t2_link_send_hello(); /* Core reads the voice mode from hello; resend so it switches now */
+    printf("Voice mode set to %s\n", argv[1]);
+    return 0;
+}
+
+static int cmd_gain(int argc, char **argv)
+{
+    if (argc < 3) {
+        printf("Usage: gain <mic|echo> <dB>\n");
+        return 0;
+    }
+    float db = strtof(argv[2], NULL);
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+    if (strcmp(argv[1], "mic") == 0) {
+        cfg.mic_gain_db = db;
+        t2_codec_set_mic_gain(db);
+    } else if (strcmp(argv[1], "echo") == 0) {
+        cfg.echo_gain_db = db;
+        t2_codec_set_echo_gain(db);
+    } else {
+        printf("Specify 'mic' or 'echo'\n");
+        return 1;
+    }
+    t2_config_set(&cfg);
+    printf("Set %s gain to %.1f dB\n", argv[1], db);
+    return 0;
+}
+
+static int cmd_timer(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: timer <seconds> [label] | timer clear\n");
+        return 0;
+    }
+    if (strcmp(argv[1], "clear") == 0) {
+        t2_timers_cancel_all();
+        printf("All timers cancelled.\n");
+        return 0;
+    }
+    int secs = atoi(argv[1]);
+    const char *label = (argc >= 3) ? argv[2] : "Timer";
+    if (secs > 0) {
+        t2_timers_add(label, secs, false);
+        printf("Timer '%s' set for %d s.\n", label, secs);
+    }
+    return 0;
+}
+
+static int cmd_t2cfg(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("@T2 {\"error\":\"usage: t2cfg <get|scan|set> [json]\"}\n");
+        return 1;
+    }
+    if (strcmp(argv[1], "get") == 0) {
+        t2_config_t cfg;
+        t2_status_t st;
+        t2_power_info_t pwr;
+        t2_config_get(&cfg);
+        t2_status_get(&st);
+        t2_power_get_info(&pwr);
+
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "device", "t2");
+        cJSON_AddStringToObject(root, "firmware", "0.1.0");
+        cJSON_AddStringToObject(root, "name", cfg.device_name);
+        cJSON_AddStringToObject(root, "wifi_ssid", cfg.wifi_ssid);
+        cJSON_AddBoolToObject(root, "wifi_connected", st.wifi_connected);
+        cJSON_AddStringToObject(root, "core_url", cfg.core_url);
+        cJSON_AddBoolToObject(root, "core_connected", st.core_connected);
+        cJSON_AddStringToObject(root, "transport", t2_usb_link_is_active() ? "usb" : "wifi");
+        cJSON_AddStringToObject(root, "mode", cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic");
+        cJSON_AddNumberToObject(root, "volume", st.volume_pct);
+        cJSON_AddNumberToObject(root, "vol_cap", st.volume_cap_pct);
+        cJSON_AddBoolToObject(root, "muted", st.muted);
+        cJSON_AddBoolToObject(root, "quiet", st.quiet_mode);
+        cJSON_AddBoolToObject(root, "night", st.night_mode);
+        cJSON_AddStringToObject(root, "power_tier", t2_power_tier_name(pwr.tier));
+        cJSON_AddNumberToObject(root, "cc1_mv", pwr.cc1_mv);
+        cJSON_AddNumberToObject(root, "cc2_mv", pwr.cc2_mv);
+
+        char *s = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (s) {
+            printf("@T2 %s\n", s);
+            free(s);
+        }
+        return 0;
+    }
+
+    if (strcmp(argv[1], "scan") == 0) {
+        char *buf = malloc(1536);
+        if (!buf) return 1;
+        t2_wifi_scan_json(buf, 1536);
+        printf("@T2 %s\n", buf);
+        free(buf);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "set") == 0 && argc >= 3) {
+        /* Reassemble JSON argument in case spaces split argv */
+        char raw[1024] = {0};
+        size_t pos = 0;
+        for (int i = 2; i < argc && pos + 2 < sizeof(raw); i++) {
+            if (i > 2) raw[pos++] = ' ';
+            size_t l = strlen(argv[i]);
+            if (pos + l >= sizeof(raw)) l = sizeof(raw) - 1 - pos;
+            memcpy(raw + pos, argv[i], l);
+            pos += l;
+        }
+        raw[pos] = '\0';
+
+        cJSON *root = cJSON_Parse(raw);
+        if (!root) {
+            printf("@T2 {\"ok\":false,\"error\":\"invalid_json\"}\n");
+            return 1;
+        }
+        t2_config_t cfg;
+        t2_config_get(&cfg);
+        t2_config_t old_cfg = cfg;
+        bool wifi_changed = false;
+        const char *v = NULL;
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "wifi_ssid"))) != NULL) {
+            strncpy(cfg.wifi_ssid, v, sizeof(cfg.wifi_ssid) - 1);
+            cfg.wifi_ssid[sizeof(cfg.wifi_ssid) - 1] = '\0';
+            wifi_changed = true;
+        }
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "wifi_pass"))) != NULL) {
+            strncpy(cfg.wifi_pass, v, sizeof(cfg.wifi_pass) - 1);
+            cfg.wifi_pass[sizeof(cfg.wifi_pass) - 1] = '\0';
+            wifi_changed = true;
+        }
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "core_url"))) != NULL) {
+            strncpy(cfg.core_url, v, sizeof(cfg.core_url) - 1);
+            cfg.core_url[sizeof(cfg.core_url) - 1] = '\0';
+        }
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "core_token"))) != NULL) {
+            strncpy(cfg.core_token, v, sizeof(cfg.core_token) - 1);
+            cfg.core_token[sizeof(cfg.core_token) - 1] = '\0';
+        }
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "mode"))) != NULL) {
+            cfg.voice_mode = (strcmp(v, "classic") == 0) ? T2_VOICE_CLASSIC : T2_VOICE_DUPLEX;
+        }
+        cJSON *vol = cJSON_GetObjectItem(root, "volume");
+        if (cJSON_IsNumber(vol)) {
+            int vp = vol->valueint;
+            if (vp < 0) vp = 0;
+            if (vp > 100) vp = 100;
+            cfg.volume_pct = (uint8_t)vp;
+            t2_status_set_volume(cfg.volume_pct, true);
+            t2_audio_set_volume(cfg.volume_pct);
+        }
+        cJSON_Delete(root);
+        esp_err_t save_err = t2_config_set(&cfg);
+        if (strcmp(old_cfg.core_url, cfg.core_url) != 0 || strcmp(old_cfg.core_token, cfg.core_token) != 0) {
+            t2_link_restart(cfg.core_url, cfg.core_token);
+        }
+        if (wifi_changed && cfg.wifi_ssid[0]) {
+            t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
+        }
+        printf(save_err == ESP_OK ? "@T2 {\"ok\":true}\n" : "@T2 {\"ok\":false,\"error\":\"nvs\"}\n");
+        return 0;
+    }
+
+    printf("@T2 {\"error\":\"unknown subcommand\"}\n");
+    return 1;
+}
+
+static int cmd_usb_link(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    t2_usb_link_run_blocking();
+    return 0;
+}
+
+static int cmd_reboot(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    printf("Rebooting T2...\n");
+    t2_leds_off();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+    return 0;
+}
+
+esp_err_t t2_cli_init(void)
+{
+    esp_console_repl_t *repl = NULL;
+    esp_console_repl_config_t repl_cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    repl_cfg.prompt = "t2> ";
+    /* `t2cfg set {...}` with SSID + password + URL + token easily passes 256 chars */
+    repl_cfg.max_cmdline_length = 1024;
+    /* usb_link's RX loop, JSON parsing and Wi-Fi scans (16 AP records) all run on this task */
+    repl_cfg.task_stack_size = 8192;
+
+    esp_console_dev_usb_serial_jtag_config_t usb_cfg = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+    esp_err_t err = esp_console_new_repl_usb_serial_jtag(&usb_cfg, &repl_cfg, &repl);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "USB-Serial-JTAG REPL init skipped: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    const esp_console_cmd_t cmds[] = {
+        { .command = "status", .help = "Show full T2 status & audio meters", .func = cmd_status },
+        { .command = "power",  .help = "Sample USB-C CC1/CC2 & power tier",   .func = cmd_power },
+        { .command = "i2c",    .help = "Scan I2C bus (0x18 ES8311, 0x40 ES7210)", .func = cmd_i2c },
+        { .command = "mic",    .help = "Print live ES7210 R/L/EchoRef dBFS [secs]", .func = cmd_mic },
+        { .command = "tone",   .help = "Play test tone [freq_hz] [ms] [amp]", .func = cmd_tone },
+        { .command = "vol",    .help = "Get/set volume percentage (0-100)",   .func = cmd_vol },
+        { .command = "leds",   .help = "Preview LED state (wake/listen/think/work/speak/...)", .func = cmd_leds },
+        { .command = "wifi",   .help = "Set Wi-Fi: wifi <ssid> [pass] | wifi setup", .func = cmd_wifi },
+        { .command = "server", .help = "Set Core URL: server <ws://...> [token]", .func = cmd_server },
+        { .command = "mode",   .help = "Set voice mode: duplex | classic",    .func = cmd_mode },
+        { .command = "gain",   .help = "Tune ES7210 PGA: gain <mic|echo> <dB>", .func = cmd_gain },
+        { .command = "timer",    .help = "Local timer: timer <secs> [label] | timer clear", .func = cmd_timer },
+        { .command = "t2cfg",    .help = "Machine JSON setup API: t2cfg <get|scan|set> [json]", .func = cmd_t2cfg },
+        { .command = "usb_link", .help = "Enter framed binary USB Franklin Link mode", .func = cmd_usb_link },
+        { .command = "reboot",   .help = "Restart ESP32-S3",                    .func = cmd_reboot },
+    };
+
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+        esp_console_cmd_register(&cmds[i]);
+    }
+
+    ESP_ERROR_CHECK(esp_console_start_repl(repl));
+    ESP_LOGI(TAG, "USB-Serial-JTAG CLI ready (type 'status' or 'help')");
+    return ESP_OK;
+}

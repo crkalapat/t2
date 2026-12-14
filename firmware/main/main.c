@@ -1,0 +1,620 @@
+/**
+ * @file main.c
+ * @brief T2 Voice Endpoint Conductor — fast, reliable ESP32-S3 voice loop.
+ *
+ * Boot sequence (power-safe for both 500 mA USB ports & 1.5A/3A USB-C chargers):
+ *   1. NVS config + shared state
+ *   2. USB-C CC1/CC2 ADC sense -> enforces LED current cap & volume cap BEFORE
+ *      turning on LEDs, speaker amp, or Wi-Fi radio!
+ *   3. 15-LED RMT perimeter ring (instant boot rainbow)
+ *   4. Synthesize harmonic earcons in PSRAM
+ *   5. Shared I2C + Full-duplex I2S TDM + ES7210 (R, L, EchoRef) + ES8311 + PAM8302A
+ *   6. Core-1 ESP-SR AFE (2-mic AEC + NS + VAD) + pluggable Stage-1 wake ("Franklin")
+ *   7. 4-corner buttons + hardware mute latch sense (GPIO40) + local timers
+ *   8. USB-Serial/JTAG bring-up CLI
+ *   9. Wi-Fi STA (PS-OFF) + persistent Franklin Link WebSocket -> Core
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cJSON.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+#include "t2_audio.h"
+#include "t2_board.h"
+#include "t2_buttons.h"
+#include "t2_cli.h"
+#include "t2_codec.h"
+#include "t2_leds.h"
+#include "t2_link.h"
+#include "t2_power.h"
+#include "t2_sounds.h"
+#include "t2_state.h"
+#include "t2_timers.h"
+#include "t2_usb_link.h"
+#include "t2_wifi.h"
+
+static const char *TAG = "t2_main";
+
+typedef enum {
+    EV_AUDIO_WAKE = 0,
+    EV_AUDIO_BARGE_IN,
+    EV_AUDIO_VAD_START,
+    EV_AUDIO_VAD_END,
+    EV_BTN_ACTION_TAP,
+    EV_BTN_ACTION_HOLD,
+    EV_BTN_ACTION_LONG_HOLD,
+    EV_BTN_VOL_UP,
+    EV_BTN_VOL_DOWN,
+    EV_BTN_WIFI_SETUP,
+    EV_BTN_MUTE_CHANGED,
+    EV_WIFI_CHANGED,
+    EV_LINK_CHANGED,
+    EV_LINK_JSON,
+} app_ev_type_t;
+
+typedef struct {
+    app_ev_type_t type;
+    bool flag;
+    char *json; /* heap-owned for EV_LINK_JSON */
+} app_ev_t;
+
+static QueueHandle_t s_ev_q = NULL;
+static volatile bool s_link_started = false;
+
+static void post_ev(app_ev_type_t type, bool flag, char *json)
+{
+    if (!s_ev_q) {
+        free(json);
+        return;
+    }
+    app_ev_t ev = { .type = type, .flag = flag, .json = json };
+    if (xQueueSend(s_ev_q, &ev, 0) != pdTRUE) {
+        free(json);
+    }
+}
+
+/* ---- Callbacks from subsystems -> single conductor queue ---- */
+static void on_audio_event(t2_audio_event_t evt, void *ctx)
+{
+    (void)ctx;
+    switch (evt) {
+        case T2_AUDIO_EVT_WAKE:      post_ev(EV_AUDIO_WAKE, false, NULL); break;
+        case T2_AUDIO_EVT_BARGE_IN:  post_ev(EV_AUDIO_BARGE_IN, false, NULL); break;
+        case T2_AUDIO_EVT_VAD_START: post_ev(EV_AUDIO_VAD_START, false, NULL); break;
+        case T2_AUDIO_EVT_VAD_END:   post_ev(EV_AUDIO_VAD_END, false, NULL); break;
+    }
+}
+
+static void on_audio_pcm(const int16_t *pcm16, size_t samples, void *ctx)
+{
+    (void)ctx;
+    /* Direct zero-copy binary PCM uplink on Core 1 -> WS */
+    t2_link_send_pcm(pcm16, samples);
+}
+
+static void on_button_event(t2_btn_event_t evt, bool muted, void *ctx)
+{
+    (void)ctx;
+    switch (evt) {
+        case T2_BTN_EVT_ACTION_TAP:       post_ev(EV_BTN_ACTION_TAP, false, NULL); break;
+        case T2_BTN_EVT_ACTION_HOLD:      post_ev(EV_BTN_ACTION_HOLD, false, NULL); break;
+        case T2_BTN_EVT_ACTION_LONG_HOLD: post_ev(EV_BTN_ACTION_LONG_HOLD, false, NULL); break;
+        case T2_BTN_EVT_VOL_UP:           post_ev(EV_BTN_VOL_UP, false, NULL); break;
+        case T2_BTN_EVT_VOL_DOWN:         post_ev(EV_BTN_VOL_DOWN, false, NULL); break;
+        case T2_BTN_EVT_WIFI_SETUP_COMBO: post_ev(EV_BTN_WIFI_SETUP, false, NULL); break;
+        case T2_BTN_EVT_MUTE_CHANGED:     post_ev(EV_BTN_MUTE_CHANGED, muted, NULL); break;
+    }
+}
+
+static void on_wifi_changed(bool connected, void *ctx)
+{
+    (void)ctx;
+    post_ev(EV_WIFI_CHANGED, connected, NULL);
+}
+
+static void on_link_connected(bool connected, void *ctx)
+{
+    (void)ctx;
+    post_ev(EV_LINK_CHANGED, connected, NULL);
+}
+
+static void on_link_json(const char *json_str, size_t len, void *ctx)
+{
+    (void)ctx;
+    char *copy = malloc(len + 1);
+    if (!copy) return;
+    memcpy(copy, json_str, len);
+    copy[len] = '\0';
+    post_ev(EV_LINK_JSON, false, copy);
+}
+
+static void on_link_audio(const int16_t *pcm16, size_t samples, void *ctx)
+{
+    (void)ctx;
+    t2_audio_playback_push(pcm16, samples);
+}
+
+static void on_timer_ring(const char *label, bool is_alarm, void *ctx)
+{
+    (void)ctx;
+    ESP_LOGI(TAG, "Local %s triggered: %s", is_alarm ? "alarm" : "timer", label);
+}
+
+/* ---- Helpers ---- */
+static t2_device_state_t parse_state(const char *s)
+{
+    if (!s) return T2_STATE_IDLE;
+    if (strcmp(s, "listening") == 0)    return T2_STATE_LISTENING;
+    if (strcmp(s, "transcribing") == 0) return T2_STATE_TRANSCRIBING;
+    if (strcmp(s, "thinking") == 0)     return T2_STATE_THINKING;
+    if (strcmp(s, "working") == 0)      return T2_STATE_WORKING;
+    if (strcmp(s, "speaking") == 0)     return T2_STATE_SPEAKING;
+    if (strcmp(s, "error") == 0)        return T2_STATE_ERROR;
+    if (strcmp(s, "alarm") == 0)        return T2_STATE_ALARM;
+    return T2_STATE_IDLE;
+}
+
+static t2_tint_t parse_tint(const char *s)
+{
+    if (!s) return T2_TINT_NONE;
+    if (strcmp(s, "done") == 0)    return T2_TINT_DONE;
+    if (strcmp(s, "waiting") == 0) return T2_TINT_WAITING;
+    if (strcmp(s, "failed") == 0)  return T2_TINT_FAILED;
+    return T2_TINT_NONE;
+}
+
+static t2_task_state_t parse_task_state(const char *s)
+{
+    if (!s) return T2_TASK_NONE;
+    if (strcmp(s, "running") == 0) return T2_TASK_RUNNING;
+    if (strcmp(s, "waiting") == 0) return T2_TASK_WAITING;
+    if (strcmp(s, "ready") == 0)   return T2_TASK_READY;
+    if (strcmp(s, "done") == 0)    return T2_TASK_DONE;
+    if (strcmp(s, "failed") == 0)  return T2_TASK_FAILED;
+    return T2_TASK_NONE;
+}
+
+static void apply_volume_step(int delta_pct)
+{
+    t2_status_t st;
+    t2_status_get(&st);
+    int next = (int)st.volume_pct + delta_pct;
+    if (next < 0) next = 0;
+    if (next > (int)st.volume_cap_pct) next = (int)st.volume_cap_pct;
+
+    t2_status_set_volume((uint8_t)next, true);
+    t2_audio_set_volume((uint8_t)next);
+    t2_config_save_volume((uint8_t)next);
+    t2_leds_notify_change();
+    t2_audio_play_sound(T2_SOUND_TICK);
+    t2_link_send_volume((uint8_t)next);
+}
+
+static void start_turn(const char *source, bool follow_up)
+{
+    t2_status_t st;
+    t2_config_t cfg;
+    t2_status_get(&st);
+    t2_config_get(&cfg);
+
+    if (st.muted) {
+        t2_audio_play_sound(T2_SOUND_ERROR);
+        return;
+    }
+
+    bool is_barge = t2_audio_is_playing() || (st.state == T2_STATE_SPEAKING);
+
+    /* Instant visual feedback (if button-triggered; voice wake already fired LEDs in audio_fetch_task!) */
+    if (strcmp(source, "voice") != 0) {
+        t2_leds_trigger_wake_instant();
+    }
+    if (is_barge) {
+        t2_audio_playback_stop(true);
+    }
+
+    t2_status_set_state(T2_STATE_LISTENING);
+    t2_leds_notify_change();
+
+    if (cfg.wake_chime && !follow_up && !is_barge) {
+        t2_audio_play_sound(T2_SOUND_WAKE);
+    }
+
+    if (!t2_link_is_connected()) {
+        ESP_LOGW(TAG, "Wake triggered while Core is disconnected");
+        t2_audio_play_sound(T2_SOUND_ERROR);
+        t2_status_set_state(T2_STATE_ERROR);
+        t2_leds_notify_change();
+        return;
+    }
+
+    /* Flush preroll: 1.4 s for voice wake (gives Core Stage-2 full context of "Franklin"),
+     * 600 ms for barge-in/follow-up */
+    int preroll_ms = (strcmp(source, "button") == 0) ? 0 : (is_barge ? 700 : (follow_up ? 400 : 1400));
+    t2_link_send_wake(source, follow_up, is_barge, preroll_ms);
+    t2_audio_set_streaming(true, preroll_ms > 0, preroll_ms);
+}
+
+static void handle_core_json(const char *json_str)
+{
+    cJSON *root = cJSON_Parse(json_str);
+    if (!root) return;
+
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(root, "type"));
+    if (!type) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    if (strcmp(type, "state") == 0) {
+        t2_device_state_t st = parse_state(cJSON_GetStringValue(cJSON_GetObjectItem(root, "state")));
+        t2_tint_t tint = parse_tint(cJSON_GetStringValue(cJSON_GetObjectItem(root, "tint")));
+        t2_status_set_state_tint(st, tint);
+        if (st == T2_STATE_IDLE) {
+            t2_audio_playback_duck(false);
+        }
+        t2_leds_notify_change();
+    } else if (strcmp(type, "stream_ctrl") == 0) {
+        cJSON *en = cJSON_GetObjectItem(root, "streaming");
+        if (cJSON_IsBool(en)) {
+            t2_audio_set_streaming(cJSON_IsTrue(en), false, 0);
+        }
+    } else if (strcmp(type, "live") == 0) {
+        bool active  = cJSON_IsTrue(cJSON_GetObjectItem(root, "active"));
+        bool standby = cJSON_IsTrue(cJSON_GetObjectItem(root, "standby"));
+        t2_status_set_live(active, standby);
+        t2_audio_set_streaming(active, false, 0);
+        t2_leds_notify_change();
+    } else if (strcmp(type, "audio_stop") == 0) {
+        t2_audio_playback_stop(true);
+    } else if (strcmp(type, "wake_reject") == 0) {
+        /* Stage-2 rejected false Stage-1 wake: restore ducked volume cleanly */
+        ESP_LOGI(TAG, "Core rejected Stage-1 wake (false trigger)");
+        t2_status_t st;
+        t2_status_get(&st);
+        /* A false wake during an open live session must not cut the session's uplink */
+        t2_audio_set_streaming(st.live_active, false, 0);
+        t2_audio_playback_duck(false);
+        t2_status_set_state(t2_audio_is_playing() ? T2_STATE_SPEAKING
+                            : (st.live_active ? T2_STATE_LISTENING : T2_STATE_IDLE));
+        t2_leds_notify_change();
+    } else if (strcmp(type, "task") == 0) {
+        t2_task_state_t ts = parse_task_state(cJSON_GetStringValue(cJSON_GetObjectItem(root, "state")));
+        cJSON *p = cJSON_GetObjectItem(root, "progress");
+        float prog = cJSON_IsNumber(p) ? (float)p->valuedouble : 0.0f;
+        t2_status_set_task(ts, prog);
+        t2_leds_notify_change();
+    } else if (strcmp(type, "sound") == 0) {
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(root, "id"));
+        if (id) {
+            if (strcmp(id, "wake") == 0)       t2_audio_play_sound(T2_SOUND_WAKE);
+            else if (strcmp(id, "error") == 0) t2_audio_play_sound(T2_SOUND_ERROR);
+            else if (strcmp(id, "done") == 0)  t2_audio_play_sound(T2_SOUND_DONE);
+            else if (strcmp(id, "tick") == 0)  t2_audio_play_sound(T2_SOUND_TICK);
+            else if (strcmp(id, "alarm") == 0) t2_audio_play_sound(T2_SOUND_ALARM);
+            else if (strcmp(id, "timer") == 0) t2_audio_play_sound(T2_SOUND_TIMER);
+        }
+    } else if (strcmp(type, "set_volume") == 0) {
+        cJSON *pct = cJSON_GetObjectItem(root, "pct");
+        if (cJSON_IsNumber(pct)) {
+            int v = pct->valueint;
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            t2_status_set_volume((uint8_t)v, true);
+            t2_status_t st;
+            t2_status_get(&st);
+            t2_audio_set_volume(st.volume_pct);
+            t2_config_save_volume(st.volume_pct);
+            t2_leds_notify_change();
+        }
+    } else if (strcmp(type, "set_quiet") == 0) {
+        bool q = cJSON_IsTrue(cJSON_GetObjectItem(root, "quiet"));
+        t2_status_set_quiet(q);
+        t2_config_save_quiet(q);
+        t2_leds_notify_change();
+    } else if (strcmp(type, "set_night") == 0) {
+        bool n = cJSON_IsTrue(cJSON_GetObjectItem(root, "night"));
+        t2_status_set_night(n);
+        t2_config_save_night(n);
+        t2_leds_notify_change();
+    } else if (strcmp(type, "timer_add") == 0) {
+        const char *lbl = cJSON_GetStringValue(cJSON_GetObjectItem(root, "label"));
+        cJSON *sec = cJSON_GetObjectItem(root, "seconds");
+        bool is_alarm = cJSON_IsTrue(cJSON_GetObjectItem(root, "is_alarm"));
+        if (cJSON_IsNumber(sec) && sec->valueint > 0) {
+            t2_timers_add(lbl ? lbl : "Timer", sec->valueint, is_alarm);
+        }
+    } else if (strcmp(type, "timer_cancel") == 0) {
+        const char *lbl = cJSON_GetStringValue(cJSON_GetObjectItem(root, "label"));
+        t2_timers_cancel(lbl);
+    } else if (strcmp(type, "wifi_scan") == 0) {
+        char *buf = malloc(1536);
+        if (buf) {
+            t2_wifi_scan_json(buf, 1536);
+            char *resp = malloc(1600);
+            if (resp) {
+                snprintf(resp, 1600, "{\"type\":\"wifi_scan_result\",\"data\":%s}", buf);
+                t2_link_send_json(resp);
+                free(resp);
+            }
+            free(buf);
+        }
+    } else if (strcmp(type, "config_update") == 0) {
+        t2_config_t cfg;
+        t2_config_get(&cfg);
+        t2_config_t old_cfg = cfg;
+        bool wifi_changed = false;
+        const char *v = NULL;
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "wifi_ssid"))) != NULL && v[0]) {
+            strncpy(cfg.wifi_ssid, v, sizeof(cfg.wifi_ssid) - 1);
+            cfg.wifi_ssid[sizeof(cfg.wifi_ssid) - 1] = '\0';
+            wifi_changed = true;
+        }
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "wifi_pass"))) != NULL) {
+            strncpy(cfg.wifi_pass, v, sizeof(cfg.wifi_pass) - 1);
+            cfg.wifi_pass[sizeof(cfg.wifi_pass) - 1] = '\0';
+            wifi_changed = true;
+        }
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "core_url"))) != NULL && v[0]) {
+            strncpy(cfg.core_url, v, sizeof(cfg.core_url) - 1);
+            cfg.core_url[sizeof(cfg.core_url) - 1] = '\0';
+        }
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "core_token"))) != NULL) {
+            strncpy(cfg.core_token, v, sizeof(cfg.core_token) - 1);
+            cfg.core_token[sizeof(cfg.core_token) - 1] = '\0';
+        }
+        if ((v = cJSON_GetStringValue(cJSON_GetObjectItem(root, "mode"))) != NULL) {
+            cfg.voice_mode = (strcmp(v, "classic") == 0) ? T2_VOICE_CLASSIC : T2_VOICE_DUPLEX;
+        }
+        esp_err_t save_err = t2_config_set(&cfg);
+        /* Reply first: a Wi-Fi or Core URL change below may drop the link this came in on */
+        t2_link_send_json(save_err == ESP_OK ? "{\"type\":\"config_saved\",\"ok\":true}"
+                                             : "{\"type\":\"config_saved\",\"ok\":false}");
+        if (strcmp(old_cfg.core_url, cfg.core_url) != 0 || strcmp(old_cfg.core_token, cfg.core_token) != 0) {
+            t2_link_restart(cfg.core_url, cfg.core_token);
+        }
+        if (wifi_changed && cfg.wifi_ssid[0]) {
+            t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
+        }
+    }
+
+    cJSON_Delete(root);
+}
+
+static void conductor_task(void *arg)
+{
+    (void)arg;
+    app_ev_t ev;
+
+    while (xQueueReceive(s_ev_q, &ev, portMAX_DELAY) == pdTRUE) {
+        t2_status_t st;
+        t2_status_get(&st);
+
+        switch (ev.type) {
+            case EV_AUDIO_WAKE:
+                if (t2_timers_is_ringing()) {
+                    t2_timers_dismiss_ringing();
+                } else {
+                    start_turn("voice", false);
+                }
+                break;
+
+            case EV_AUDIO_BARGE_IN:
+                t2_status_set_state(T2_STATE_LISTENING);
+                t2_leds_notify_change();
+                t2_link_send_barge_in("voice");
+                /* Only replay preroll if the uplink was off; in a live session those 300 ms were
+                 * already streamed and replaying them makes the model hear the words twice. */
+                t2_audio_set_streaming(true, !t2_audio_is_streaming(), 300);
+                break;
+
+            case EV_AUDIO_VAD_START:
+                /* In live standby follow-up window, simply speaking reopens the duplex session! */
+                if (st.live_standby && st.state == T2_STATE_IDLE && !st.muted) {
+                    ESP_LOGI(TAG, "Follow-up voice detected during standby -> reopening live session");
+                    start_turn("voice", true);
+                } else if (st.state == T2_STATE_LISTENING || st.live_active) {
+                    t2_link_send_vad(true);
+                }
+                break;
+
+            case EV_AUDIO_VAD_END:
+                if (st.state == T2_STATE_LISTENING || st.live_active) {
+                    t2_link_send_vad(false);
+                }
+                break;
+
+            case EV_BTN_ACTION_TAP:
+                if (t2_timers_is_ringing()) {
+                    t2_timers_dismiss_ringing();
+                } else if (t2_audio_is_playing() || st.state == T2_STATE_SPEAKING) {
+                    t2_audio_playback_stop(true);
+                    t2_audio_set_streaming(false, false, 0);
+                    t2_link_send_stop(false);
+                    t2_status_set_state(T2_STATE_IDLE);
+                    t2_leds_notify_change();
+                } else if (st.task_state == T2_TASK_READY) {
+                    /* Quiet mode: tap Action to read out waiting agent result */
+                    t2_link_send_read_held();
+                } else if (st.state == T2_STATE_LISTENING) {
+                    t2_audio_set_streaming(false, false, 0);
+                    t2_link_send_stop(false);
+                    t2_status_set_state(T2_STATE_IDLE);
+                    t2_leds_notify_change();
+                } else {
+                    start_turn("button", false);
+                }
+                break;
+
+            case EV_BTN_ACTION_HOLD:
+                ESP_LOGI(TAG, "Action hold -> cancel everything & reset conversation");
+                t2_timers_dismiss_ringing();
+                t2_audio_playback_stop(true);
+                t2_audio_set_streaming(false, false, 0);
+                t2_link_send_stop(true);
+                t2_status_set_live(false, false);
+                t2_status_set_task(T2_TASK_NONE, 0.0f);
+                t2_status_set_state(T2_STATE_IDLE);
+                t2_audio_play_sound(T2_SOUND_MUTE_ON);
+                t2_leds_notify_change();
+                break;
+
+            case EV_BTN_ACTION_LONG_HOLD:
+                ESP_LOGI(TAG, "Action 5 s hold -> rebooting");
+                t2_leds_off();
+                vTaskDelay(pdMS_TO_TICKS(150));
+                esp_restart();
+                break;
+
+            case EV_BTN_VOL_UP:
+                apply_volume_step(+5);
+                break;
+
+            case EV_BTN_VOL_DOWN:
+                apply_volume_step(-5);
+                break;
+
+            case EV_BTN_WIFI_SETUP:
+                if (t2_wifi_is_setup_active()) {
+                    t2_wifi_stop_setup_portal();
+                    t2_config_t cfg;
+                    t2_config_get(&cfg);
+                    if (cfg.wifi_ssid[0]) t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
+                } else {
+                    t2_wifi_start_setup_portal();
+                }
+                break;
+
+            case EV_BTN_MUTE_CHANGED:
+                t2_status_set_muted(ev.flag);
+                if (ev.flag) {
+                    t2_audio_set_streaming(false, false, 0);
+                    if (st.state == T2_STATE_LISTENING) {
+                        t2_status_set_state(T2_STATE_IDLE); /* idle scene shows the red mute ring */
+                    }
+                    t2_audio_play_sound(T2_SOUND_MUTE_ON);
+                } else {
+                    t2_audio_play_sound(T2_SOUND_MUTE_OFF);
+                }
+                t2_link_send_mute(ev.flag);
+                t2_leds_notify_change();
+                break;
+
+            case EV_WIFI_CHANGED: {
+                t2_status_set_network(ev.flag, t2_link_is_connected());
+                t2_leds_notify_change();
+                if (ev.flag && !s_link_started) {
+                    t2_config_t cfg;
+                    t2_config_get(&cfg);
+                    t2_link_callbacks_t cbs = {
+                        .on_connected = on_link_connected,
+                        .on_json      = on_link_json,
+                        .on_audio     = on_link_audio,
+                        .ctx          = NULL,
+                    };
+                    if (t2_link_start(cfg.core_url, cfg.core_token, &cbs) == ESP_OK) {
+                        s_link_started = true;
+                    } else {
+                        ESP_LOGW(TAG, "Franklin Link not started (core_url='%s')", cfg.core_url);
+                    }
+                }
+                break;
+            }
+
+            case EV_LINK_CHANGED: {
+                bool core_up = t2_link_is_connected();
+                t2_status_set_network(t2_wifi_is_connected(), core_up);
+                if (!core_up) {
+                    t2_audio_set_streaming(false, false, 0);
+                    t2_status_set_live(false, false);
+                } else if (t2_usb_link_is_active()) {
+                    t2_audio_play_sound(T2_SOUND_TICK);
+                }
+                t2_leds_notify_change();
+                break;
+            }
+
+            case EV_LINK_JSON:
+                if (ev.json) {
+                    handle_core_json(ev.json);
+                    free(ev.json);
+                }
+                break;
+        }
+    }
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "T2 Voice Endpoint booting (ESP32-S3-WROOM-1U-N16R8)");
+
+    /* 1. Load NVS settings & shared status */
+    ESP_ERROR_CHECK(t2_state_init());
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+
+    /* 2. Sense USB-C CC1/CC2 BEFORE turning on LEDs, amp, or Wi-Fi radio */
+    t2_power_info_t pwr;
+    ESP_ERROR_CHECK(t2_power_init(cfg.high_power_ok));
+    t2_power_get_info(&pwr);
+    t2_status_set_volume_cap(pwr.max_volume_pct);
+
+    /* 3. Start 15-LED ring (under CC current budget) */
+    ESP_ERROR_CHECK(t2_leds_init(pwr.max_led_ma, cfg.led_brightness));
+
+    /* 4. Synthesize earcons in PSRAM */
+    ESP_ERROR_CHECK(t2_sounds_init());
+
+    /* 5. Conductor event queue */
+    s_ev_q = xQueueCreate(32, sizeof(app_ev_t));
+    xTaskCreatePinnedToCore(conductor_task, "t2_conductor", 6144, NULL, 5, NULL, 0);
+
+    /* 6. Bring up audio hardware (I2C + full-duplex I2S TDM + ES7210 + ES8311 + PAM8302A) */
+    esp_err_t codec_err = t2_codec_init(cfg.mic_gain_db, cfg.echo_gain_db);
+    if (codec_err == ESP_OK) {
+        ESP_ERROR_CHECK(t2_audio_init(on_audio_event, on_audio_pcm, NULL));
+        t2_audio_set_barge_in_voice(cfg.barge_in_voice);
+    } else {
+        ESP_LOGW(TAG, "Codec init returned %s — LEDs, buttons, Wi-Fi & CLI still active for bring-up",
+                 esp_err_to_name(codec_err));
+    }
+
+    /* 7. Buttons, hardware mute latch, and local timers */
+    ESP_ERROR_CHECK(t2_buttons_init(on_button_event, NULL));
+    t2_status_set_muted(t2_buttons_is_hw_muted());
+    ESP_ERROR_CHECK(t2_timers_init(on_timer_ring, NULL));
+
+    /* 8. Register USB Link callbacks (takes priority over Wi-Fi whenever plugged into a PC) */
+    t2_link_callbacks_t usb_cbs = {
+        .on_connected = on_link_connected,
+        .on_json      = on_link_json,
+        .on_audio     = on_link_audio,
+        .ctx          = NULL,
+    };
+    ESP_ERROR_CHECK(t2_usb_link_init(&usb_cbs));
+
+    /* 9. Interactive USB-Serial/JTAG bring-up console + `t2cfg` / `usb_link` */
+    t2_cli_init();
+
+    /* 10. Wi-Fi STA (or stay ready for USB / SoftAP setup if no SSID yet) */
+    ESP_ERROR_CHECK(t2_wifi_init(on_wifi_changed, NULL));
+    if (cfg.wifi_ssid[0]) {
+        t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
+    }
+
+    /* Transition smoothly from boot rainbow to IDLE */
+    vTaskDelay(pdMS_TO_TICKS(600));
+    t2_status_t boot_st;
+    t2_status_get(&boot_st);
+    if (boot_st.state == T2_STATE_BOOT) { /* don't clobber SETUP / LISTENING set meanwhile */
+        t2_status_set_state(T2_STATE_IDLE);
+    }
+    t2_leds_notify_change();
+    ESP_LOGI(TAG, "T2 ready.");
+}

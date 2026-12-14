@@ -1,0 +1,498 @@
+/**
+ * @file t2_leds.c
+ * @brief 15-LED SK6812MINI-012 perimeter ring animations @ 60 fps over RMT.
+ *
+ * Designed specifically for T2's 80x80 mm square perimeter ring:
+ *   - Sub-10 ms wake-to-light response via direct FreeRTOS task notification.
+ *   - Vertical volume bar on the LEFT strip (LED13..LED16, indices 11..14,
+ *     bottom->top matching SW4 Vol- to SW3 Vol+).
+ *   - Dynamic per-frame current budgeting honoring USB-C CC power tiers.
+ */
+
+#include "t2_leds.h"
+#include "t2_board.h"
+#include "t2_state.h"
+
+#include <math.h>
+#include <string.h>
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "led_strip.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static const char *TAG = "t2_leds";
+
+#define LED_FPS             60
+#define LED_PERIOD_MS       16
+#define NOTIFY_WAKE         (1U << 0)
+#define NOTIFY_CHANGE       (1U << 1)
+
+/* SK6812MINI-012 draws ~12 mA per channel at 255 (36 mA full white) */
+#define LED_MA_PER_CH_FULL  12.0f
+
+typedef struct {
+    float r, g, b;
+} rgb_t;
+
+/* Exact physical perimeter coordinates derived from CPL-T2.csv (board center 140, -140):
+ *   angle_01: 0.0 at top-center (USB-C / mic axis), increasing clockwise 0..1 around the ring.
+ *   dist_top: 0.0 at top-center, 1.0 at bottom-center (for symmetric top->bottom blooms).
+ */
+typedef struct {
+    float angle_01;
+    float dist_top;
+} led_geom_t;
+
+static const led_geom_t s_geom[T2_LED_COUNT] = {
+    /* Top bar (LED2..LED5, left -> right) */
+    { 0.916f, 0.14f }, /* 0: LED2 (top-left)  */
+    { 0.962f, 0.05f }, /* 1: LED3 (top-mid-L) */
+    { 0.038f, 0.05f }, /* 2: LED4 (top-mid-R) */
+    { 0.084f, 0.14f }, /* 3: LED5 (top-right) */
+    /* Right bar (LED6..LED8, top -> bottom; LED1 mute LED sits above LED6) */
+    { 0.200f, 0.36f }, /* 4: LED6 */
+    { 0.265f, 0.52f }, /* 5: LED7 */
+    { 0.325f, 0.68f }, /* 6: LED8 */
+    /* Bottom bar (LED9..LED12, right -> left) */
+    { 0.416f, 0.86f }, /* 7: LED9  (bot-right) */
+    { 0.471f, 0.96f }, /* 8: LED10 (bot-mid-R) */
+    { 0.529f, 0.96f }, /* 9: LED11 (bot-mid-L) */
+    { 0.584f, 0.86f }, /* 10: LED12 (bot-left) */
+    /* Left bar (LED13..LED16, bottom -> top: VERTICAL VOLUME BAR!) */
+    { 0.671f, 0.68f }, /* 11: LED13 (bottom, above Vol Down SW4) */
+    { 0.722f, 0.54f }, /* 12: LED14 (lower-mid) */
+    { 0.778f, 0.40f }, /* 13: LED15 (upper-mid) */
+    { 0.829f, 0.26f }, /* 14: LED16 (top, below Vol Up SW3) */
+};
+
+/* Color palette matching Tesseract v1 design language */
+static const rgb_t C_CYAN   = { 0.00f, 0.78f, 1.00f };
+static const rgb_t C_BLUE   = { 0.10f, 0.30f, 1.00f };
+static const rgb_t C_VIOLET = { 0.52f, 0.22f, 1.00f };
+static const rgb_t C_GOLD   = { 1.00f, 0.60f, 0.08f };
+static const rgb_t C_WHITE  = { 0.78f, 0.90f, 1.00f };
+static const rgb_t C_RED    = { 1.00f, 0.04f, 0.02f };
+static const rgb_t C_ORANGE = { 1.00f, 0.35f, 0.04f };
+static const rgb_t C_GREEN  = { 0.10f, 1.00f, 0.30f };
+static const rgb_t C_WARM   = { 1.00f, 0.68f, 0.35f };
+static const rgb_t C_AMBER  = { 1.00f, 0.48f, 0.00f };
+
+static led_strip_handle_t s_strip = NULL;
+static TaskHandle_t s_led_task = NULL;
+static volatile uint16_t s_max_ma = T2_PWR_USBC_SAFE_LED_MA_MAX;
+static volatile float s_user_bright = 0.70f;
+static volatile int64_t s_wake_flash_us = 0;
+static volatile bool s_forced_off = false;   /* Set before reboot: render loop stops writing */
+
+static inline float clampf(float x, float lo, float hi)
+{
+    return (x < lo) ? lo : ((x > hi) ? hi : x);
+}
+
+static inline float smoothstep(float x)
+{
+    x = clampf(x, 0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+static inline rgb_t rgb_scale(rgb_t c, float k)
+{
+    return (rgb_t){ c.r * k, c.g * k, c.b * k };
+}
+
+static inline rgb_t rgb_mix(rgb_t a, rgb_t b, float k)
+{
+    k = clampf(k, 0.0f, 1.0f);
+    return (rgb_t){
+        a.r + (b.r - a.r) * k,
+        a.g + (b.g - a.g) * k,
+        a.b + (b.b - a.b) * k,
+    };
+}
+
+/* Circular wrap-around distance on [0, 1) */
+static inline float circ_dist(float a, float b)
+{
+    float d = fabsf(a - b);
+    return (d > 0.5f) ? (1.0f - d) : d;
+}
+
+static void render_scene(const t2_status_t *s, float t, float age, float wake_age,
+                         float *lvl_smooth, rgb_t out[T2_LED_COUNT])
+{
+    memset(out, 0, sizeof(rgb_t) * T2_LED_COUNT);
+
+    /* Fast-path instant wake bloom (< 10 ms from wake word hit!) overrides briefly */
+    if (wake_age >= 0.0f && wake_age < 0.32f) {
+        float radius = smoothstep(wake_age / 0.24f) * 1.15f;
+        rgb_t col = rgb_mix(C_WHITE, C_CYAN, smoothstep(wake_age / 0.30f));
+        for (int i = 0; i < T2_LED_COUNT; i++) {
+            float b = smoothstep((radius - s_geom[i].dist_top) * 4.5f + 0.35f);
+            out[i] = rgb_scale(col, 0.25f + 0.75f * b);
+        }
+        return;
+    }
+
+    t2_device_state_t scene = s->state;
+    /* Nothing ever clears ERROR, so after its flash + fade show the idle scene again (mute ring,
+     * offline dot, timers) instead of a dark ring forever */
+    if (scene == T2_STATE_ERROR && age >= 1.75f) {
+        scene = T2_STATE_IDLE;
+    }
+
+    switch (scene) {
+        case T2_STATE_BOOT: {
+            float fade_in = clampf(age * 2.5f, 0.0f, 1.0f);
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                float h = fmodf(s_geom[i].angle_01 + t * 0.55f, 1.0f);
+                out[i].r = (0.5f + 0.5f * cosf(2.0f * (float)M_PI * h)) * 0.65f * fade_in;
+                out[i].g = (0.5f + 0.5f * cosf(2.0f * (float)M_PI * (h + 0.333f))) * 0.65f * fade_in;
+                out[i].b = (0.5f + 0.5f * cosf(2.0f * (float)M_PI * (h + 0.667f))) * 0.65f * fade_in;
+            }
+            return;
+        }
+
+        case T2_STATE_LISTENING: {
+            float target = s->mic_rms;
+            *lvl_smooth += ((target > *lvl_smooth) ? 0.55f : 0.12f) * (target - *lvl_smooth);
+            rgb_t col = (s->tint == T2_TINT_WAITING) ? C_AMBER : C_CYAN;
+            float pulse = 0.05f * sinf(t * 3.5f);
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                float reach = 0.20f + (*lvl_smooth) * 0.90f;
+                float swell = smoothstep((reach - s_geom[i].dist_top) * 3.0f + 0.25f);
+                float k = 0.18f + 0.82f * swell * (0.35f + 0.65f * (*lvl_smooth)) + pulse;
+                out[i] = rgb_scale(col, clampf(k, 0.0f, 1.0f));
+            }
+            return;
+        }
+
+        case T2_STATE_TRANSCRIBING: {
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                float w = 0.5f + 0.5f * sinf(2.0f * (float)M_PI * (s_geom[i].angle_01 * 2.0f - t * 2.0f));
+                rgb_t col = rgb_mix(C_CYAN, C_BLUE, w);
+                out[i] = rgb_scale(col, 0.20f + 0.80f * w * w);
+            }
+            return;
+        }
+
+        case T2_STATE_THINKING:
+        case T2_STATE_WORKING: {
+            /* Smooth 360-degree circular comet around the perimeter ring */
+            rgb_t col = (s->state == T2_STATE_WORKING) ? C_GOLD : C_VIOLET;
+            float head = fmodf(t * 0.95f, 1.0f);
+            float tail = fmodf(head + 0.88f, 1.0f);
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                float d1 = circ_dist(s_geom[i].angle_01, head);
+                float d2 = circ_dist(s_geom[i].angle_01, tail);
+                float blob = expf(-(d1 / 0.11f) * (d1 / 0.11f));
+                float tr   = 0.40f * expf(-(d2 / 0.17f) * (d2 / 0.17f));
+                float k = 0.07f + 0.93f * ((blob > tr) ? blob : tr);
+                out[i] = rgb_scale(col, k);
+            }
+            return;
+        }
+
+        case T2_STATE_SPEAKING: {
+            float target = s->spk_rms;
+            *lvl_smooth += ((target > *lvl_smooth) ? 0.65f : 0.18f) * (target - *lvl_smooth);
+            rgb_t col = C_WHITE;
+            if (s->tint == T2_TINT_DONE)    col = rgb_mix(C_WHITE, C_GREEN, 0.70f);
+            if (s->tint == T2_TINT_WAITING) col = rgb_mix(C_WHITE, C_AMBER, 0.70f);
+            if (s->tint == T2_TINT_FAILED)  col = rgb_mix(C_WHITE, C_RED,   0.70f);
+
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                float r = 0.22f + 0.85f * (*lvl_smooth);
+                float body = smoothstep((r - s_geom[i].dist_top) * 2.8f + 0.25f);
+                float k = 0.12f + 0.88f * body * (0.35f + 0.65f * (*lvl_smooth));
+                out[i] = rgb_scale(col, clampf(k, 0.0f, 1.0f));
+            }
+            return;
+        }
+
+        case T2_STATE_ERROR: {
+            float k = 0.0f;
+            if (age < 0.75f) {
+                k = (fmodf(age, 0.36f) < 0.18f) ? 0.90f : 0.0f;
+            } else {
+                k = clampf(1.0f - (age - 0.75f), 0.0f, 1.0f) * 0.55f;
+            }
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                out[i] = rgb_scale(C_RED, k);
+            }
+            return;
+        }
+
+        case T2_STATE_ALARM: {
+            float freq = s->timer_ringing ? 1.7f : 1.0f;
+            float p = sinf((float)M_PI * t * freq);
+            p = p * p;
+            rgb_t col = s->timer_ringing ? C_GOLD : C_ORANGE;
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                out[i] = rgb_scale(col, 0.15f + 0.85f * p);
+            }
+            return;
+        }
+
+        case T2_STATE_SETUP: {
+            float head = fmodf(t * 0.65f, 1.0f);
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                float d = circ_dist(s_geom[i].angle_01, head);
+                float k = 0.05f + 0.75f * expf(-(d / 0.09f) * (d / 0.09f));
+                out[i] = rgb_scale(C_AMBER, k);
+            }
+            return;
+        }
+
+        case T2_STATE_IDLE:
+        default: {
+            float breathe = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * t / 3.0f);
+
+            /* Priority 1: Hardware mic mute always wins (privacy first!) */
+            if (s->muted) {
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    out[i] = rgb_scale(C_RED, 0.22f);
+                }
+            } else if (s->task_state == T2_TASK_WAITING) {
+                float head = fmodf(t * 0.75f, 1.0f);
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    float d = circ_dist(s_geom[i].angle_01, head);
+                    out[i] = rgb_scale(C_AMBER, 0.05f + 0.65f * expf(-(d / 0.09f) * (d / 0.09f)));
+                }
+            } else if (s->task_state == T2_TASK_FAILED) {
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    out[i] = rgb_scale(C_RED, 0.10f + 0.40f * breathe);
+                }
+            } else if (s->task_state == T2_TASK_READY || s->task_state == T2_TASK_DONE) {
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    out[i] = rgb_scale(C_GREEN, 0.10f + 0.45f * breathe);
+                }
+            } else if (s->task_state == T2_TASK_RUNNING) {
+                float prog = clampf(s->task_progress, 0.08f, 1.0f);
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    float frac = (float)i / (float)T2_LED_COUNT;
+                    float lit = smoothstep((prog - frac) * (float)T2_LED_COUNT + 0.5f);
+                    float edge = expf(-((frac - prog) * 10.0f) * ((frac - prog) * 10.0f))
+                               * (0.5f + 0.5f * sinf(t * 5.0f));
+                    out[i] = rgb_scale(C_VIOLET, 0.03f + 0.40f * lit + 0.35f * edge * lit);
+                }
+            } else if (s->timer_frac >= 0.0f) {
+                /* Draining warm ring around all 15 LEDs */
+                float level = 0.32f;
+                if (s->timer_left_s > 0.0f && s->timer_left_s < 10.0f) {
+                    level *= 0.55f + 0.45f * (0.5f + 0.5f * sinf(t * 2.0f * (float)M_PI));
+                }
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    float frac = (float)i / (float)T2_LED_COUNT;
+                    float lit = smoothstep((s->timer_frac - frac) * (float)T2_LED_COUNT + 0.5f);
+                    out[i] = rgb_scale(C_WARM, level * lit);
+                }
+            } else if (s->live_standby) {
+                /* Live duplex follow-up window: gentle breathing cyan on the top bar */
+                float k = 0.07f + 0.06f * sinf(2.0f * (float)M_PI * t / 2.2f);
+                for (int i = T2_LED_TOP_START; i < T2_LED_TOP_START + T2_LED_TOP_COUNT; i++) {
+                    out[i] = rgb_scale(C_CYAN, k);
+                }
+            }
+
+            /* Offline status dot on LED2 (top-left) when Wi-Fi or Core is disconnected */
+            if (!s->wifi_connected || !s->core_connected) {
+                float k = 0.08f + 0.22f * (0.5f + 0.5f * sinf(t * 2.2f));
+                out[0] = rgb_scale(C_GOLD, k);
+            }
+            return;
+        }
+    }
+}
+
+/**
+ * Vertical volume overlay on the LEFT strip (LED13..LED16, indices 11..14, bottom->top)
+ * directly between SW4 (Volume Down, bottom-left) and SW3 (Volume Up, top-left)!
+ */
+static void apply_volume_overlay(const t2_status_t *s, int64_t now_us, rgb_t frame[T2_LED_COUNT])
+{
+    if (s->volume_changed_us == 0) return;
+    float age = (float)(now_us - s->volume_changed_us) / 1e6f;
+    if (age < 0.0f || age >= 1.6f) return;
+
+    float k = (age < 1.25f) ? 1.0f : (1.0f - (age - 1.25f) / 0.35f);
+    k = clampf(k, 0.0f, 1.0f);
+
+    /* Dim non-left LEDs slightly so the vertical volume bar stands out cleanly */
+    for (int i = 0; i < T2_LED_COUNT; i++) {
+        if (i < T2_LED_LEFT_START || i >= T2_LED_LEFT_START + T2_LED_LEFT_COUNT) {
+            frame[i] = rgb_scale(frame[i], 1.0f - 0.55f * k);
+        }
+    }
+
+    /* Map 0..100% smoothly across the 4 vertical left-side LEDs (LED13 bottom -> LED16 top) */
+    float fill_leds = ((float)s->volume_pct / 100.0f) * (float)T2_LED_LEFT_COUNT;
+    for (int pos = 0; pos < T2_LED_LEFT_COUNT; pos++) {
+        int idx = T2_LED_LEFT_START + pos; /* 11=bottom (Vol-) .. 14=top (Vol+) */
+        float frac = clampf(fill_leds - (float)pos, 0.0f, 1.0f);
+        /* Crisp bright white for lit segment, faint track glow for unlit segment */
+        rgb_t bar = rgb_scale(C_WHITE, 0.04f + 0.90f * smoothstep(frac));
+        frame[idx] = rgb_mix(frame[idx], bar, k);
+    }
+}
+
+static void write_frame_with_power_cap(const rgb_t frame[T2_LED_COUNT], float bright_cap)
+{
+    uint8_t px[T2_LED_COUNT][3];
+    float est_ma = 0.0f;
+
+    for (int i = 0; i < T2_LED_COUNT; i++) {
+        float c[3] = { clampf(frame[i].r, 0.0f, 1.0f),
+                       clampf(frame[i].g, 0.0f, 1.0f),
+                       clampf(frame[i].b, 0.0f, 1.0f) };
+        for (int ch = 0; ch < 3; ch++) {
+            float g = powf(c[ch], 2.2f) * bright_cap * 255.0f + 0.5f;
+            uint8_t v = (g >= 255.0f) ? 255 : (uint8_t)g;
+            if (v == 0 && c[ch] > 0.05f) v = 1; /* Keep dim night states barely visible */
+            px[i][ch] = v;
+            est_ma += ((float)v / 255.0f) * LED_MA_PER_CH_FULL;
+        }
+    }
+
+    /* Enforce USB-C CC hardware current cap dynamically per frame */
+    float max_ma = (float)s_max_ma;
+    if (est_ma > max_ma && est_ma > 0.1f) {
+        float scale = max_ma / est_ma;
+        for (int i = 0; i < T2_LED_COUNT; i++) {
+            px[i][0] = (uint8_t)(px[i][0] * scale);
+            px[i][1] = (uint8_t)(px[i][1] * scale);
+            px[i][2] = (uint8_t)(px[i][2] * scale);
+        }
+    }
+
+    for (int i = 0; i < T2_LED_COUNT; i++) {
+        led_strip_set_pixel(s_strip, i, px[i][0], px[i][1], px[i][2]);
+    }
+    led_strip_refresh(s_strip);
+}
+
+static void leds_task(void *arg)
+{
+    (void)arg;
+    rgb_t prev[T2_LED_COUNT] = {0};
+    rgb_t from[T2_LED_COUNT] = {0};
+    rgb_t cur[T2_LED_COUNT]  = {0};
+    t2_device_state_t last_state = T2_STATE_BOOT;
+    int64_t fade_start_us = esp_timer_get_time();
+    int64_t t0_us = fade_start_us;
+    float lvl_smooth = 0.0f;
+
+    while (true) {
+        uint32_t bits = 0;
+        /* Wait at most 16 ms (60 fps), OR wake immediately in microseconds on wake/state change! */
+        xTaskNotifyWait(0, UINT32_MAX, &bits, pdMS_TO_TICKS(LED_PERIOD_MS));
+
+        int64_t now_us = esp_timer_get_time();
+        t2_status_t st;
+        t2_status_get(&st);
+
+        if (st.state != last_state) {
+            memcpy(from, prev, sizeof(from));
+            fade_start_us = now_us;
+            last_state = st.state;
+        }
+
+        float t = (float)(now_us - t0_us) / 1e6f;
+        float age = (float)(now_us - st.state_since_us) / 1e6f;
+        float wake_age = (s_wake_flash_us > 0) ? ((float)(now_us - s_wake_flash_us) / 1e6f) : -1.0f;
+
+        render_scene(&st, t, age, wake_age, &lvl_smooth, cur);
+
+        /* Cross-fade smoothly (220 ms), EXCEPT instant wake bloom & listening transition! */
+        float fade = clampf((float)(now_us - fade_start_us) / 220000.0f, 0.0f, 1.0f);
+        if (fade < 1.0f && st.state != T2_STATE_LISTENING && !(wake_age >= 0.0f && wake_age < 0.35f)) {
+            for (int i = 0; i < T2_LED_COUNT; i++) {
+                cur[i] = rgb_mix(from[i], cur[i], fade);
+            }
+        }
+
+        apply_volume_overlay(&st, now_us, cur);
+        memcpy(prev, cur, sizeof(prev));
+
+        float bright = st.night_mode ? 0.08f : s_user_bright;
+        if (s_forced_off) {
+            continue;
+        }
+        write_frame_with_power_cap(cur, bright);
+    }
+}
+
+esp_err_t t2_leds_init(uint16_t max_current_ma, float user_brightness)
+{
+    s_max_ma = max_current_ma;
+    s_user_bright = clampf(user_brightness, 0.05f, 1.0f);
+
+    led_strip_config_t strip_cfg = {
+        .strip_gpio_num = T2_LED_DATA_GPIO,
+        .max_leds = T2_LED_COUNT,
+        .led_model = LED_MODEL_SK6812,
+        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+        .flags = { .invert_out = false },
+    };
+    led_strip_rmt_config_t rmt_cfg = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 10 * 1000 * 1000, /* 10 MHz = 100 ns tick */
+        .mem_block_symbols = 64,
+        .flags = { .with_dma = false },
+    };
+
+    esp_err_t err = led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, &s_strip);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "RMT LED strip init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    led_strip_clear(s_strip);
+
+    /* High priority (8) on Core 0 so wake bloom fires within ~2 ms even while Core 1 runs ESP-SR */
+    xTaskCreatePinnedToCore(leds_task, "t2_leds", 4096, NULL, 8, &s_led_task, 0);
+    ESP_LOGI(TAG, "15-LED SK6812 ring ready on GPIO%d (cap=%u mA)", T2_LED_DATA_GPIO, max_current_ma);
+    return ESP_OK;
+}
+
+void t2_leds_set_power_budget(uint16_t max_current_ma)
+{
+    s_max_ma = max_current_ma;
+    t2_leds_notify_change();
+}
+
+void t2_leds_set_brightness(float user_brightness)
+{
+    s_user_bright = clampf(user_brightness, 0.05f, 1.0f);
+    t2_leds_notify_change();
+}
+
+void t2_leds_trigger_wake_instant(void)
+{
+    s_wake_flash_us = esp_timer_get_time();
+    if (s_led_task) {
+        xTaskNotify(s_led_task, NOTIFY_WAKE, eSetBits);
+    }
+}
+
+void t2_leds_notify_change(void)
+{
+    if (s_led_task) {
+        xTaskNotify(s_led_task, NOTIFY_CHANGE, eSetBits);
+    }
+}
+
+void t2_leds_off(void)
+{
+    /* SK6812s latch their last colour through a reset, so stop the render loop first or it
+     * repaints within 16 ms and the ring stays lit until the next boot clears it */
+    s_forced_off = true;
+    if (s_strip) {
+        vTaskDelay(pdMS_TO_TICKS(LED_PERIOD_MS + 4));
+        led_strip_clear(s_strip);
+    }
+}

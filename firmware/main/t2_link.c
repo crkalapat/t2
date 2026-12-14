@@ -1,0 +1,278 @@
+/**
+ * @file t2_link.c
+ * @brief Persistent WebSocket client implementing Franklin Link (binary PCM + JSON).
+ */
+
+#include "t2_link.h"
+#include "t2_board.h"
+#include "t2_state.h"
+#include "t2_usb_link.h"
+
+#include <stdio.h>
+#include <string.h>
+#include "esp_crt_bundle.h"
+#include "esp_log.h"
+#include "esp_websocket_client.h"
+
+static const char *TAG = "t2_link";
+
+static esp_websocket_client_handle_t s_ws = NULL;
+static t2_link_callbacks_t s_cbs = {0};
+static volatile bool s_connected = false;
+static bool s_started_once = false;
+static char s_auth_header[140];
+
+/* Binary PCM reassembly: esp_websocket_client hands a large frame over in pieces of whatever size
+ * the TCP reads returned, so a piece can end in the middle of a 16-bit sample. Carry the odd byte
+ * into the next piece and copy into an aligned buffer before treating it as int16. */
+static int16_t s_pcm_rx[1024];
+static uint8_t s_pcm_carry = 0;
+static bool s_pcm_has_carry = false;
+
+static void deliver_pcm_bytes(const uint8_t *data, size_t len)
+{
+    while (len > 0) {
+        size_t n_bytes = 0;
+        uint8_t *dst = (uint8_t *)s_pcm_rx;
+        if (s_pcm_has_carry) {
+            dst[n_bytes++] = s_pcm_carry;
+            s_pcm_has_carry = false;
+        }
+        size_t room = sizeof(s_pcm_rx) - n_bytes;
+        size_t take = (len < room) ? len : room;
+        memcpy(dst + n_bytes, data, take);
+        n_bytes += take;
+        data += take;
+        len -= take;
+        if (n_bytes & 1) {
+            s_pcm_carry = dst[n_bytes - 1];
+            s_pcm_has_carry = true;
+            n_bytes--;
+        }
+        if (n_bytes >= 2 && s_cbs.on_audio) {
+            s_cbs.on_audio(s_pcm_rx, n_bytes / 2, s_cbs.ctx);
+        }
+    }
+}
+
+/* Fragment reassembly buffer for text JSON frames */
+static char s_txt_buf[2048];
+static size_t s_txt_len = 0;
+
+static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    (void)arg; (void)base;
+    esp_websocket_event_data_t *d = (esp_websocket_event_data_t *)event_data;
+
+    switch (event_id) {
+        case WEBSOCKET_EVENT_CONNECTED:
+            ESP_LOGI(TAG, "Franklin Link connected");
+            s_connected = true;
+            s_txt_len = 0;
+            s_pcm_has_carry = false;
+            t2_link_send_hello();
+            if (s_cbs.on_connected) s_cbs.on_connected(true, s_cbs.ctx);
+            break;
+
+        case WEBSOCKET_EVENT_DISCONNECTED:
+        case WEBSOCKET_EVENT_CLOSED:
+            if (s_connected) {
+                ESP_LOGW(TAG, "Franklin Link disconnected");
+            }
+            s_connected = false;
+            if (s_cbs.on_connected) s_cbs.on_connected(false, s_cbs.ctx);
+            break;
+
+        case WEBSOCKET_EVENT_DATA:
+            if (!d || d->data_len <= 0) break;
+            if (d->op_code == 0x02) {
+                /* Binary frame: raw 16 kHz mono signed 16-bit PCM for instant playback */
+                if (d->payload_offset == 0) s_pcm_has_carry = false; /* new frame starts aligned */
+                deliver_pcm_bytes((const uint8_t *)d->data_ptr, (size_t)d->data_len);
+            } else if (d->op_code == 0x01 || d->op_code == 0x00) {
+                /* Text JSON frame (reassemble if fragmented) */
+                if (d->payload_offset == 0) s_txt_len = 0;
+                size_t copy = (size_t)d->data_len;
+                if (s_txt_len + copy >= sizeof(s_txt_buf)) {
+                    copy = sizeof(s_txt_buf) - 1 - s_txt_len;
+                }
+                if (copy > 0) {
+                    memcpy(s_txt_buf + s_txt_len, d->data_ptr, copy);
+                    s_txt_len += copy;
+                    s_txt_buf[s_txt_len] = '\0';
+                }
+                if (d->payload_offset + d->data_len >= d->payload_len && s_txt_len > 0) {
+                    if (s_cbs.on_json) s_cbs.on_json(s_txt_buf, s_txt_len, s_cbs.ctx);
+                    s_txt_len = 0;
+                }
+            }
+            break;
+
+        case WEBSOCKET_EVENT_ERROR:
+            ESP_LOGW(TAG, "Franklin Link WS error");
+            break;
+
+        default:
+            break;
+    }
+}
+
+esp_err_t t2_link_start(const char *url, const char *token, const t2_link_callbacks_t *cbs)
+{
+    if (!url || !url[0]) return ESP_ERR_INVALID_ARG;
+    if (s_ws) t2_link_stop();
+    if (cbs) s_cbs = *cbs;
+
+    esp_websocket_client_config_t cfg = {
+        .uri = url,
+        .buffer_size = 4096,
+        .reconnect_timeout_ms = 2500,
+        .network_timeout_ms = 6000,
+        .ping_interval_sec = 15,
+        .pingpong_timeout_sec = 10,
+        .disable_auto_reconnect = false,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+
+    if (token && token[0]) {
+        snprintf(s_auth_header, sizeof(s_auth_header), "Authorization: Bearer %s\r\n", token);
+        cfg.headers = s_auth_header;
+    }
+
+    s_ws = esp_websocket_client_init(&cfg);
+    if (!s_ws) return ESP_ERR_NO_MEM;
+
+    esp_err_t err = esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Starting Franklin Link -> %s", url);
+        err = esp_websocket_client_start(s_ws);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Franklin Link start failed: %s", esp_err_to_name(err));
+        esp_websocket_client_destroy(s_ws);
+        s_ws = NULL;
+        return err;
+    }
+    s_started_once = true;
+    return ESP_OK;
+}
+
+esp_err_t t2_link_restart(const char *url, const char *token)
+{
+    /* Never started yet: the first Wi-Fi connect will start it with the saved config */
+    if (!s_started_once) return ESP_OK;
+    bool was_connected = s_connected;
+    t2_link_stop();
+    if (was_connected && s_cbs.on_connected) s_cbs.on_connected(false, s_cbs.ctx);
+    ESP_LOGI(TAG, "Core URL/token changed -> reconnecting Franklin Link");
+    return t2_link_start(url, token, NULL);
+}
+
+void t2_link_stop(void)
+{
+    if (s_ws) {
+        esp_websocket_client_stop(s_ws);
+        esp_websocket_client_destroy(s_ws);
+        s_ws = NULL;
+    }
+    s_connected = false;
+}
+
+bool t2_link_is_connected(void)
+{
+    if (t2_usb_link_is_active()) return true;
+    return s_connected && s_ws && esp_websocket_client_is_connected(s_ws);
+}
+
+esp_err_t t2_link_send_pcm(const int16_t *pcm16, size_t samples)
+{
+    if (!pcm16 || samples == 0) return ESP_ERR_INVALID_ARG;
+    /* USB Link always takes priority when attached to a PC */
+    if (t2_usb_link_is_active()) {
+        return t2_usb_link_send_pcm(pcm16, samples);
+    }
+    if (!s_connected || !s_ws || !esp_websocket_client_is_connected(s_ws)) return ESP_ERR_INVALID_STATE;
+    int sent = esp_websocket_client_send_bin(s_ws, (const char *)pcm16,
+                                             (int)(samples * sizeof(int16_t)),
+                                             pdMS_TO_TICKS(40));
+    return (sent >= 0) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t t2_link_send_json(const char *json)
+{
+    if (!json) return ESP_ERR_INVALID_ARG;
+    if (t2_usb_link_is_active()) {
+        return t2_usb_link_send_json(json);
+    }
+    if (!s_connected || !s_ws || !esp_websocket_client_is_connected(s_ws)) return ESP_ERR_INVALID_STATE;
+    int sent = esp_websocket_client_send_text(s_ws, json, (int)strlen(json), pdMS_TO_TICKS(100));
+    return (sent >= 0) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t t2_link_send_hello(void)
+{
+    t2_config_t cfg;
+    t2_status_t st;
+    t2_config_get(&cfg);
+    t2_status_get(&st);
+    char buf[300];
+    snprintf(buf, sizeof(buf),
+             "{\"type\":\"hello\",\"device\":\"t2\",\"firmware\":\"0.1.0\","
+             "\"name\":\"%s\",\"sample_rate\":%d,\"mode\":\"%s\",\"transport\":\"%s\","
+             "\"muted\":%s,\"volume\":%u,\"quiet\":%s}",
+             cfg.device_name, T2_AUDIO_SAMPLE_RATE,
+             cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
+             t2_usb_link_is_active() ? "usb" : "wifi",
+             st.muted ? "true" : "false", st.volume_pct,
+             st.quiet_mode ? "true" : "false");
+    return t2_link_send_json(buf);
+}
+
+esp_err_t t2_link_send_wake(const char *source, bool follow_up, bool is_barge_in, int preroll_ms)
+{
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "{\"type\":\"wake\",\"source\":\"%s\",\"follow_up\":%s,\"barge_in\":%s,\"preroll_ms\":%d}",
+             source ? source : "voice",
+             follow_up ? "true" : "false",
+             is_barge_in ? "true" : "false",
+             preroll_ms);
+    return t2_link_send_json(buf);
+}
+
+esp_err_t t2_link_send_barge_in(const char *source)
+{
+    char buf[96];
+    snprintf(buf, sizeof(buf), "{\"type\":\"barge_in\",\"source\":\"%s\"}", source ? source : "voice");
+    return t2_link_send_json(buf);
+}
+
+esp_err_t t2_link_send_vad(bool speech)
+{
+    return t2_link_send_json(speech ? "{\"type\":\"vad\",\"speech\":true}"
+                                    : "{\"type\":\"vad\",\"speech\":false}");
+}
+
+esp_err_t t2_link_send_stop(bool cancel_all)
+{
+    return t2_link_send_json(cancel_all ? "{\"type\":\"stop\",\"cancel_all\":true}"
+                                        : "{\"type\":\"stop\",\"cancel_all\":false}");
+}
+
+esp_err_t t2_link_send_mute(bool muted)
+{
+    return t2_link_send_json(muted ? "{\"type\":\"mute\",\"muted\":true}"
+                                   : "{\"type\":\"mute\",\"muted\":false}");
+}
+
+esp_err_t t2_link_send_volume(uint8_t pct)
+{
+    char buf[64];
+    snprintf(buf, sizeof(buf), "{\"type\":\"volume\",\"pct\":%u}", pct);
+    return t2_link_send_json(buf);
+}
+
+esp_err_t t2_link_send_read_held(void)
+{
+    return t2_link_send_json("{\"type\":\"read_held\"}");
+}

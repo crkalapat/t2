@@ -1,0 +1,623 @@
+/**
+ * @file t2_audio.c
+ * @brief Core-1 real-time audio engine with ESP-SR 2-mic + hardware-ref AEC,
+ *        instant wake-to-LED notification, 1.5 s preroll, barge-in, and pop-free playback.
+ */
+
+#include "t2_audio.h"
+#include "t2_board.h"
+#include "t2_codec.h"
+#include "t2_dsp.h"
+#include "t2_leds.h"
+#include "t2_neural_wake.h"
+#include "t2_state.h"
+#include "t2_wake.h"
+
+#include <math.h>
+#include <string.h>
+#include "esp_afe_config.h"
+#include "esp_afe_sr_iface.h"
+#include "esp_afe_sr_models.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "model_path.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static const char *TAG = "t2_audio";
+
+/* 1.5 seconds of clean 16 kHz mono preroll in PSRAM */
+#define PREROLL_SAMPLES         (T2_AUDIO_SAMPLE_RATE * 3 / 2)
+/* Playback ring buffer in PSRAM; playback drains in 16 ms frames.
+ * Core forwards TTS / realtime audio as fast as the provider produces it (no pacing), so the
+ * device must be able to absorb a whole reply: 45 s = 1.44 MB of PSRAM. Overflow is dropped. */
+#define PLAY_RING_SAMPLES       (T2_AUDIO_SAMPLE_RATE * 45)
+#define VOICE_HOLD_US           300000LL /* Voice counts as "playing" until 300 ms after the last sample */
+#define PLAY_FRAME_SAMPLES      256     /* 16 ms @ 16 kHz */
+#define BARGE_IN_HOLD_MS        180     /* 180 ms of sustained post-AEC speech interrupts playback */
+#define BARGE_IN_SETTLE_MS      240     /* Brief settle window when speech starts */
+
+static t2_audio_event_cb_t s_evt_cb = NULL;
+static t2_audio_pcm_cb_t s_pcm_cb = NULL;
+static void *s_cb_ctx = NULL;
+
+/* ESP-SR AFE handles */
+static srmodel_list_t *s_models = NULL;
+static const esp_afe_sr_iface_t *s_afe = NULL;
+static esp_afe_sr_data_t *s_afe_data = NULL;
+static int s_afe_feed_chunk = 512;
+
+/* Preroll circular buffer (clean post-AEC mono PCM16) */
+static int16_t *s_preroll_buf = NULL;
+static size_t s_preroll_wr = 0;
+static size_t s_preroll_filled = 0;
+static SemaphoreHandle_t s_preroll_lock = NULL;
+
+/* Streaming & barge-in flags */
+static volatile bool s_streaming = false;
+static volatile bool s_barge_in_voice = true;
+static volatile bool s_flush_requested = false;
+static volatile int s_flush_ms = 1200;
+
+/* Playback ring buffer + earcon overlay */
+static int16_t *s_play_ring = NULL;
+static volatile size_t s_play_rd = 0;
+static volatile size_t s_play_wr = 0;
+static volatile bool s_play_fade_stop = false;
+static volatile bool s_playing = false;          /* Anything audible (voice, earcon or tone) */
+static volatile int64_t s_last_voice_us = 0;     /* Last time a voice sample left the ring */
+static volatile int64_t s_voice_started_us = 0;  /* Start of the current voice burst (barge-in settle) */
+static SemaphoreHandle_t s_play_lock = NULL;
+
+/* Active earcon & test tone overlay */
+static const int16_t *s_earcon_ptr = NULL;
+static size_t s_earcon_len = 0;
+static size_t s_earcon_pos = 0;
+static portMUX_TYPE s_earcon_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static volatile bool s_tone_active = false;
+static volatile float s_tone_freq = 1000.0f;
+static volatile float s_tone_amp = 0.3f;
+static volatile int s_tone_rem_samples = 0;
+static float s_tone_phase = 0.0f;
+
+static t2_playback_dsp_t s_dsp;
+static t2_audio_meters_t s_meters = { -96.0f, -96.0f, -96.0f, -96.0f, false };
+
+static float rms_to_dbfs(float sum_sq, size_t n)
+{
+    if (n == 0) return -96.0f;
+    float rms = sqrtf(sum_sq / (float)n);
+    if (rms < 1e-5f) return -96.0f;
+    return 20.0f * log10f(rms);
+}
+
+/* True while Core-sent voice is playing (earcons and test tones do NOT count, so the wake chime
+ * can never trigger a voice barge-in or make a fresh wake look like an interruption). */
+static bool voice_is_playing(void)
+{
+    int64_t last = s_last_voice_us;
+    if (last != 0 && (esp_timer_get_time() - last) < VOICE_HOLD_US) return true;
+    return s_play_ring && (s_play_wr != s_play_rd);
+}
+
+static void preroll_push(const int16_t *pcm, size_t n)
+{
+    if (!s_preroll_buf || n == 0) return;
+    xSemaphoreTake(s_preroll_lock, portMAX_DELAY);
+    for (size_t i = 0; i < n; i++) {
+        s_preroll_buf[s_preroll_wr] = pcm[i];
+        s_preroll_wr = (s_preroll_wr + 1) % PREROLL_SAMPLES;
+        if (s_preroll_filled < PREROLL_SAMPLES) {
+            s_preroll_filled++;
+        }
+    }
+    xSemaphoreGive(s_preroll_lock);
+}
+
+static void preroll_flush_to_callback(int ms)
+{
+    if (!s_preroll_buf || !s_pcm_cb || ms <= 0) return;
+    size_t want = (size_t)ms * (T2_AUDIO_SAMPLE_RATE / 1000);
+    if (want > PREROLL_SAMPLES) want = PREROLL_SAMPLES;
+
+    int16_t chunk[320]; /* 20 ms chunks */
+    xSemaphoreTake(s_preroll_lock, portMAX_DELAY);
+    if (want > s_preroll_filled) want = s_preroll_filled;
+    size_t start = (s_preroll_wr + PREROLL_SAMPLES - want) % PREROLL_SAMPLES;
+    size_t sent = 0;
+    while (sent < want) {
+        size_t n = want - sent;
+        if (n > 320) n = 320;
+        for (size_t i = 0; i < n; i++) {
+            chunk[i] = s_preroll_buf[(start + sent + i) % PREROLL_SAMPLES];
+        }
+        xSemaphoreGive(s_preroll_lock);
+        s_pcm_cb(chunk, n, s_cb_ctx);
+        xSemaphoreTake(s_preroll_lock, portMAX_DELAY);
+        sent += n;
+    }
+    xSemaphoreGive(s_preroll_lock);
+}
+
+/* ============================================================================
+ * Task 1: ES7210 TDM Capture -> ESP-SR AFE Feed (Core 1)
+ * ============================================================================ */
+static void audio_feed_task(void *arg)
+{
+    (void)arg;
+    const size_t chunk = (size_t)s_afe_feed_chunk;
+    int16_t *tdm_buf = heap_caps_malloc(chunk * T2_TDM_SLOTS * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    int16_t *afe_in  = heap_caps_malloc(chunk * 3 * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    if (!tdm_buf || !afe_in) {
+        ESP_LOGE(TAG, "Failed to allocate audio feed buffers");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    while (true) {
+        if (!t2_codec_is_ready()) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        size_t got = 0;
+        esp_err_t err = t2_codec_read_tdm(tdm_buf, chunk, &got, 100);
+        if (err != ESP_OK || got < chunk) {
+            continue; /* AFE feed() always consumes exactly `chunk` frames: never feed stale data */
+        }
+
+        t2_status_t st;
+        t2_status_get(&st);
+        const bool hw_muted = st.muted;
+
+        float sq_r = 0.0f, sq_l = 0.0f, sq_ref = 0.0f;
+
+        /* Repack 4-slot ES7210 TDM [R, L, EchoRef, Unused] -> 3-ch AFE "MMR" [MicL, MicR, Ref] */
+        for (size_t i = 0; i < got; i++) {
+            int16_t r   = tdm_buf[i * 4 + T2_TDM_SLOT_MIC_RIGHT];
+            int16_t l   = tdm_buf[i * 4 + T2_TDM_SLOT_MIC_LEFT];
+            int16_t ref = tdm_buf[i * 4 + T2_TDM_SLOT_ECHO_REF];
+
+            float fr = (float)r / 32768.0f;
+            float fl = (float)l / 32768.0f;
+            float fe = (float)ref / 32768.0f;
+            sq_r   += fr * fr;
+            sq_l   += fl * fl;
+            sq_ref += fe * fe;
+
+            if (hw_muted) {
+                r = 0;
+                l = 0;
+            }
+            afe_in[i * 3 + 0] = l;
+            afe_in[i * 3 + 1] = r;
+            afe_in[i * 3 + 2] = ref;
+        }
+
+        s_meters.mic_right_dbfs = rms_to_dbfs(sq_r, got);
+        s_meters.mic_left_dbfs  = rms_to_dbfs(sq_l, got);
+        s_meters.echo_ref_dbfs  = rms_to_dbfs(sq_ref, got);
+
+        if (s_afe && s_afe_data) {
+            s_afe->feed(s_afe_data, afe_in);
+        } else {
+            /* Fallback without AFE: extract left mic directly */
+            int16_t mono[512];
+            size_t n = (got > 512) ? 512 : got;
+            for (size_t i = 0; i < n; i++) mono[i] = afe_in[i * 3 + 0];
+            preroll_push(mono, n);
+            if (s_streaming && s_pcm_cb) {
+                s_pcm_cb(mono, n, s_cb_ctx);
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Task 2: ESP-SR AFE Fetch -> Instant Wake, Barge-In, VAD & PCM Stream (Core 1)
+ * ============================================================================ */
+static void audio_fetch_task(void *arg)
+{
+    (void)arg;
+    bool prev_vad = false;
+    int64_t barge_vad_start_us = 0;
+    int64_t last_wake_us = 0;
+
+    while (true) {
+        if (!s_afe || !s_afe_data) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        afe_fetch_result_t *res = s_afe->fetch(s_afe_data);
+        if (!res || res->ret_value == ESP_FAIL || !res->data || res->data_size <= 0) {
+            continue;
+        }
+
+        const int16_t *pcm = res->data;
+        const size_t samples = (size_t)(res->data_size / sizeof(int16_t));
+        const int64_t now_us = esp_timer_get_time();
+
+        /* Update clean speech meter & reactive mic level for LED ring */
+        float norm_rms = t2_dsp_pcm16_rms(pcm, samples);
+        float sum_sq = 0.0f;
+        for (size_t i = 0; i < samples; i++) {
+            float x = (float)pcm[i] / 32768.0f;
+            sum_sq += x * x;
+        }
+        s_meters.clean_dbfs = rms_to_dbfs(sum_sq, samples);
+        s_meters.vad_active = (res->vad_state == VAD_SPEECH);
+
+        t2_status_t st;
+        t2_status_get(&st);
+        t2_status_set_levels(st.muted ? 0.0f : norm_rms, st.spk_rms);
+
+        /* Always keep 1.5 s clean post-AEC preroll rolling */
+        preroll_push(pcm, samples);
+
+        /* Flush preroll immediately when streaming transitions on */
+        if (s_flush_requested) {
+            s_flush_requested = false;
+            preroll_flush_to_callback(s_flush_ms);
+        }
+
+        /* 1. Stage-1 Wake detection (ignored while hardware-muted, 800 ms debounce) */
+        const bool voice_playing = voice_is_playing();
+        if (res->wakeup_state == WAKENET_DETECTED) {
+            /* WakeNet only runs so the 2-mic BSS can pick its output channel. Its word is "Hi ESP",
+             * not "Franklin", so it must never start a turn. */
+            ESP_LOGD(TAG, "WakeNet channel select (ignored as wake)");
+        }
+        if (!st.muted && (now_us - last_wake_us > 800000)) {
+            t2_wake_result_t wr = t2_wake_feed(pcm, samples, res->vad_state == VAD_SPEECH, voice_playing);
+            bool wake_hit = (wr != T2_WAKE_NONE);
+
+            if (wake_hit) {
+                last_wake_us = now_us;
+                /* FAST PATH: light the 15-LED ring IMMEDIATELY (< 5 ms!) before any network hop */
+                t2_leds_trigger_wake_instant();
+                /* Duck playback locally on the spot for instant barge-in responsiveness */
+                if (voice_playing) {
+                    t2_dsp_set_duck(&s_dsp, true);
+                }
+                if (s_evt_cb) {
+                    s_evt_cb(T2_AUDIO_EVT_WAKE, s_cb_ctx);
+                }
+            }
+        }
+
+        /* 2. Voice barge-in while speaking (post-AEC VAD = only fires on near-end user speech) */
+        if (voice_playing && s_barge_in_voice && !st.muted) {
+            bool settled = (now_us - s_voice_started_us) > (BARGE_IN_SETTLE_MS * 1000LL);
+            if (settled && res->vad_state == VAD_SPEECH) {
+                if (barge_vad_start_us == 0) {
+                    barge_vad_start_us = now_us;
+                } else if ((now_us - barge_vad_start_us) >= (BARGE_IN_HOLD_MS * 1000LL)) {
+                    barge_vad_start_us = 0;
+                    ESP_LOGI(TAG, "Instant local barge-in detected (post-AEC voice)");
+                    t2_audio_playback_stop(true);
+                    if (s_evt_cb) {
+                        s_evt_cb(T2_AUDIO_EVT_BARGE_IN, s_cb_ctx);
+                    }
+                }
+            } else {
+                barge_vad_start_us = 0;
+            }
+        } else {
+            barge_vad_start_us = 0;
+        }
+
+        /* 3. VAD edge events (for classic mode end-of-speech & live standby reopen) */
+        bool cur_vad = (res->vad_state == VAD_SPEECH) && !st.muted;
+        if (cur_vad != prev_vad) {
+            prev_vad = cur_vad;
+            if (s_evt_cb) {
+                s_evt_cb(cur_vad ? T2_AUDIO_EVT_VAD_START : T2_AUDIO_EVT_VAD_END, s_cb_ctx);
+            }
+        }
+
+        /* 4. Stream clean post-AEC audio to Core while active */
+        if (s_streaming && s_pcm_cb && !st.muted) {
+            s_pcm_cb(pcm, samples, s_cb_ctx);
+        }
+    }
+}
+
+/* ============================================================================
+ * Task 3: Playback Mixer + DSP (200 Hz HPF + Limiter) + Pop-Free Amp Gate (Core 1)
+ * ============================================================================ */
+static void audio_play_task(void *arg)
+{
+    (void)arg;
+    int16_t frame[PLAY_FRAME_SAMPLES];
+    int64_t last_active_us = 0;
+    bool fade_in_next = true;
+
+    while (true) {
+        if (!t2_codec_is_ready()) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        bool has_audio = false;
+        memset(frame, 0, sizeof(frame));
+        int64_t now_us = esp_timer_get_time();
+
+        /* 1. Pull voice PCM from ring buffer */
+        xSemaphoreTake(s_play_lock, portMAX_DELAY);
+        size_t avail = (s_play_wr + PLAY_RING_SAMPLES - s_play_rd) % PLAY_RING_SAMPLES;
+        size_t take = (avail > PLAY_FRAME_SAMPLES) ? PLAY_FRAME_SAMPLES : avail;
+        if (take > 0) {
+            has_audio = true;
+            if (s_last_voice_us == 0 || (now_us - s_last_voice_us) > VOICE_HOLD_US) {
+                s_voice_started_us = now_us;
+            }
+            s_last_voice_us = now_us;
+            for (size_t i = 0; i < take; i++) {
+                frame[i] = s_play_ring[s_play_rd];
+                s_play_rd = (s_play_rd + 1) % PLAY_RING_SAMPLES;
+            }
+        }
+        if (s_play_fade_stop) {
+            s_play_fade_stop = false;
+            s_play_rd = s_play_wr;
+            s_last_voice_us = 0;
+            /* 4 ms linear fade-out prevents any click on mid-sentence interrupt */
+            size_t fade_n = (take > 64) ? 64 : take;
+            for (size_t i = 0; i < fade_n; i++) {
+                float k = 1.0f - (float)i / (float)fade_n;
+                frame[i] = (int16_t)(frame[i] * k);
+            }
+            for (size_t i = fade_n; i < PLAY_FRAME_SAMPLES; i++) {
+                frame[i] = 0;
+            }
+        }
+        xSemaphoreGive(s_play_lock);
+
+        /* 2. Mix earcon if active (snapshot under the spinlock: play_sound() may swap clips) */
+        taskENTER_CRITICAL(&s_earcon_mux);
+        const int16_t *ec_ptr = s_earcon_ptr;
+        size_t ec_len = s_earcon_len;
+        size_t ec_pos = s_earcon_pos;
+        taskEXIT_CRITICAL(&s_earcon_mux);
+        if (ec_ptr && ec_pos < ec_len) {
+            has_audio = true;
+            for (size_t i = 0; i < PLAY_FRAME_SAMPLES && ec_pos < ec_len; i++) {
+                int32_t mixed = (int32_t)frame[i] + (int32_t)ec_ptr[ec_pos++];
+                if (mixed > 32767) mixed = 32767;
+                if (mixed < -32768) mixed = -32768;
+                frame[i] = (int16_t)mixed;
+            }
+            taskENTER_CRITICAL(&s_earcon_mux);
+            if (s_earcon_ptr == ec_ptr) { /* not replaced meanwhile */
+                s_earcon_pos = ec_pos;
+                if (ec_pos >= ec_len) s_earcon_ptr = NULL;
+            }
+            taskEXIT_CRITICAL(&s_earcon_mux);
+        }
+
+        /* 3. Mix bring-up test tone if active */
+        if (s_tone_active && s_tone_rem_samples > 0) {
+            has_audio = true;
+            const float step = 2.0f * (float)M_PI * s_tone_freq / (float)T2_AUDIO_SAMPLE_RATE;
+            for (size_t i = 0; i < PLAY_FRAME_SAMPLES && s_tone_rem_samples > 0; i++) {
+                int16_t s = (int16_t)(sinf(s_tone_phase) * s_tone_amp * 32767.0f);
+                s_tone_phase += step;
+                if (s_tone_phase > 2.0f * (float)M_PI) s_tone_phase -= 2.0f * (float)M_PI;
+                int32_t mixed = (int32_t)frame[i] + s;
+                if (mixed > 32767) mixed = 32767;
+                if (mixed < -32768) mixed = -32768;
+                frame[i] = (int16_t)mixed;
+                s_tone_rem_samples--;
+            }
+            if (s_tone_rem_samples <= 0) {
+                s_tone_active = false;
+            }
+        }
+
+        if (has_audio) {
+            s_playing = true;
+            last_active_us = now_us;
+
+            /* Pop-free amp wake: enable PAM8302A just before sending non-silent audio */
+            if (!t2_codec_amp_is_enabled()) {
+                t2_dsp_reset(&s_dsp);
+                t2_codec_amp_enable(true);
+                fade_in_next = true;
+            }
+
+            if (fade_in_next) {
+                fade_in_next = false;
+                for (size_t i = 0; i < 64; i++) {
+                    frame[i] = (int16_t)(frame[i] * ((float)i / 64.0f));
+                }
+            }
+
+            float spk_rms = t2_dsp_process_pcm16(&s_dsp, frame, PLAY_FRAME_SAMPLES);
+            t2_status_t st;
+            t2_status_get(&st);
+            t2_status_set_levels(st.mic_rms, spk_rms);
+            t2_codec_write_mono(frame, PLAY_FRAME_SAMPLES, 50);
+        } else {
+            if (s_playing) {
+                s_playing = false;
+                t2_status_t st;
+                t2_status_get(&st);
+                t2_status_set_levels(st.mic_rms, 0.0f);
+            }
+
+            /* Keep sending digital silence briefly, then shut down PAM8302A for zero idle hiss */
+            if (t2_codec_amp_is_enabled()) {
+                t2_codec_write_mono(frame, PLAY_FRAME_SAMPLES, 50);
+                if ((now_us - last_active_us) > (T2_AMP_IDLE_HOLD_MS * 1000LL)) {
+                    t2_codec_amp_enable(false);
+                }
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        }
+    }
+}
+
+esp_err_t t2_audio_init(t2_audio_event_cb_t evt_cb, t2_audio_pcm_cb_t pcm_cb, void *cb_ctx)
+{
+    s_evt_cb = evt_cb;
+    s_pcm_cb = pcm_cb;
+    s_cb_ctx = cb_ctx;
+
+    s_preroll_lock = xSemaphoreCreateMutex();
+    s_play_lock    = xSemaphoreCreateMutex();
+    if (!s_preroll_lock || !s_play_lock) return ESP_ERR_NO_MEM;
+
+    s_preroll_buf = heap_caps_calloc(PREROLL_SAMPLES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_play_ring   = heap_caps_calloc(PLAY_RING_SAMPLES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_preroll_buf || !s_play_ring) return ESP_ERR_NO_MEM;
+
+    t2_dsp_init(&s_dsp, T2_AUDIO_SAMPLE_RATE, 200.0f);
+    t2_status_t st;
+    t2_status_get(&st);
+    t2_dsp_set_volume_pct(&s_dsp, st.volume_pct);
+
+    /* Load ESP-SR models from flash partition ("model") */
+    s_models = esp_srmodel_init("model");
+    if (s_models) {
+        afe_config_t *afe_cfg = afe_config_init("MMR", s_models, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
+        if (afe_cfg) {
+            afe_cfg->aec_init = true;
+            afe_cfg->se_init = true;
+            afe_cfg->ns_init = true;
+            afe_cfg->vad_init = true;
+            afe_cfg->vad_mode = VAD_MODE_3;
+            afe_cfg->wakenet_init = true;
+            afe_cfg->wakenet_mode = DET_MODE_90;
+            afe_cfg->afe_perferred_core = 1;
+            afe_cfg->afe_perferred_priority = 6;
+            afe_cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+
+            s_afe = esp_afe_handle_from_config(afe_cfg);
+            if (s_afe) {
+                s_afe_data = s_afe->create_from_config(afe_cfg);
+                if (s_afe_data) {
+                    s_afe_feed_chunk = s_afe->get_feed_chunksize(s_afe_data);
+                    ESP_LOGI(TAG, "ESP-SR AFE (MMR: 2-mic + hardware echo ref) ready, feed_chunk=%d",
+                             s_afe_feed_chunk);
+                }
+            }
+            afe_config_free(afe_cfg);
+        }
+        /* Initialize Stage-1 VAD-gated MultiNet + custom neural DS-CNN if flashed in /storage */
+        t2_wake_init(s_models);
+        t2_neural_wake_try_init();
+    } else {
+        ESP_LOGW(TAG, "ESP-SR model partition not found; running raw mic capture");
+        t2_neural_wake_try_init();
+    }
+
+    xTaskCreatePinnedToCore(audio_feed_task,  "t2_aud_feed",  4096, NULL, 7, NULL, 1);
+    /* 16 KB: MultiNet detect + neural wake inference + preroll flush all run on this stack */
+    xTaskCreatePinnedToCore(audio_fetch_task, "t2_aud_fetch", 16384, NULL, 6, NULL, 1);
+    xTaskCreatePinnedToCore(audio_play_task,  "t2_aud_play",  4096, NULL, 7, NULL, 1);
+
+    return ESP_OK;
+}
+
+void t2_audio_set_streaming(bool enable, bool flush_preroll, int preroll_ms)
+{
+    if (enable && flush_preroll && preroll_ms > 0) {
+        s_flush_ms = preroll_ms;
+        s_flush_requested = true;
+    }
+    s_streaming = enable;
+}
+
+bool t2_audio_is_streaming(void)
+{
+    return s_streaming;
+}
+
+void t2_audio_set_barge_in_voice(bool enable)
+{
+    s_barge_in_voice = enable;
+}
+
+size_t t2_audio_playback_push(const int16_t *pcm16, size_t samples)
+{
+    if (!s_play_ring || !pcm16 || samples == 0) return 0;
+    size_t pushed = 0;
+    xSemaphoreTake(s_play_lock, portMAX_DELAY);
+    for (size_t i = 0; i < samples; i++) {
+        size_t next = (s_play_wr + 1) % PLAY_RING_SAMPLES;
+        if (next == s_play_rd) {
+            break; /* Ring full — drop overflow cleanly rather than blocking WS */
+        }
+        s_play_ring[s_play_wr] = pcm16[i];
+        s_play_wr = next;
+        pushed++;
+    }
+    xSemaphoreGive(s_play_lock);
+    return pushed;
+}
+
+void t2_audio_playback_stop(bool fade_out)
+{
+    if (!s_play_lock) return; /* Audio engine not running (codec init failed) */
+    xSemaphoreTake(s_play_lock, portMAX_DELAY);
+    if (fade_out) {
+        s_play_fade_stop = true;
+    } else {
+        s_play_rd = s_play_wr;
+        s_last_voice_us = 0;
+    }
+    xSemaphoreGive(s_play_lock);
+    t2_dsp_set_duck(&s_dsp, false);
+}
+
+void t2_audio_playback_duck(bool ducked)
+{
+    t2_dsp_set_duck(&s_dsp, ducked);
+}
+
+bool t2_audio_is_playing(void)
+{
+    return voice_is_playing();
+}
+
+void t2_audio_set_volume(uint8_t vol_pct)
+{
+    t2_dsp_set_volume_pct(&s_dsp, vol_pct);
+}
+
+void t2_audio_play_sound(t2_sound_id_t id)
+{
+    const t2_sound_clip_t *clip = t2_sounds_get(id);
+    if (!clip || !clip->samples || clip->count == 0) return;
+    taskENTER_CRITICAL(&s_earcon_mux);
+    s_earcon_ptr = clip->samples;
+    s_earcon_len = clip->count;
+    s_earcon_pos = 0;
+    taskEXIT_CRITICAL(&s_earcon_mux);
+}
+
+void t2_audio_play_test_tone(float freq_hz, int duration_ms, float amplitude)
+{
+    if (amplitude > 0.95f) amplitude = 0.95f;
+    if (amplitude < 0.01f) amplitude = 0.01f;
+    s_tone_freq = freq_hz;
+    s_tone_amp = amplitude;
+    s_tone_phase = 0.0f;
+    s_tone_rem_samples = (duration_ms * T2_AUDIO_SAMPLE_RATE) / 1000;
+    s_tone_active = true;
+}
+
+void t2_audio_get_meters(t2_audio_meters_t *out)
+{
+    if (out) *out = s_meters;
+}
