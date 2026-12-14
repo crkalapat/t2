@@ -26,3 +26,25 @@ PCB_REVIEW_ROUND_2.md
 
 # Tools that Claude used
 tools/
+
+# ESP-IDF firmware build outputs
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+
+# Franklin Core local env & secrets
+core/.venv/
+core/.env
+core/config.toml
+core/__pycache__/
+core/**/__pycache__/
+core/.pytest_cache/
+core/*.egg-info/
+core/models/
+
+
+# Editor state (clangd index, machine-specific VS Code settings)
+firmware/.cache/
+.cache/
+.vscode/
