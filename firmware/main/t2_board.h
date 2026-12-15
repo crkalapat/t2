@@ -85,7 +85,10 @@ extern "C" {
 #define T2_AMP_EN_GPIO          GPIO_NUM_46     /* U5.16 (strapping pin: low at boot) */
 #define T2_AMP_ENABLE_LEVEL     1
 #define T2_AMP_WAKE_DELAY_MS    12              /* PAM8302A wake time before audio */
-#define T2_AMP_IDLE_HOLD_MS     350             /* Keep amp warm briefly between chunks */
+/* The PAM8302A pops faintly when it shuts down, and its idle hiss is only audible with an ear
+ * on the speaker (EVT, 2026-12-15). So keep it on through a conversation and shut it down
+ * only after 30 s of silence, when nobody is listening for the pop. */
+#define T2_AMP_IDLE_HOLD_MS     30000
 
 /* ============================================================================
  * Controls & Hardware Privacy Mute

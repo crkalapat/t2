@@ -411,7 +411,9 @@ static void audio_play_task(void *arg)
             has_audio = true;
             const float step = 2.0f * (float)M_PI * s_tone_freq / (float)T2_AUDIO_SAMPLE_RATE;
             for (size_t i = 0; i < PLAY_FRAME_SAMPLES && s_tone_rem_samples > 0; i++) {
-                int16_t s = (int16_t)(sinf(s_tone_phase) * s_tone_amp * 32767.0f);
+                /* 5 ms fade-out so the tone doesn't click when it stops mid-cycle */
+                float fade = (s_tone_rem_samples < 80) ? (float)s_tone_rem_samples / 80.0f : 1.0f;
+                int16_t s = (int16_t)(sinf(s_tone_phase) * s_tone_amp * fade * 32767.0f);
                 s_tone_phase += step;
                 if (s_tone_phase > 2.0f * (float)M_PI) s_tone_phase -= 2.0f * (float)M_PI;
                 int32_t mixed = (int32_t)frame[i] + s;
@@ -456,7 +458,7 @@ static void audio_play_task(void *arg)
                 t2_status_set_levels(st.mic_rms, 0.0f);
             }
 
-            /* Keep sending digital silence briefly, then shut down PAM8302A for zero idle hiss */
+            /* Keep sending digital silence, then shut down the PAM8302A after T2_AMP_IDLE_HOLD_MS */
             if (t2_codec_amp_is_enabled()) {
                 t2_codec_write_mono(frame, PLAY_FRAME_SAMPLES, 50);
                 if ((now_us - last_active_us) > (T2_AMP_IDLE_HOLD_MS * 1000LL)) {

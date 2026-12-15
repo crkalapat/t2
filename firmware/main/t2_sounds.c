@@ -44,14 +44,21 @@ static esp_err_t synth_seq(t2_sound_id_t id, const note_t *notes, size_t n_notes
 
     const float decay = 8.0f;
     const float attack = 0.004f;
+    /* The decay is still at 25-40% when a note's time runs out, so cut it there and it clicks.
+     * Fade the last 20 ms of every note to zero instead. */
+    const size_t release_n = (size_t)(0.020f * sr);
 
     for (size_t n = 0; n < n_notes; n++) {
         size_t i0 = (size_t)(notes[n].start_s * sr);
         size_t nlen = (size_t)(notes[n].dur_s * sr);
+        size_t rel = (release_n < nlen) ? release_n : nlen;
         float f = notes[n].freq_hz;
         for (size_t j = 0; j < nlen && (i0 + j) < len; j++) {
             float t = (float)j / sr;
             float env = expf(-decay * t) * ((t < attack) ? (t / attack) : 1.0f);
+            if (j >= nlen - rel) {
+                env *= 0.5f * (1.0f + cosf((float)M_PI * (float)(j - (nlen - rel)) / (float)rel));
+            }
             /* Fundamental + soft 2nd & 3rd harmonics sound like a warm bell on a 40 mm cone */
             float w = sinf(2.0f * (float)M_PI * f * t)
                     + 0.25f * sinf(4.0f * (float)M_PI * f * t)
