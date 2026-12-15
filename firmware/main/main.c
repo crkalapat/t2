@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -550,6 +551,14 @@ static void conductor_task(void *arg)
     }
 }
 
+static void log_heap(const char *step)
+{
+    ESP_LOGI(TAG, "heap after %s: internal %u free (largest %u), PSRAM %u free", step,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "T2 Voice Endpoint booting (ESP32-S3-WROOM-1U-N16R8)");
@@ -580,6 +589,7 @@ void app_main(void)
     if (codec_err == ESP_OK) {
         ESP_ERROR_CHECK(t2_audio_init(on_audio_event, on_audio_pcm, NULL));
         t2_audio_set_barge_in_voice(cfg.barge_in_voice);
+        log_heap("audio");
     } else {
         ESP_LOGW(TAG, "Codec init returned %s — LEDs, buttons, Wi-Fi & CLI still active for bring-up",
                  esp_err_to_name(codec_err));
@@ -616,5 +626,6 @@ void app_main(void)
         t2_status_set_state(T2_STATE_IDLE);
     }
     t2_leds_notify_change();
+    log_heap("ready");
     ESP_LOGI(TAG, "T2 ready.");
 }

@@ -153,8 +153,10 @@ static void audio_feed_task(void *arg)
 {
     (void)arg;
     const size_t chunk = (size_t)s_afe_feed_chunk;
-    int16_t *tdm_buf = heap_caps_malloc(chunk * T2_TDM_SLOTS * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    int16_t *afe_in  = heap_caps_malloc(chunk * 3 * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    /* PSRAM: these are only copied into from I2S DMA and out of to the AFE, and Wi-Fi needs
+     * the internal RAM (it failed to start with these 14 KB in internal RAM). */
+    int16_t *tdm_buf = heap_caps_malloc(chunk * T2_TDM_SLOTS * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int16_t *afe_in  = heap_caps_malloc(chunk * 3 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     if (!tdm_buf || !afe_in) {
         ESP_LOGE(TAG, "Failed to allocate audio feed buffers");
@@ -522,8 +524,13 @@ esp_err_t t2_audio_init(t2_audio_event_cb_t evt_cb, t2_audio_pcm_cb_t pcm_cb, vo
     }
 
     xTaskCreatePinnedToCore(audio_feed_task,  "t2_aud_feed",  4096, NULL, 7, NULL, 1);
-    /* 16 KB: MultiNet detect + neural wake inference + preroll flush all run on this stack */
-    xTaskCreatePinnedToCore(audio_fetch_task, "t2_aud_fetch", 16384, NULL, 6, NULL, 1);
+    /* 16 KB: MultiNet detect + neural wake inference + preroll flush all run on this stack.
+     * Stack in PSRAM to leave internal RAM for Wi-Fi. Safe because this task never touches
+     * flash (no NVS/filesystem calls): it only posts events and sends PCM over the link. */
+    if (xTaskCreatePinnedToCoreWithCaps(audio_fetch_task, "t2_aud_fetch", 16384, NULL, 6, NULL, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(audio_fetch_task, "t2_aud_fetch", 16384, NULL, 6, NULL, 1);
+    }
     xTaskCreatePinnedToCore(audio_play_task,  "t2_aud_play",  4096, NULL, 7, NULL, 1);
 
     return ESP_OK;

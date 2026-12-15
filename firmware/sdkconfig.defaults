@@ -17,7 +17,9 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_BOOT_INIT=y
 CONFIG_SPIRAM_USE_MALLOC=y
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+# Only allocations under 4 KB prefer internal RAM (default 16 KB), so ESP-SR's buffers land
+# in PSRAM and leave internal RAM for Wi-Fi.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
@@ -53,3 +55,11 @@ CONFIG_SR_VADN_VADNET1_MEDIUM=y
 
 # Watchdog (keep generous during model load)
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=15
+
+# Wi-Fi sized for voice streaming, not max throughput: the PSRAM defaults (16 static RX +
+# 16 static TX buffers, Wi-Fi code in IRAM) left no internal RAM after the audio pipeline.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_RX_BA_WIN=6
+# CONFIG_ESP_WIFI_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_RX_IRAM_OPT is not set
