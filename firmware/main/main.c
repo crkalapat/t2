@@ -103,6 +103,16 @@ static void on_audio_pcm(const int16_t *pcm16, size_t samples, void *ctx)
 static void on_button_event(t2_btn_event_t evt, bool muted, void *ctx)
 {
     (void)ctx;
+    static const char *const names[] = {
+        [T2_BTN_EVT_ACTION_TAP] = "Action tap",          [T2_BTN_EVT_ACTION_HOLD] = "Action hold",
+        [T2_BTN_EVT_ACTION_LONG_HOLD] = "Action 5 s hold", [T2_BTN_EVT_VOL_UP] = "Vol+",
+        [T2_BTN_EVT_VOL_DOWN] = "Vol-",                  [T2_BTN_EVT_WIFI_SETUP_COMBO] = "Vol+ & Vol- combo",
+        [T2_BTN_EVT_MUTE_CHANGED] = "Mute latch",
+    };
+    if ((unsigned)evt < sizeof(names) / sizeof(names[0]) && names[evt]) {
+        ESP_LOGI(TAG, "Button: %s%s", names[evt],
+                 evt == T2_BTN_EVT_MUTE_CHANGED ? (muted ? " -> muted" : " -> unmuted") : "");
+    }
     switch (evt) {
         case T2_BTN_EVT_ACTION_TAP:       post_ev(EV_BTN_ACTION_TAP, false, NULL); break;
         case T2_BTN_EVT_ACTION_HOLD:      post_ev(EV_BTN_ACTION_HOLD, false, NULL); break;
