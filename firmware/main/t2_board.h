@@ -51,17 +51,23 @@ extern "C" {
 #define T2_AUDIO_BITS           16
 #define T2_AUDIO_MCLK_MULTIPLE  256             /* 4.096 MHz MCLK at 16 kHz */
 
-/* ES7210 TDM 4-slot channel order (after PCB routing swap):
- *   Slot 0 (Ch1, pins 15/16) = Right mic (U8)
- *   Slot 1 (Ch2, pins 19/20) = Left mic  (U6)
- *   Slot 2 (Ch3, pins 31/32) = Hardware echo reference (-6.6 to -7.4 dB loaded)
- *   Slot 3 (Ch4)             = Unused
- */
+/* ES7210 inputs: MIC1 (pins 15/16) = Right mic (U8), MIC2 (pins 19/20) = Left mic (U6),
+ * MIC3 (pins 31/32) = hardware echo reference (-6.6 to -7.4 dB loaded), MIC4 unused.
+ *
+ * In TDM the ES7210 sends them interleaved as MIC1, MIC3, MIC2, MIC4, not in input order.
+ * Measured on the first EVT board (2026-12-14): playing a tone moved slot 1 only, and the
+ * two mics showed up in slots 0 and 2. */
 #define T2_TDM_SLOT_MIC_RIGHT   0
-#define T2_TDM_SLOT_MIC_LEFT    1
-#define T2_TDM_SLOT_ECHO_REF    2
+#define T2_TDM_SLOT_ECHO_REF    1
+#define T2_TDM_SLOT_MIC_LEFT    2
 #define T2_TDM_SLOT_UNUSED      3
 #define T2_TDM_SLOTS            4
+
+/* ES7210 input numbers (0 = MIC1) for per-input settings such as PGA gain, which address
+ * inputs, not TDM slots. */
+#define T2_ES7210_IN_MIC_RIGHT  0
+#define T2_ES7210_IN_MIC_LEFT   1
+#define T2_ES7210_IN_ECHO_REF   2
 
 /* Default codec gains (tunable via CLI / NVS during EVT bring-up):
  *   - Mics: 24 dB keeps speech strong while leaving >= 6 dB headroom below clip

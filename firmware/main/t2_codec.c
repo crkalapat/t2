@@ -242,7 +242,7 @@ static esp_err_t init_codecs(float mic_gain_db, float echo_gain_db)
         .bits_per_sample = T2_AUDIO_BITS,
         .channel = T2_TDM_SLOTS,
         /* All 4 slots must be active: the I2S TDM driver only DMAs the slots in this mask, so a
-         * 3-slot mask packs 3 samples per frame and breaks the 4-wide [R, L, Ref, Unused] reads. */
+         * 3-slot mask packs 3 samples per frame and breaks the 4-wide [R, Ref, L, Unused] reads. */
         .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) |
                         ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1) |
                         ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2) |
@@ -302,8 +302,8 @@ esp_err_t t2_codec_set_mic_gain(float gain_db)
 {
     if (!s_adc_dev) return ESP_ERR_INVALID_STATE;
     /* Ch1 (bit 0) = Right mic U8, Ch2 (bit 1) = Left mic U6 */
-    uint16_t mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(T2_TDM_SLOT_MIC_RIGHT) |
-                    ESP_CODEC_DEV_MAKE_CHANNEL_MASK(T2_TDM_SLOT_MIC_LEFT);
+    uint16_t mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(T2_ES7210_IN_MIC_RIGHT) |
+                    ESP_CODEC_DEV_MAKE_CHANNEL_MASK(T2_ES7210_IN_MIC_LEFT);
     return esp_codec_dev_set_in_channel_gain(s_adc_dev, mask, gain_db);
 }
 
@@ -311,7 +311,7 @@ esp_err_t t2_codec_set_echo_gain(float gain_db)
 {
     if (!s_adc_dev) return ESP_ERR_INVALID_STATE;
     /* Ch3 (bit 2) = Hardware echo reference */
-    uint16_t mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(T2_TDM_SLOT_ECHO_REF);
+    uint16_t mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(T2_ES7210_IN_ECHO_REF);
     return esp_codec_dev_set_in_channel_gain(s_adc_dev, mask, gain_db);
 }
 

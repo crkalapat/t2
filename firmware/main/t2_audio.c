@@ -182,7 +182,7 @@ static void audio_feed_task(void *arg)
 
         float sq_r = 0.0f, sq_l = 0.0f, sq_ref = 0.0f;
 
-        /* Repack 4-slot ES7210 TDM [R, L, EchoRef, Unused] -> 3-ch AFE "MMR" [MicL, MicR, Ref] */
+        /* Repack 4-slot ES7210 TDM [R, EchoRef, L, Unused] -> 3-ch AFE "MMR" [MicL, MicR, Ref] */
         for (size_t i = 0; i < got; i++) {
             int16_t r   = tdm_buf[i * 4 + T2_TDM_SLOT_MIC_RIGHT];
             int16_t l   = tdm_buf[i * 4 + T2_TDM_SLOT_MIC_LEFT];
