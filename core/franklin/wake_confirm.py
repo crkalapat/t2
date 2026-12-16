@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .audio_util import pcm16_to_wav
+from .audio_util import apply_gain_pcm16, pcm16_to_wav
 from .config import WakeCfg
 
 log = logging.getLogger("franklin.wake_confirm")
@@ -226,8 +226,14 @@ class WakeConfirmer:
 
         pcm_i16 = self._np.frombuffer(pcm16_bytes[: n_samples * 2], dtype=self._np.int16)
 
-        # 1. Silero voice check first on non-barge-in wakes (fast-rejects empty-room noise!)
-        speech_ms = self._run_silero_speech_ms(pcm_i16)
+        # 1. Silero voice check first on non-barge-in wakes (fast-rejects empty-room noise!).
+        # T2's mic is quiet, and Silero finds no speech at all in a "Franklin" said from across
+        # the room, so it hears the clip boosted the same way the live model does.
+        if self.cfg.speech_gain_db:
+            boosted = apply_gain_pcm16(pcm16_bytes[: n_samples * 2], self.cfg.speech_gain_db)
+            speech_ms = self._run_silero_speech_ms(self._np.frombuffer(boosted, dtype=self._np.int16))
+        else:
+            speech_ms = self._run_silero_speech_ms(pcm_i16)
         if not barge_in and speech_ms < self.cfg.speech_min_ms:
             ms = (time.monotonic() - t0) * 1000.0
             res = WakeConfirmResult(
@@ -235,6 +241,8 @@ class WakeConfirmer:
             )
             log.info("Stage-2 REJECTED (no speech: %d ms < %d ms, %.0f ms)",
                      speech_ms, self.cfg.speech_min_ms, ms)
+            if self.cfg.save_clips_dir:
+                self._save_clip(pcm16_bytes, False, 0.0, folder="rejected")
             return res
 
         # 2. Custom Nov 24 openWakeWord "franklin.onnx"
@@ -256,8 +264,10 @@ class WakeConfirmer:
                  reason, oww_score, thr, sherpa_hit, speech_ms, barge_in, ms)
 
         # Optional real-room clip harvesting for training future on-device T2 neural models
-        if self.cfg.save_clips_dir and (accepted or oww_score >= 0.25):
-            self._save_clip(pcm16_bytes, accepted, oww_score)
+        # (other rejections go to "rejected", kept apart from the near misses used in training)
+        if self.cfg.save_clips_dir:
+            folder = "pos" if accepted else ("near_miss" if oww_score >= 0.25 else "rejected")
+            self._save_clip(pcm16_bytes, accepted, oww_score, folder=folder)
 
         return WakeConfirmResult(
             accepted=accepted,
@@ -268,9 +278,10 @@ class WakeConfirmer:
             reason=reason,
         )
 
-    def _save_clip(self, pcm16_bytes: bytes, accepted: bool, score: float) -> None:
+    def _save_clip(self, pcm16_bytes: bytes, accepted: bool, score: float,
+                   folder: str | None = None) -> None:
         try:
-            d = Path(self.cfg.save_clips_dir).expanduser() / ("pos" if accepted else "near_miss")
+            d = Path(self.cfg.save_clips_dir).expanduser() / (folder or ("pos" if accepted else "near_miss"))
             d.mkdir(parents=True, exist_ok=True)
             name = f"{time.strftime('%Y%m%d-%H%M%S')}_{int(score * 100):02d}.wav"
             (d / name).write_bytes(pcm16_to_wav(pcm16_bytes, RATE))

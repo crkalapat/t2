@@ -107,6 +107,7 @@ class WakeCfg:
     sherpa_boost: float = 0.50
     keyword_variants: list[str] = field(default_factory=lambda: ["Franken", "Franklyn", "Frankin#0.45"])
     speech_min_ms: int = 120
+    speech_gain_db: float = 18.0
     save_clips_dir: str = ""
 
 
@@ -224,6 +225,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
             sherpa_boost=float(wk.get("sherpa_boost", 0.50)),
             keyword_variants=list(wk.get("keyword_variants", ["Franken", "Franklyn", "Frankin#0.45"])),
             speech_min_ms=int(wk.get("speech_min_ms", 120)),
+            speech_gain_db=float(wk.get("speech_gain_db", 18.0)),
             save_clips_dir=wk.get("save_clips_dir", ""),
         ),
         junto=JuntoCfg(

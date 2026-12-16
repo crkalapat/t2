@@ -83,5 +83,6 @@ sherpa_threshold = 0.30
 sherpa_boost = 0.50
 keyword_variants = ["Franken", "Franklyn", "Frankin#0.45"]
 speech_min_ms = 120
+speech_gain_db = 18.0                # boost before the speech check: T2's mic is quiet from across a room
 save_clips_dir = ""                  # e.g. "~/t2-wake-clips" to harvest real T2 mic clips for training
 
