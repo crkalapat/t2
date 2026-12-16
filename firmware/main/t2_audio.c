@@ -282,7 +282,14 @@ static void audio_fetch_task(void *arg)
             t2_wake_result_t wr = t2_wake_feed(pcm, samples, res->vad_state == VAD_SPEECH, voice_playing);
             bool wake_hit = (wr != T2_WAKE_NONE);
 
-            if (wake_hit) {
+            if (wake_hit && wr == T2_WAKE_MULTINET) {
+                /* MultiNet also fires on "frankly", "Frank": stay dark and silent until Core's
+                 * Stage-2 agrees. It is ~1 s slower than the neural model anyway. */
+                last_wake_us = now_us;
+                if (s_evt_cb) {
+                    s_evt_cb(T2_AUDIO_EVT_WAKE_QUIET, s_cb_ctx);
+                }
+            } else if (wake_hit) {
                 last_wake_us = now_us;
                 /* FAST PATH: light the 15-LED ring IMMEDIATELY (< 5 ms!) before any network hop */
                 t2_leds_trigger_wake_instant();
@@ -496,8 +503,14 @@ esp_err_t t2_audio_init(t2_audio_event_cb_t evt_cb, t2_audio_pcm_cb_t pcm_cb, vo
         afe_config_t *afe_cfg = afe_config_init("MMR", s_models, AFE_TYPE_SR, AFE_MODE_HIGH_PERF);
         if (afe_cfg) {
             afe_cfg->aec_init = true;
+            /* Low-cost AEC: the high-performance one helped push the audio core past 100% during
+             * long speech (dropped audio, idle-task watchdog). T2's own voice is ducked and
+             * Core's barge-in check covers the rest. */
+            afe_cfg->aec_mode = AEC_MODE_SR_LOW_COST;
             afe_cfg->se_init = true;
-            afe_cfg->ns_init = true;
+            /* No noise suppression: it adds load to the audio core (which ran out of time
+             * during long speech) and the wake detectors and Core's models want the plain signal */
+            afe_cfg->ns_init = false;
             afe_cfg->vad_init = true;
             afe_cfg->vad_mode = VAD_MODE_3;
             afe_cfg->wakenet_init = true;
@@ -506,6 +519,7 @@ esp_err_t t2_audio_init(t2_audio_event_cb_t evt_cb, t2_audio_pcm_cb_t pcm_cb, vo
             afe_cfg->afe_perferred_priority = 6;
             afe_cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
 
+            afe_config_print(afe_cfg);
             s_afe = esp_afe_handle_from_config(afe_cfg);
             if (s_afe) {
                 s_afe_data = s_afe->create_from_config(afe_cfg);

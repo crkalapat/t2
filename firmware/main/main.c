@@ -87,6 +87,7 @@ static void on_audio_event(t2_audio_event_t evt, void *ctx)
     (void)ctx;
     switch (evt) {
         case T2_AUDIO_EVT_WAKE:      post_ev(EV_AUDIO_WAKE, false, NULL); break;
+        case T2_AUDIO_EVT_WAKE_QUIET: post_ev(EV_AUDIO_WAKE, true, NULL); break;
         case T2_AUDIO_EVT_BARGE_IN:  post_ev(EV_AUDIO_BARGE_IN, false, NULL); break;
         case T2_AUDIO_EVT_VAD_START: post_ev(EV_AUDIO_VAD_START, false, NULL); break;
         case T2_AUDIO_EVT_VAD_END:   post_ev(EV_AUDIO_VAD_END, false, NULL); break;
@@ -208,6 +209,40 @@ static void apply_volume_step(int delta_pct)
     t2_link_send_volume((uint8_t)next);
 }
 
+/* A wake from the less certain detector, sent to Core without lights or chime: they come
+ * when Core answers "wake_accept" (within QUIET_WAKE_TIMEOUT_US), or never. */
+#define QUIET_WAKE_TIMEOUT_US   3000000LL
+static int64_t s_quiet_wake_us = 0;
+
+static void start_quiet_turn(void)
+{
+    t2_status_t st;
+    t2_status_get(&st);
+    if (st.muted || !t2_link_is_connected()) return;
+    bool is_barge = t2_audio_is_playing() || (st.state == T2_STATE_SPEAKING);
+    s_quiet_wake_us = esp_timer_get_time();
+    int preroll_ms = is_barge ? 700 : 1400;
+    t2_link_send_wake("voice", false, is_barge, preroll_ms);
+    t2_audio_set_streaming(true, true, preroll_ms);
+}
+
+/* Core confirmed a quiet wake: now show it like any other */
+static void confirm_quiet_turn(void)
+{
+    if (s_quiet_wake_us == 0) return;
+    bool fresh = (esp_timer_get_time() - s_quiet_wake_us) < QUIET_WAKE_TIMEOUT_US;
+    s_quiet_wake_us = 0;
+    if (!fresh) return;
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+    t2_leds_trigger_wake_instant();
+    t2_status_set_state(T2_STATE_LISTENING);
+    t2_leds_notify_change();
+    if (cfg.wake_chime && !t2_audio_is_playing()) {
+        t2_audio_play_sound(T2_SOUND_WAKE);
+    }
+}
+
 static void start_turn(const char *source, bool follow_up)
 {
     t2_status_t st;
@@ -284,7 +319,10 @@ static void handle_core_json(const char *json_str)
         t2_leds_notify_change();
     } else if (strcmp(type, "audio_stop") == 0) {
         t2_audio_playback_stop(true);
+    } else if (strcmp(type, "wake_accept") == 0) {
+        confirm_quiet_turn();
     } else if (strcmp(type, "wake_reject") == 0) {
+        s_quiet_wake_us = 0;
         /* Stage-2 rejected false Stage-1 wake: restore ducked volume cleanly */
         ESP_LOGI(TAG, "Core rejected Stage-1 wake (false trigger)");
         t2_status_t st;
@@ -411,6 +449,8 @@ static void conductor_task(void *arg)
             case EV_AUDIO_WAKE:
                 if (t2_timers_is_ringing()) {
                     t2_timers_dismiss_ringing();
+                } else if (ev.flag) {
+                    start_quiet_turn();
                 } else {
                     start_turn("voice", false);
                 }

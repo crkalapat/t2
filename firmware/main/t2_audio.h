@@ -21,6 +21,8 @@ typedef enum {
     T2_AUDIO_EVT_BARGE_IN,          /* User spoke over playback (already ducked/stopped) */
     T2_AUDIO_EVT_VAD_START,         /* Clean near-end speech started */
     T2_AUDIO_EVT_VAD_END,           /* Clean near-end speech ended (silence) */
+    T2_AUDIO_EVT_WAKE_QUIET,        /* Stage-1 wake from the less certain detector: no lights or
+                                     * chime until Core confirms it ("wake_accept") */
 } t2_audio_event_t;
 
 typedef struct {

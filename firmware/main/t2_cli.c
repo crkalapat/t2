@@ -29,6 +29,41 @@
 
 static const char *TAG = "t2_cli";
 
+/* top [secs]: each task's share of one core over a few seconds (needs FreeRTOS run-time stats) */
+static int cmd_top(int argc, char **argv)
+{
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+    int secs = (argc > 1) ? atoi(argv[1]) : 3;
+    if (secs < 1 || secs > 30) secs = 3;
+    UBaseType_t n = uxTaskGetNumberOfTasks() + 4;
+    TaskStatus_t *a = heap_caps_calloc(n, sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    TaskStatus_t *b = heap_caps_calloc(n, sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!a || !b) { free(a); free(b); return 1; }
+    configRUN_TIME_COUNTER_TYPE ta = 0, tb = 0;
+    UBaseType_t na = uxTaskGetSystemState(a, n, &ta);
+    vTaskDelay(pdMS_TO_TICKS(secs * 1000));
+    UBaseType_t nb = uxTaskGetSystemState(b, n, &tb);
+    double span = (double)(tb - ta);   /* run-time counter ticks per core over the interval */
+    printf("%-16s core  %%of-core\n", "task");
+    for (UBaseType_t i = 0; i < nb; i++) {
+        for (UBaseType_t j = 0; j < na; j++) {
+            if (a[j].xHandle != b[i].xHandle) continue;
+            double pct = span > 0 ? 100.0 * (double)(b[i].ulRunTimeCounter - a[j].ulRunTimeCounter) / span : 0;
+            if (pct >= 0.5) {
+                int core = (int)b[i].xCoreID;
+                printf("%-16s %4s  %6.1f\n", b[i].pcTaskName, core > 1 ? "any" : (core ? "1" : "0"), pct);
+            }
+            break;
+        }
+    }
+    free(a); free(b);
+    return 0;
+#else
+    printf("Build with CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y for 'top'\n");
+    return 1;
+#endif
+}
+
 static int cmd_status(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -441,6 +476,7 @@ esp_err_t t2_cli_init(void)
         { .command = "timer",    .help = "Local timer: timer <secs> [label] | timer clear", .func = cmd_timer },
         { .command = "t2cfg",    .help = "Machine JSON setup API: t2cfg <get|scan|set> [json]", .func = cmd_t2cfg },
         { .command = "usb_link", .help = "Enter framed binary USB Franklin Link mode", .func = cmd_usb_link },
+        { .command = "top",      .help = "CPU use per task: top [secs]",       .func = cmd_top },
         { .command = "reboot",   .help = "Restart ESP32-S3",                    .func = cmd_reboot },
     };
 
