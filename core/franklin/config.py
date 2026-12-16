@@ -57,6 +57,9 @@ class DuplexCfg:
     standby_s: float = 0.0
     max_session_s: float = 600.0
     context_minutes: float = 10.0
+    # T2's post-AEC mic reaches Core at about -50 dBFS for normal speech; the live models' own
+    # speech detectors miss much of that, so boost it (soft-limited) before sending
+    mic_gain_db: float = 18.0
     openai_live: OpenAILiveCfg = field(default_factory=OpenAILiveCfg)
     gemini_live: GeminiLiveCfg = field(default_factory=GeminiLiveCfg)
 
@@ -108,6 +111,20 @@ class WakeCfg:
 
 
 @dataclass
+class JuntoCfg:
+    """An agent in the user's Junto hub that Franklin can hand requests to (e.g. their ChatGPT Dot)."""
+    url: str = "http://127.0.0.1:8794"
+    token_env: str = "JUNTO_TOKEN"        # a paired device token for the hub; empty disables this
+    agent_handle: str = "dot"
+    agent_name: str = "Dot"               # how Franklin refers to it out loud
+    timeout_s: float = 120.0
+
+    @property
+    def token(self) -> str:
+        return _env(self.token_env)
+
+
+@dataclass
 class CoreConfig:
     host: str = "0.0.0.0"
     port: int = 8790
@@ -121,6 +138,7 @@ class CoreConfig:
     agent: AgentCfg = field(default_factory=AgentCfg)
     classic: ClassicCfg = field(default_factory=ClassicCfg)
     wake: WakeCfg = field(default_factory=WakeCfg)
+    junto: JuntoCfg = field(default_factory=JuntoCfg)
 
     @property
     def token(self) -> str:
@@ -145,6 +163,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
     ag = data.get("agent", {})
     cl = data.get("classic", {})
     wk = data.get("wake", {})
+    jn = data.get("junto", {})
 
     return CoreConfig(
         host=srv.get("host", "0.0.0.0"),
@@ -161,6 +180,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
             standby_s=float(dp.get("standby_s", 0.0)),
             max_session_s=float(dp.get("max_session_s", 600.0)),
             context_minutes=float(dp.get("context_minutes", 10.0)),
+            mic_gain_db=float(dp.get("mic_gain_db", 18.0)),
             openai_live=OpenAILiveCfg(
                 api_key_env=oa.get("api_key_env", "OPENAI_API_KEY"),
                 url=oa.get("url", "wss://api.openai.com/v1/live/sessions"),
@@ -205,5 +225,12 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
             keyword_variants=list(wk.get("keyword_variants", ["Franken", "Franklyn", "Frankin#0.45"])),
             speech_min_ms=int(wk.get("speech_min_ms", 120)),
             save_clips_dir=wk.get("save_clips_dir", ""),
+        ),
+        junto=JuntoCfg(
+            url=jn.get("url", "http://127.0.0.1:8794"),
+            token_env=jn.get("token_env", "JUNTO_TOKEN"),
+            agent_handle=jn.get("agent_handle", "dot"),
+            agent_name=jn.get("agent_name", "Dot"),
+            timeout_s=float(jn.get("timeout_s", 120.0)),
         ),
     )

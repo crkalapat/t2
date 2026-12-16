@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import io
+import math
 import sys
 import wave
 
@@ -62,3 +63,41 @@ def pcm16_to_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
         wf.setframerate(sample_rate)
         wf.writeframes(pcm)
     return buf.getvalue()
+
+
+def apply_gain_pcm16(pcm: bytes, gain_db: float, knee: int = 16384) -> bytes:
+    """Amplify mono PCM16 by gain_db, softly limiting peaks above `knee` so loud speech bends
+    toward full scale instead of clipping."""
+    if not pcm or gain_db == 0.0:
+        return pcm
+    g = 10.0 ** (gain_db / 20.0)
+    n = len(pcm) // 2
+    src = array.array("h")
+    src.frombytes(pcm[: n * 2])
+    if sys.byteorder != "little":
+        src.byteswap()
+    head = 32767 - knee
+    out = array.array("h", bytes(2 * n))
+    for i, s in enumerate(src):
+        y = s * g
+        a = -y if y < 0 else y
+        if a > knee:
+            over = a - knee
+            a = knee + over / (1.0 + over / head)
+        out[i] = int(-a if y < 0 else a)
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
+def pcm16_dbfs(pcm: bytes) -> float:
+    """RMS level of mono PCM16 in dBFS (-120 for silence)."""
+    n = len(pcm) // 2
+    if n == 0:
+        return -120.0
+    a = array.array("h")
+    a.frombytes(pcm[: n * 2])
+    if sys.byteorder != "little":
+        a.byteswap()
+    sq = sum(v * v for v in a) / n
+    return -120.0 if sq <= 0 else max(-120.0, 10.0 * math.log10(sq / (32768.0 * 32768.0)))

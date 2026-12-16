@@ -20,6 +20,8 @@ from .classic import ClassicSpeech
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
 from .skills import LocalSkills, SkillResult
+from .audio_util import apply_gain_pcm16, pcm16_dbfs
+from .junto import JuntoClient
 from .wake_confirm import WakeConfirmer
 
 log = logging.getLogger("franklin.server")
@@ -28,6 +30,9 @@ log = logging.getLogger("franklin.server")
 ECHO_TAIL_S = 0.3
 # Silence allowed after a wake before the user's first request is answered (thinking pauses)
 FIRST_ASK_S = 8.0
+# Uplink chunks this loud (and this far over the noise floor) count as the user talking
+MIC_SPEECH_MIN_DB = -60.0
+MIC_SPEECH_OVER_FLOOR_DB = 10.0
 
 
 class ConversationMemory:
@@ -75,6 +80,8 @@ class T2DeviceSession:
         self.ws = ws
         self.cfg = cfg
         self.agent = agent or AgentClient(cfg.agent, assistant_name=cfg.name)
+        self.junto = JuntoClient(cfg.junto)
+        self._junto_busy = False
         self.skills = skills or LocalSkills(location=cfg.location, units=cfg.units, on_reminder=self._on_reminder)
         self.speech = speech or ClassicSpeech(cfg.classic)
         self._duplex_factory = duplex_factory or (lambda: create_duplex_provider(cfg.duplex))
@@ -102,6 +109,7 @@ class T2DeviceSession:
         self._activity_src = ""                 # what last reset the idle timer (for the log)
         self._state = "idle"                    # last state sent to T2
         self._model_replied = False             # has the model said anything yet this session?
+        self._mic_floor_db = -70.0              # running noise floor of T2's uplink
         self._play_end = 0.0                    # when T2 will finish playing the audio sent so far
         self._user_speaking = False             # T2's voice activity: never hang up mid-sentence
         self._vad_at = 0.0
@@ -219,6 +227,7 @@ class T2DeviceSession:
             extra_instructions=self.cfg.extra_instructions,
             follow_up=follow_up,
             history=list(self.memory.turns),
+            junto_agent=self.cfg.junto.agent_name if self.junto.enabled else "",
         )
         try:
             provider = self._duplex_factory()
@@ -341,6 +350,13 @@ class T2DeviceSession:
             self._activity_src = f"transcript {ev.role}: {ev.text[:40]!r}"
             self.memory.add(ev.role or "assistant", ev.text)
 
+        elif ev.kind == "user_activity":
+            # The model heard the user start or stop talking. T2 only reports speech edges, so
+            # speech that began before the wake (one breath: "Franklin, ask...") never shows there.
+            self._user_speaking = ev.text == "start"
+            self._vad_at = self._last_activity = time.monotonic()
+            self._activity_src = f"model heard speech {ev.text}"
+
         elif ev.kind == "interrupted":
             log.info("Model reply interrupted (it heard speech over its own voice)")
             self._last_activity = time.monotonic()
@@ -370,9 +386,15 @@ class T2DeviceSession:
         self, provider: DuplexProvider, call_id: str, tool_name: str, tool_args: dict
     ) -> None:
         key = call_id or f"job-{time.monotonic_ns()}"
+        target = self.cfg.agent.name
         try:
+            junto_tool = f"ask_{self.cfg.junto.agent_handle.lower()}"
+            to_junto = bool(tool_name) and tool_name == junto_tool and self.junto.enabled
+            if to_junto:
+                target = self.cfg.junto.agent_name
+
             # 1. Explicit local tool call from Gemini Live
-            if tool_name and tool_name != "ask_agent":
+            if tool_name and tool_name != "ask_agent" and not to_junto:
                 res = await self._exec_named_skill(tool_name, tool_args)
                 await self.apply_skill_result(res)
                 await provider.send_tool_result(call_id, tool_name, res.reply)
@@ -388,7 +410,7 @@ class T2DeviceSession:
                 return
 
             # 3. Check fast local skills first (weather, timer, alarm, reminder, volume, quiet/night)
-            local = await self.skills.try_match_text(request, current_volume=self.volume_pct)
+            local = SkillResult(False) if to_junto else await self.skills.try_match_text(request, current_volume=self.volume_pct)
             if local.handled:
                 await self.apply_skill_result(local)
                 await provider.send_tool_result(call_id, tool_name or "local", local.reply)
@@ -403,7 +425,24 @@ class T2DeviceSession:
                 await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
                 await provider.send_progress(call_id, label)
 
-            result = await self.agent.ask(request, recent_turns=self.memory.turns, on_progress=on_progress)
+            if to_junto and self._junto_busy:
+                # A second request while one is out is usually a correction ("don't have Hermes do
+                # the calendar"): pass it along, but let the first wait read the answer, or both
+                # waits pick up the same reply and it gets read twice.
+                await self.junto.tell(request)
+                log.info("Passed a follow-up to %s", self.cfg.junto.agent_name)
+                result = (f"Passed that along to {self.cfg.junto.agent_name}; its answer to both is "
+                          f"still on the way.")
+            elif to_junto:
+                log.info("Asking %s in Junto", self.cfg.junto.agent_name)
+                self._junto_busy = True
+                try:
+                    result = await self.junto.ask(request, on_progress=on_progress)
+                finally:
+                    self._junto_busy = False
+                log.info("%s answered (%d chars)", self.cfg.junto.agent_name, len(result))
+            else:
+                result = await self.agent.ask(request, recent_turns=self.memory.turns, on_progress=on_progress)
             self._last_activity = time.monotonic()
 
             if self.quiet_mode:
@@ -430,7 +469,7 @@ class T2DeviceSession:
             log.warning("Agent job failed: %s", e)
             await self.send_json({"type": "task", "state": "failed", "progress": 0.0})
             await provider.send_tool_result(call_id, tool_name or "ask_agent",
-                                            f"I couldn't reach {self.cfg.agent.name}: {e}")
+                                            f"I couldn't reach {target}: {e}")
         finally:
             self._active_jobs.pop(key, None)
 
@@ -521,7 +560,7 @@ class T2DeviceSession:
             ok = await self._start_duplex(follow_up=follow_up)
             if ok:
                 if preroll and self._provider is not None:
-                    await self._provider.send_audio(preroll)
+                    await self._provider.send_audio(apply_gain_pcm16(preroll, self.cfg.duplex.mic_gain_db))
                 return
         # Classic mode (or automatic duplex fallback)
         self._classic_buf.clear()
@@ -678,6 +717,21 @@ class T2DeviceSession:
             if self._cfg_fut and not self._cfg_fut.done():
                 self._cfg_fut.set_result(bool(msg.get("ok", True)))
 
+    def _note_mic_level(self, pcm16: bytes) -> None:
+        """Count the user's voice in T2's uplink as activity, so a session can't close while they
+        talk. Speech is anything well above a slowly tracked noise floor (T2's room noise sits near
+        -70 dBFS and speech near -50 dBFS)."""
+        now = time.monotonic()
+        if now < self._play_end + ECHO_TAIL_S:
+            return                              # T2 is talking: that's its own echo
+        db = pcm16_dbfs(pcm16)
+        floor = self._mic_floor_db
+        # The floor follows quiet chunks down at once and drifts up slowly through sustained sound
+        self._mic_floor_db = db if db < floor else floor + 0.002 * (db - floor)
+        if db > max(MIC_SPEECH_MIN_DB, floor + MIC_SPEECH_OVER_FLOOR_DB):
+            self._last_activity = now
+            self._activity_src = f"mic speech ({db:.0f} dBFS)"
+
     async def handle_audio(self, pcm16: bytes) -> None:
         if self._pending_wake_active:
             self._pending_wake_buf.extend(pcm16)
@@ -685,6 +739,7 @@ class T2DeviceSession:
                 await self._finalize_stage2_wake()
             return
         if self._provider is not None:
+            self._note_mic_level(pcm16)
             # T2 streams the mic the whole time a session is open, silence included, so incoming
             # audio is not activity (that kept the session open until max_session_s). Speech is
             # tracked by T2's "vad" messages instead.
@@ -693,6 +748,8 @@ class T2DeviceSession:
                 # for the user talking over it, cutting itself off. Send silence instead (keeping
                 # the stream's timing); "Franklin" or the Action button still interrupt.
                 pcm16 = bytes(len(pcm16))
+            else:
+                pcm16 = apply_gain_pcm16(pcm16, self.cfg.duplex.mic_gain_db)
             await self._provider.send_audio(pcm16)
         elif self._classic_listening:
             if len(self._classic_buf) < 16000 * 2 * 60:  # 60 s cap

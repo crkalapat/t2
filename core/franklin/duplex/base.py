@@ -21,6 +21,7 @@ class SessionContext:
     extra_instructions: str = ""
     follow_up: bool = False
     history: list[tuple[str, str]] = field(default_factory=list)
+    junto_agent: str = ""        # e.g. "Dot": an agent in the user's Junto that ask_junto_agent reaches
 
 
 @dataclass
@@ -42,6 +43,12 @@ def build_system_instructions(ctx: SessionContext) -> str:
     loc = f" The user is in {ctx.location}." if ctx.location else ""
     units = f" Use {ctx.units} units." if ctx.units else ""
     extra = f"\n{ctx.extra_instructions}" if ctx.extra_instructions else ""
+    junto = (
+        f"\n\nThe user also has {ctx.junto_agent}, their personal ChatGPT agent (it knows their ChatGPT "
+        f"chats, plans and schedule). When they ask for {ctx.junto_agent} or ChatGPT by name, use "
+        f"ask_{ctx.junto_agent.lower()} with their full request; say you're asking {ctx.junto_agent}, as its "
+        f"answers take 15 to 60 seconds, then read its answer back in your own words."
+    ) if ctx.junto_agent else ""
     return (
         f"You are {ctx.assistant_name}, the voice of T2: a compact, screenless voice puck on the user's desk. "
         f"It is {ctx.now_str}.{loc}{units}\n\n"
@@ -59,6 +66,7 @@ def build_system_instructions(ctx: SessionContext) -> str:
         f"multi-step actions, or anything about the user—route straight to {ctx.agent_name} right away. "
         "Never claim a delegated action succeeded until the backend result confirms it. "
         "Before anything irreversible, ask one short yes/no confirmation question first."
+        f"{junto}"
         f"{extra}"
     ).strip()
 

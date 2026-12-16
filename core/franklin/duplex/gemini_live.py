@@ -28,9 +28,23 @@ GEMINI_WS_BASE = (
 )
 
 
-def _tool_declarations(agent_name: str) -> list[dict]:
+def _tool_declarations(agent_name: str, junto_agent: str = "") -> list[dict]:
+    extra = [{
+        "name": f"ask_{junto_agent.lower()}",
+        "description": (
+            f"Hand a request to {junto_agent}, the user's personal ChatGPT agent, when they ask for "
+            f"{junto_agent} or ChatGPT by name. Its answer takes 15 to 60 seconds."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "request": {"type": "STRING", "description": f"The full request for {junto_agent}"},
+            },
+            "required": ["request"],
+        },
+    }] if junto_agent else []
     return [{
-        "functionDeclarations": [
+        "functionDeclarations": extra + [
             {
                 "name": "get_weather",
                 "description": "Get current weather and today's forecast for a city (or the user's default city).",
@@ -161,7 +175,7 @@ class GeminiLiveProvider(DuplexProvider):
                 "systemInstruction": {
                     "parts": [{"text": build_system_instructions(ctx)}]
                 },
-                "tools": _tool_declarations(ctx.agent_name),
+                "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent),
             }
         }
         await self._send(setup_msg)
@@ -240,6 +254,11 @@ class GeminiLiveProvider(DuplexProvider):
                     for chunk in pending:
                         await self.send_audio(chunk)
                     continue
+
+                # Gemini's own speech detector: the user started or stopped talking
+                va = ev.get("voiceActivity")
+                if va and va.get("type") in ("ACTIVITY_START", "ACTIVITY_END"):
+                    yield DuplexEvent(kind="user_activity", text="start" if va["type"] == "ACTIVITY_START" else "end")
 
                 sc = ev.get("serverContent")
                 if sc:

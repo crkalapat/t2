@@ -25,6 +25,7 @@ provider = "openai_live"
 linger_s = 3.0                       # close the duplex session this many seconds after T2 stops talking
 standby_s = 0.0                      # follow-up window without the wake word (0 = say "Franklin" again)
 max_session_s = 600.0
+mic_gain_db = 18.0                   # boost T2's quiet mic for the live model (soft-limited)
 context_minutes = 10.0
 
 [duplex.openai_live]
@@ -63,6 +64,14 @@ end_silence_s = 0.85
 
 # Stage-2 Wake Word Confirmation (runs v1's Nov 24 franklin.onnx + Sherpa KWS + Silero VAD
 # on T2's 1.4 s preroll in ~20 ms, filtering TV/podcast/noise false wakes before billing!)
+[junto]
+# Hand requests to an agent in your Junto hub (e.g. your ChatGPT Dot: "Franklin, ask Dot ...").
+# Needs a paired device token for the hub in core/.env as JUNTO_TOKEN; without one this is off.
+url = "http://127.0.0.1:8794"
+agent_handle = "dot"
+agent_name = "Dot"
+timeout_s = 120
+
 [wake]
 stage2_enabled = true
 models_dir = "models"
