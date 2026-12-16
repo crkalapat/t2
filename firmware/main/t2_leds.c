@@ -70,17 +70,17 @@ static const led_geom_t s_geom[T2_LED_COUNT] = {
     { 0.829f, 0.26f }, /* 14: LED16 (top, below Vol Up SW3) */
 };
 
-/* Color palette matching Tesseract v1 design language */
-static const rgb_t C_CYAN   = { 0.00f, 0.78f, 1.00f };
-static const rgb_t C_BLUE   = { 0.10f, 0.30f, 1.00f };
-static const rgb_t C_VIOLET = { 0.52f, 0.22f, 1.00f };
-static const rgb_t C_GOLD   = { 1.00f, 0.60f, 0.08f };
-static const rgb_t C_WHITE  = { 0.78f, 0.90f, 1.00f };
-static const rgb_t C_RED    = { 1.00f, 0.04f, 0.02f };
-static const rgb_t C_ORANGE = { 1.00f, 0.35f, 0.04f };
-static const rgb_t C_GREEN  = { 0.10f, 1.00f, 0.30f };
-static const rgb_t C_WARM   = { 1.00f, 0.68f, 0.35f };
-static const rgb_t C_AMBER  = { 1.00f, 0.48f, 0.00f };
+/* Color palette: fully saturated (no white mixed in), so the colors still read through the
+ * white acrylic diffuser against the white case. Each color drives at most two channels. */
+static const rgb_t C_CYAN   = { 0.00f, 0.62f, 1.00f };
+static const rgb_t C_BLUE   = { 0.06f, 0.10f, 1.00f };
+static const rgb_t C_VIOLET = { 0.50f, 0.00f, 1.00f };
+static const rgb_t C_GOLD   = { 1.00f, 0.42f, 0.00f };
+static const rgb_t C_RED    = { 1.00f, 0.00f, 0.00f };
+static const rgb_t C_ORANGE = { 1.00f, 0.20f, 0.00f };
+static const rgb_t C_GREEN  = { 0.00f, 1.00f, 0.12f };
+static const rgb_t C_WARM   = { 1.00f, 0.38f, 0.06f };
+static const rgb_t C_AMBER  = { 1.00f, 0.30f, 0.00f };
 
 static led_strip_handle_t s_strip = NULL;
 static TaskHandle_t s_led_task = NULL;
@@ -130,7 +130,7 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
     /* Fast-path instant wake bloom (< 10 ms from wake word hit!) overrides briefly */
     if (wake_age >= 0.0f && wake_age < 0.32f) {
         float radius = smoothstep(wake_age / 0.24f) * 1.15f;
-        rgb_t col = rgb_mix(C_WHITE, C_CYAN, smoothstep(wake_age / 0.30f));
+        rgb_t col = rgb_mix(C_BLUE, C_CYAN, smoothstep(wake_age / 0.30f));
         for (int i = 0; i < T2_LED_COUNT; i++) {
             float b = smoothstep((radius - s_geom[i].dist_top) * 4.5f + 0.35f);
             out[i] = rgb_scale(col, 0.25f + 0.75f * b);
@@ -200,15 +200,15 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
         case T2_STATE_SPEAKING: {
             float target = s->spk_rms;
             *lvl_smooth += ((target > *lvl_smooth) ? 0.65f : 0.18f) * (target - *lvl_smooth);
-            rgb_t col = C_WHITE;
-            if (s->tint == T2_TINT_DONE)    col = rgb_mix(C_WHITE, C_GREEN, 0.70f);
-            if (s->tint == T2_TINT_WAITING) col = rgb_mix(C_WHITE, C_AMBER, 0.70f);
-            if (s->tint == T2_TINT_FAILED)  col = rgb_mix(C_WHITE, C_RED,   0.70f);
+            rgb_t col = C_BLUE;
+            if (s->tint == T2_TINT_DONE)    col = C_GREEN;
+            if (s->tint == T2_TINT_WAITING) col = C_AMBER;
+            if (s->tint == T2_TINT_FAILED)  col = C_RED;
 
+            /* Whole ring pulses together with Franklin's voice: a steady glow between words,
+             * rising to full on loud syllables */
+            float k = 0.18f + 0.82f * smoothstep(*lvl_smooth * 1.15f);
             for (int i = 0; i < T2_LED_COUNT; i++) {
-                float r = 0.22f + 0.85f * (*lvl_smooth);
-                float body = smoothstep((r - s_geom[i].dist_top) * 2.8f + 0.25f);
-                float k = 0.12f + 0.88f * body * (0.35f + 0.65f * (*lvl_smooth));
                 out[i] = rgb_scale(col, clampf(k, 0.0f, 1.0f));
             }
             return;
@@ -334,8 +334,8 @@ static void apply_volume_overlay(const t2_status_t *s, int64_t now_us, rgb_t fra
     for (int pos = 0; pos < T2_LED_LEFT_COUNT; pos++) {
         int idx = T2_LED_LEFT_START + pos; /* 11=bottom (Vol-) .. 14=top (Vol+) */
         float frac = clampf(fill_leds - (float)pos, 0.0f, 1.0f);
-        /* Crisp bright white for lit segment, faint track glow for unlit segment */
-        rgb_t bar = rgb_scale(C_WHITE, 0.04f + 0.90f * smoothstep(frac));
+        /* Bright cyan for the lit segment (white vanished against the white case), faint track */
+        rgb_t bar = rgb_scale(C_CYAN, 0.04f + 0.90f * smoothstep(frac));
         frame[idx] = rgb_mix(frame[idx], bar, k);
     }
 }
