@@ -22,8 +22,8 @@ mode = "duplex"
 #   "openai_live" -> OpenAI GPT-Live (gpt-live-1.1)
 #   "gemini_live" -> Google Gemini Live (BidiGenerateContent)
 provider = "openai_live"
-linger_s = 7.0                       # close billed duplex session after this many seconds of quiet
-standby_s = 25.0                     # free follow-up window on T2 (just talk to reopen with context)
+linger_s = 3.0                       # close the duplex session this many seconds after T2 stops talking
+standby_s = 0.0                      # follow-up window without the wake word (0 = say "Franklin" again)
 max_session_s = 600.0
 context_minutes = 10.0
 
@@ -36,8 +36,8 @@ ack_delay_ms = 400
 
 [duplex.gemini_live]
 api_key_env = "GEMINI_API_KEY"
-model = "gemini-2.5-flash-native-audio-preview-09-2025"
-voice = "Puck"                       # Puck, Charon, Kore, Fenrir, Aoede
+model = "gemini-4-live"             # free tier (free-tier audio may be used to improve Google's products)
+voice = "en-us-cruz"                 # any id from GET /v1beta/voices?type=prebuilt (2,000+), e.g. en-us-cruz, kore, puck
 
 # Direct agent backend: practically everything outside small instant skills
 # (weather, timers, alarms, reminders, volume, time) routes straight here.

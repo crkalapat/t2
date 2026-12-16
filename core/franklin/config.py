@@ -42,8 +42,8 @@ class OpenAILiveCfg:
 @dataclass
 class GeminiLiveCfg:
     api_key_env: str = "GEMINI_API_KEY"
-    model: str = "gemini-2.5-flash-native-audio-preview-09-2025"
-    voice: str = "Puck"
+    model: str = "gemini-4-live"
+    voice: str = "en-us-cruz"
 
     @property
     def api_key(self) -> str:
@@ -53,8 +53,8 @@ class GeminiLiveCfg:
 @dataclass
 class DuplexCfg:
     provider: str = "openai_live"
-    linger_s: float = 7.0
-    standby_s: float = 25.0
+    linger_s: float = 3.0
+    standby_s: float = 0.0
     max_session_s: float = 600.0
     context_minutes: float = 10.0
     openai_live: OpenAILiveCfg = field(default_factory=OpenAILiveCfg)
@@ -157,8 +157,8 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
         voice_mode=os.environ.get("VOICE_MODE", vc.get("mode", "duplex")).strip(),
         duplex=DuplexCfg(
             provider=os.environ.get("DUPLEX_PROVIDER", dp.get("provider", "openai_live")).strip(),
-            linger_s=float(dp.get("linger_s", 7.0)),
-            standby_s=float(dp.get("standby_s", 25.0)),
+            linger_s=float(dp.get("linger_s", 3.0)),
+            standby_s=float(dp.get("standby_s", 0.0)),
             max_session_s=float(dp.get("max_session_s", 600.0)),
             context_minutes=float(dp.get("context_minutes", 10.0)),
             openai_live=OpenAILiveCfg(
@@ -170,8 +170,8 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
             ),
             gemini_live=GeminiLiveCfg(
                 api_key_env=gm.get("api_key_env", "GEMINI_API_KEY"),
-                model=gm.get("model", "gemini-2.5-flash-native-audio-preview-09-2025"),
-                voice=gm.get("voice", "Puck"),
+                model=gm.get("model", "gemini-4-live"),
+                voice=gm.get("voice", "en-us-cruz"),
             ),
         ),
         agent=AgentCfg(

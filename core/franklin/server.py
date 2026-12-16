@@ -24,6 +24,11 @@ from .wake_confirm import WakeConfirmer
 
 log = logging.getLogger("franklin.server")
 
+# How long after T2 finishes playing to keep its echo out of the model's input (room tail)
+ECHO_TAIL_S = 0.3
+# Silence allowed after a wake before the user's first request is answered (thinking pauses)
+FIRST_ASK_S = 8.0
+
 
 class ConversationMemory:
     def __init__(self, max_age_min: float = 10.0):
@@ -94,6 +99,12 @@ class T2DeviceSession:
         self._linger_task: asyncio.Task | None = None
         self._standby_task: asyncio.Task | None = None
         self._last_activity = 0.0
+        self._activity_src = ""                 # what last reset the idle timer (for the log)
+        self._state = "idle"                    # last state sent to T2
+        self._model_replied = False             # has the model said anything yet this session?
+        self._play_end = 0.0                    # when T2 will finish playing the audio sent so far
+        self._user_speaking = False             # T2's voice activity: never hang up mid-sentence
+        self._vad_at = 0.0
         self._active_jobs: dict[str, asyncio.Task] = {}
         self._held_results: list[str] = []      # Quiet mode waiting announcements
 
@@ -126,7 +137,17 @@ class T2DeviceSession:
             pass
 
     async def set_state(self, state: str, tint: str = "none") -> None:
+        self._state = state
         await self.send_json({"type": "state", "state": state, "tint": tint})
+
+    async def _sync_live_state(self, now: float) -> None:
+        """Keep T2's lights on what the live session is doing: talking, waiting on the agent,
+        or listening. Each change is otherwise only sent once, so a reply after an agent job
+        left T2 on "working" until the session closed."""
+        playing = now < self._play_end
+        want = "speaking" if playing else ("working" if self._active_jobs else "listening")
+        if self._state in ("speaking", "working", "listening") and self._state != want:
+            await self.set_state(want)
 
     async def request_wifi_scan(self, timeout_s: float = 8.0) -> list[dict]:
         loop = asyncio.get_running_loop()
@@ -209,26 +230,33 @@ class T2DeviceSession:
 
         self._provider = provider
         self._last_activity = time.monotonic()
+        self._play_end = 0.0
+        self._model_replied = False
         await self.send_json({"type": "live", "active": True, "standby": False})
         self._provider_task = asyncio.create_task(self._duplex_reader(provider))
         self._linger_task = asyncio.create_task(self._duplex_watchdog())
         return True
 
     async def _close_duplex(self, reason: str, enter_standby: bool = True) -> None:
+        if self._provider is not None:
+            log.info("Duplex session closing (%s)", reason)
         provider, self._provider = self._provider, None
-        if self._linger_task:
+        # The watchdog itself calls this on idle: cancelling the running task would abort the
+        # close at its next await, before T2 is told the session ended (its lights stayed on).
+        if self._linger_task and self._linger_task is not asyncio.current_task():
             self._linger_task.cancel()
-            self._linger_task = None
+        self._linger_task = None
         if provider is not None:
             await provider.close(reason)
         if self._provider_task and self._provider_task is not asyncio.current_task():
             self._provider_task.cancel()
             self._provider_task = None
 
-        await self.send_json({"type": "live", "active": False, "standby": enter_standby})
+        standby = enter_standby and self.cfg.duplex.standby_s > 0
+        await self.send_json({"type": "live", "active": False, "standby": standby})
         await self.set_state("idle")
 
-        if enter_standby and self.cfg.duplex.standby_s > 0:
+        if standby:
             if self._standby_task:
                 self._standby_task.cancel()
             self._standby_task = asyncio.create_task(self._standby_timer())
@@ -242,14 +270,34 @@ class T2DeviceSession:
 
     async def _duplex_watchdog(self) -> None:
         started = time.monotonic()
+        next_report = started + 5.0
         try:
             while self._provider is not None:
                 await asyncio.sleep(0.5)
                 now = time.monotonic()
+                await self._sync_live_state(now)
+                if now >= next_report:
+                    next_report = now + 5.0
+                    log.info("Session still open %.0f s: quiet %.1f s (last: %s), user speaking=%s, jobs=%d",
+                             now - started, now - max(self._last_activity, self._play_end),
+                             self._activity_src or "-", self._user_speaking, len(self._active_jobs))
                 if now - started >= self.cfg.duplex.max_session_s:
                     await self._close_duplex("max_session", enter_standby=False)
                     return
-                if not self._active_jobs and (now - self._last_activity) >= self.cfg.duplex.linger_s:
+                # Count the quiet from when T2 finishes playing, not from when the audio arrived:
+                # the model streams a reply faster than real time.
+                quiet_since = max(self._last_activity, self._play_end)
+                # A lost "speech ended" message must not hold the session open forever
+                speaking = self._user_speaking and (now - self._vad_at) < 20.0
+                # Until the model has answered, the user may still be finding their words
+                # ("Franklin... uh... what's..."), so allow a thinking pause; once it has replied,
+                # close the configured linger after its reply ends.
+                # A reply to the bare name ("Yeah?") must not start the short close either, so the
+                # session also stays open at least FIRST_ASK_S from the wake.
+                limit = self.cfg.duplex.linger_s if self._model_replied else max(self.cfg.duplex.linger_s, FIRST_ASK_S)
+                if (not self._active_jobs and not speaking
+                        and (now - started) >= FIRST_ASK_S
+                        and (now - quiet_since) >= limit):
                     await self._close_duplex("idle_linger", enter_standby=True)
                     return
         except asyncio.CancelledError:
@@ -278,18 +326,25 @@ class T2DeviceSession:
             await self.set_state("listening")
 
         elif ev.kind == "audio":
+            now = time.monotonic()
+            self._play_end = max(self._play_end, now) + len(ev.audio_pcm16) / 2 / 16000
             if ev.audio_pcm16.strip(b"\x00"):
-                self._last_activity = time.monotonic()
-                if not speaking_ref[0]:
+                self._last_activity = now
+                self._activity_src = "model audio"
+                self._model_replied = True
+                if self._state != "speaking":
                     await self.set_state("speaking")
             await self.send_audio(ev.audio_pcm16)
 
         elif ev.kind == "transcript":
             self._last_activity = time.monotonic()
+            self._activity_src = f"transcript {ev.role}: {ev.text[:40]!r}"
             self.memory.add(ev.role or "assistant", ev.text)
 
         elif ev.kind == "interrupted":
+            log.info("Model reply interrupted (it heard speech over its own voice)")
             self._last_activity = time.monotonic()
+            self._play_end = 0.0
             await self.send_json({"type": "audio_stop"})
             await self.set_state("listening")
 
@@ -459,6 +514,9 @@ class T2DeviceSession:
             await self._speak_classic(f"Sorry, I couldn't reach {self.cfg.agent.name}.", tint="failed")
 
     async def _begin_confirmed_turn(self, follow_up: bool, preroll: bytes = b"") -> None:
+        # T2 holds back the chime and lights for a wake its less certain detector made, until Core
+        # agrees it was "Franklin"; this tells it so (T2 ignores it when no such wake is pending).
+        await self.send_json({"type": "wake_accept"})
         if self.mode == "duplex":
             ok = await self._start_duplex(follow_up=follow_up)
             if ok:
@@ -483,6 +541,10 @@ class T2DeviceSession:
         preroll = bytes(self._pending_wake_buf)
         self._pending_wake_buf.clear()
         barge_in = self._pending_wake_barge
+        if len(preroll) < self._pending_wake_target_bytes:
+            # The preroll is oldest-first, so a cut-off one is missing the wake word itself
+            log.warning("Stage-2 preroll cut short: %d of %d bytes arrived in time",
+                        len(preroll), self._pending_wake_target_bytes)
 
         if self.wake_confirmer and self.wake_confirmer.ready:
             loop = asyncio.get_running_loop()
@@ -512,6 +574,8 @@ class T2DeviceSession:
             source = str(msg.get("source", "voice"))
             follow_up = bool(msg.get("follow_up", False))
             barge_in = bool(msg.get("barge_in", False))
+            if barge_in:
+                self._play_end = 0.0    # T2 stopped playing for the new wake
             preroll_ms = int(msg.get("preroll_ms", 1400))
 
             # Button taps & standby follow-ups skip Stage-2 (always instant & 100% intentional)
@@ -531,7 +595,10 @@ class T2DeviceSession:
                     self._pending_wake_timer.cancel()
 
                 async def _timeout_stage2() -> None:
-                    await asyncio.sleep(0.35)
+                    # Normally the whole preroll lands in tens of ms and finalizes on its own;
+                    # this only bounds a slow link. Too short a wait cuts off the end of the
+                    # preroll, which is where the wake word is.
+                    await asyncio.sleep(1.5)
                     if self._pending_wake_active:
                         await self._finalize_stage2_wake()
 
@@ -541,7 +608,9 @@ class T2DeviceSession:
             await self._begin_confirmed_turn(follow_up=follow_up)
 
         elif t == "barge_in":
+            log.info("T2 barge-in (%s): it stopped playback", msg.get("source", "?"))
             self._last_activity = time.monotonic()
+            self._play_end = 0.0    # T2 stopped playing: let the mic through to the model again
             if self._provider is not None:
                 await self._provider.interrupt()
             elif self._classic_turn_task and not self._classic_turn_task.done():
@@ -551,7 +620,9 @@ class T2DeviceSession:
 
         elif t == "vad":
             speech = bool(msg.get("speech", False))
-            self._last_activity = time.monotonic()
+            self._user_speaking = speech
+            self._vad_at = self._last_activity = time.monotonic()
+            self._activity_src = f"T2 vad speech={speech}"
             if self._classic_listening:
                 if speech:
                     if self._classic_silence_task:
@@ -614,7 +685,14 @@ class T2DeviceSession:
                 await self._finalize_stage2_wake()
             return
         if self._provider is not None:
-            self._last_activity = time.monotonic()
+            # T2 streams the mic the whole time a session is open, silence included, so incoming
+            # audio is not activity (that kept the session open until max_session_s). Speech is
+            # tracked by T2's "vad" messages instead.
+            if time.monotonic() < self._play_end + ECHO_TAIL_S:
+                # While T2 plays the reply, its own voice leaks into the mic and the model takes it
+                # for the user talking over it, cutting itself off. Send silence instead (keeping
+                # the stream's timing); "Franklin" or the Action button still interrupt.
+                pcm16 = bytes(len(pcm16))
             await self._provider.send_audio(pcm16)
         elif self._classic_listening:
             if len(self._classic_buf) < 16000 * 2 * 60:  # 60 s cap
