@@ -1,26 +1,27 @@
 /**
  * @file t2_neural_wake.c
- * @brief Lightweight streaming 40-bin log-mel + INT8 Depthwise-Separable 1D CNN
- *        wake-word detector for ESP32-S3 (runs in < 2 ms per 20 ms audio frame).
+ * @brief Streaming 40-band log-mel + int8 depthwise-separable CNN "Franklin" detector.
  *
- * Binary weight file format ("T2MW" v1, little-endian), exported by
- * `firmware/tools/train_franklin_s3.py`:
- *   Header (32 bytes):
- *     char     magic[4]         = "T2MW"
- *     uint32_t version          = 1
- *     uint32_t n_mels           = 40
- *     uint32_t n_frames         = 64   (640 ms sliding window @ 10 ms hop)
- *     uint32_t hidden_ch        = 32   (channels in DS-CNN blocks)
- *     float    threshold        = 0.72f
- *     uint32_t hold_frames      = 3    (consecutive 20 ms eval hits)
- *     uint32_t reserved         = 0
- *   Layers (each weight tensor is int8 + per-output-channel float32 scale + float32 bias):
- *     1. Stem pointwise Conv1d:  [hidden_ch, n_mels]       + scale[hidden_ch] + bias[hidden_ch]
- *     2. Block 1 DW Conv1d (k=5):[hidden_ch, 5]            + scale[hidden_ch] + bias[hidden_ch]
- *        Block 1 PW Conv1d:      [hidden_ch, hidden_ch]    + scale[hidden_ch] + bias[hidden_ch]
- *     3. Block 2 DW Conv1d (k=5):[hidden_ch, 5]            + scale[hidden_ch] + bias[hidden_ch]
- *        Block 2 PW Conv1d:      [hidden_ch, hidden_ch]    + scale[hidden_ch] + bias[hidden_ch]
- *     4. Head Linear:            float32 w[hidden_ch] + float32 bias[1]
+ * Every 10 ms: one log-mel frame of the last 25 ms, normalized and passed through the first
+ * (pointwise) layer, which is kept per frame in a ring. Every 20 ms: the rest of the network on the
+ * last 64 frames (640 ms):
+ *
+ *   [64 x C] -> block 1 -> pool /2 -> block 2 -> pool /2 -> block 3 -> pool /2 -> block 4 -> [8 x C]
+ *   block = depthwise conv (5 frames) + ReLU6, pointwise conv + ReLU6
+ *   -> flatten -> linear -> sigmoid
+ *
+ * The pooling lets the last blocks see the whole word in order ("Fran-k-lin"), which the first version
+ * (two blocks, then a mean over time) could not: it saw 90 ms at a time and caught a quarter of the
+ * held-out "Franklin"s (2026-12-15).
+ *
+ * Model file `/storage/franklin_mww.bin` ("T2MW" version 2, little-endian), from
+ * `firmware/tools/wakeword/train.py`:
+ *   header (32 bytes): "T2MW", version 2, n_mels 40, n_frames 64, channels C, threshold (float),
+ *                      runs in a row to wake, reserved
+ *   float mu[40], inv_sd[40]                      input normalization
+ *   stem pointwise:  int8 w[C][40], float scale[C], float bias[C]
+ *   4 x { depthwise: int8 w[C][5], scale[C], bias[C];  pointwise: int8 w[C][C], scale[C], bias[C] }
+ *   float head_w[8][C], float head_b
  */
 
 #include "t2_neural_wake.h"
@@ -33,6 +34,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
+#include "esp_timer.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -47,7 +49,10 @@ static const char *TAG = "t2_mww";
 #define N_MELS          40
 #define N_FRAMES        64      /* 640 ms window */
 #define DW_KERNEL       5
-#define EVAL_STRIDE     2       /* Run CNN every 20 ms (2 mel frames) */
+#define N_BLOCKS        4
+#define T_OUT           (N_FRAMES >> (N_BLOCKS - 1))   /* 8 frames after three /2 pools */
+#define EVAL_STRIDE     2       /* Run the network every 20 ms (2 mel frames) */
+#define REFRACTORY_RUNS 50      /* After a wake, ignore the next 1 s: one "Franklin" is one wake */
 
 typedef struct __attribute__((packed)) {
     char     magic[4];
@@ -61,7 +66,7 @@ typedef struct __attribute__((packed)) {
 } mww_header_t;
 
 typedef struct {
-    int8_t *w;
+    float  *w;      /* the file's int8 weights, widened to float once at load (same products, no per-run convert) */
     float  *scale;
     float  *bias;
 } q_layer_t;
@@ -71,12 +76,12 @@ typedef struct {
     float threshold;
     uint32_t hold_frames;
 
-    q_layer_t stem_pw;
-    q_layer_t b1_dw;
-    q_layer_t b1_pw;
-    q_layer_t b2_dw;
-    q_layer_t b2_pw;
-    float *head_w;
+    float mu[N_MELS];
+    float inv_sd[N_MELS];
+    q_layer_t stem;
+    q_layer_t dw[N_BLOCKS];
+    q_layer_t pw[N_BLOCKS];
+    float *head_w;          /* [T_OUT * ch] */
     float  head_b;
 
     /* DSP tables */
@@ -89,17 +94,16 @@ typedef struct {
     /* Streaming state */
     float pcm_win[WIN_SAMPLES];
     size_t hop_fill;
-    float mel_ring[N_FRAMES][N_MELS];
+    float *stem_ring;       /* [N_FRAMES][ch]: the first layer's output for each of the last 64 frames */
     int ring_wr;
     int frames_seen;
     int hop_counter;
     uint32_t consec_hits;
+    uint32_t cooldown;
     float last_score;
 
-    /* Scratch buffers in PSRAM for CNN inference (kept off the 16 KB audio task stack) */
-    float feat[N_FRAMES * N_MELS];  /* 10 KB linearized spectrogram */
-    float *buf_a;   /* [N_FRAMES * ch] */
-    float *buf_b;   /* [N_FRAMES * ch] */
+    float *buf_a;           /* [N_FRAMES * ch] */
+    float *buf_b;           /* [N_FRAMES * ch] */
 } mww_ctx_t;
 
 static mww_ctx_t *s_mww = NULL;
@@ -217,22 +221,21 @@ static void compute_mel_frame(mww_ctx_t *m, float out_mel[N_MELS])
     }
 }
 
-/* ---- INT8 Depthwise-Separable 1D CNN Forward Pass ---- */
+/* ---- The network ---- */
 static inline float relu6(float x) { return (x < 0.0f) ? 0.0f : ((x > 6.0f) ? 6.0f : x); }
 
-static void run_pw_conv(const float *in, float *out, int T, int in_c, int out_c, const q_layer_t *L, bool act)
+static void run_pw_conv(const float *in, float *out, int T, int in_c, int out_c, const q_layer_t *L)
 {
     for (int t = 0; t < T; t++) {
         const float *x = in + t * in_c;
         float *y = out + t * out_c;
         for (int oc = 0; oc < out_c; oc++) {
-            const int8_t *w = L->w + oc * in_c;
+            const float *w = L->w + oc * in_c;
             float acc = 0.0f;
             for (int ic = 0; ic < in_c; ic++) {
-                acc += x[ic] * (float)w[ic];
+                acc += x[ic] * w[ic];
             }
-            float val = acc * L->scale[oc] + L->bias[oc];
-            y[oc] = act ? relu6(val) : val;
+            y[oc] = relu6(acc * L->scale[oc] + L->bias[oc]);
         }
     }
 }
@@ -243,12 +246,12 @@ static void run_dw_conv(const float *in, float *out, int T, int C, const q_layer
     for (int t = 0; t < T; t++) {
         float *y = out + t * C;
         for (int c = 0; c < C; c++) {
-            const int8_t *w = L->w + c * DW_KERNEL;
+            const float *w = L->w + c * DW_KERNEL;
             float acc = 0.0f;
             for (int k = 0; k < DW_KERNEL; k++) {
                 int ti = t + k - pad;
                 if (ti >= 0 && ti < T) {
-                    acc += in[ti * C + c] * (float)w[k];
+                    acc += in[ti * C + c] * w[k];
                 }
             }
             y[c] = relu6(acc * L->scale[c] + L->bias[c]);
@@ -256,50 +259,73 @@ static void run_dw_conv(const float *in, float *out, int T, int C, const q_layer
     }
 }
 
+/* Average neighbouring frames: [T][C] -> [T/2][C] (in place is fine: output row t reads rows 2t, 2t+1) */
+static void pool2(float *x, int T, int C)
+{
+    for (int t = 0; t < T / 2; t++) {
+        for (int c = 0; c < C; c++) {
+            x[t * C + c] = 0.5f * (x[(2 * t) * C + c] + x[(2 * t + 1) * C + c]);
+        }
+    }
+}
+
+/* Normalize a new mel frame and put it through the first layer: kept per frame, as it doesn't depend
+ * on where the frame sits in the window. */
+static void stem_frame(mww_ctx_t *m, const float mel[N_MELS], float *out)
+{
+    float x[N_MELS];
+    for (int b = 0; b < N_MELS; b++) {
+        x[b] = (mel[b] - m->mu[b]) * m->inv_sd[b];
+    }
+    run_pw_conv(x, out, 1, N_MELS, (int)m->ch, &m->stem);
+}
+
 static float infer_window(mww_ctx_t *m)
 {
     const int C = (int)m->ch;
+    float *a = m->buf_a, *b = m->buf_b;
 
-    /* Linearize rolling ring oldest->newest into contiguous [N_FRAMES, N_MELS] */
-    float *feat = m->feat;
+    /* The ring, oldest frame first */
     for (int t = 0; t < N_FRAMES; t++) {
         int idx = (m->ring_wr + t) % N_FRAMES;
-        memcpy(feat + t * N_MELS, m->mel_ring[idx], N_MELS * sizeof(float));
+        memcpy(a + t * C, m->stem_ring + idx * C, C * sizeof(float));
     }
 
-    /* 1. Stem PW Conv: [64, 40] -> [64, C] */
-    run_pw_conv(feat, m->buf_a, N_FRAMES, N_MELS, C, &m->stem_pw, true);
-
-    /* 2. DS-Conv Block 1 (with residual) */
-    run_dw_conv(m->buf_a, m->buf_b, N_FRAMES, C, &m->b1_dw);
-    run_pw_conv(m->buf_b, m->buf_a, N_FRAMES, C, C, &m->b1_pw, true);
-
-    /* 3. DS-Conv Block 2 */
-    run_dw_conv(m->buf_a, m->buf_b, N_FRAMES, C, &m->b2_dw);
-    run_pw_conv(m->buf_b, m->buf_a, N_FRAMES, C, C, &m->b2_pw, true);
-
-    /* 4. Global Average Pool over time + Linear -> Sigmoid */
-    float logit = m->head_b;
-    const float inv_t = 1.0f / (float)N_FRAMES;
-    for (int c = 0; c < C; c++) {
-        float sum = 0.0f;
-        for (int t = 0; t < N_FRAMES; t++) {
-            sum += m->buf_a[t * C + c];
+    int T = N_FRAMES;
+    for (int blk = 0; blk < N_BLOCKS; blk++) {
+        run_dw_conv(a, b, T, C, &m->dw[blk]);
+        run_pw_conv(b, a, T, C, C, &m->pw[blk]);
+        if (blk < N_BLOCKS - 1) {
+            pool2(a, T, C);
+            T /= 2;
         }
-        logit += (sum * inv_t) * m->head_w[c];
+    }
+
+    float logit = m->head_b;
+    for (int i = 0; i < T_OUT * C; i++) {
+        logit += a[i] * m->head_w[i];
     }
     return 1.0f / (1.0f + expf(-logit));
 }
 
 static bool load_q_layer(FILE *f, q_layer_t *L, size_t n_weights, size_t out_c)
 {
-    L->w     = heap_caps_malloc(n_weights, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    L->w     = heap_caps_malloc(n_weights * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     L->scale = heap_caps_malloc(out_c * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     L->bias  = heap_caps_malloc(out_c * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!L->w || !L->scale || !L->bias) return false;
-    return fread(L->w, 1, n_weights, f) == n_weights
-        && fread(L->scale, sizeof(float), out_c, f) == out_c
+    /* Read the int8 weights into the last quarter of the float array and widen them front to back:
+     * float i ends at byte 4i+4 <= 3n+i+1, so it never overwrites an int8 not yet read. */
+    int8_t *q = (int8_t *)L->w + 3 * n_weights;
+    if (fread(q, 1, n_weights, f) != n_weights) return false;
+    for (size_t i = 0; i < n_weights; i++) L->w[i] = (float)q[i];
+    return fread(L->scale, sizeof(float), out_c, f) == out_c
         && fread(L->bias, sizeof(float), out_c, f) == out_c;
+}
+
+static void free_q_layer(q_layer_t *L)
+{
+    free(L->w); free(L->scale); free(L->bias);
 }
 
 static bool mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
@@ -309,12 +335,13 @@ static bool mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
 
     bool hit = false;
     for (size_t i = 0; i < samples; i++) {
-        /* Shift window left by 1 when hop fills */
         m->pcm_win[WIN_SAMPLES - HOP_SAMPLES + m->hop_fill] = (float)pcm16[i] / 32768.0f;
         m->hop_fill++;
         if (m->hop_fill == HOP_SAMPLES) {
             m->hop_fill = 0;
-            compute_mel_frame(m, m->mel_ring[m->ring_wr]);
+            float mel[N_MELS];
+            compute_mel_frame(m, mel);
+            stem_frame(m, mel, m->stem_ring + m->ring_wr * m->ch);
             m->ring_wr = (m->ring_wr + 1) % N_FRAMES;
             if (m->frames_seen < N_FRAMES) m->frames_seen++;
 
@@ -326,10 +353,13 @@ static bool mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
                 m->hop_counter = 0;
                 float score = infer_window(m);
                 m->last_score = score;
-                if (score >= m->threshold) {
+                if (m->cooldown > 0) {
+                    m->cooldown--;
+                } else if (score >= m->threshold) {
                     m->consec_hits++;
                     if (m->consec_hits >= m->hold_frames) {
                         m->consec_hits = 0;
+                        m->cooldown = REFRACTORY_RUNS;
                         hit = true;
                     }
                 } else {
@@ -347,6 +377,17 @@ static void mww_reset_cb(void *ctx)
     if (!m) return;
     m->consec_hits = 0;
     m->hop_counter = 0;
+}
+
+static void free_ctx(mww_ctx_t *m)
+{
+    free_q_layer(&m->stem);
+    for (int b = 0; b < N_BLOCKS; b++) {
+        free_q_layer(&m->dw[b]);
+        free_q_layer(&m->pw[b]);
+    }
+    free(m->head_w); free(m->stem_ring); free(m->buf_a); free(m->buf_b); free(m->mel_weights);
+    free(m);
 }
 
 esp_err_t t2_neural_wake_try_init(void)
@@ -371,9 +412,9 @@ esp_err_t t2_neural_wake_try_init(void)
 
     mww_header_t hdr;
     if (fread(&hdr, sizeof(hdr), 1, f) != 1 || memcmp(hdr.magic, "T2MW", 4) != 0
-        || hdr.version != 1 || hdr.n_mels != N_MELS || hdr.n_frames != N_FRAMES
+        || hdr.version != 2 || hdr.n_mels != N_MELS || hdr.n_frames != N_FRAMES
         || hdr.hidden_ch < 8 || hdr.hidden_ch > 128) {
-        ESP_LOGE(TAG, "Invalid neural wake model header in %s", T2_MWW_MODEL_PATH);
+        ESP_LOGE(TAG, "Not a version 2 T2MW model: %s", T2_MWW_MODEL_PATH);
         fclose(f);
         return ESP_ERR_INVALID_ARG;
     }
@@ -384,33 +425,37 @@ esp_err_t t2_neural_wake_try_init(void)
     m->ch = hdr.hidden_ch;
     m->threshold = hdr.threshold;
     m->hold_frames = (hdr.hold_frames > 0) ? hdr.hold_frames : 3;
+    const size_t C = m->ch;
 
-    bool ok = load_q_layer(f, &m->stem_pw, m->ch * N_MELS, m->ch)
-           && load_q_layer(f, &m->b1_dw,   m->ch * DW_KERNEL, m->ch)
-           && load_q_layer(f, &m->b1_pw,   m->ch * m->ch, m->ch)
-           && load_q_layer(f, &m->b2_dw,   m->ch * DW_KERNEL, m->ch)
-           && load_q_layer(f, &m->b2_pw,   m->ch * m->ch, m->ch);
-    m->head_w = heap_caps_malloc(m->ch * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool ok = fread(m->mu, sizeof(float), N_MELS, f) == N_MELS
+           && fread(m->inv_sd, sizeof(float), N_MELS, f) == N_MELS
+           && load_q_layer(f, &m->stem, C * N_MELS, C);
+    for (int b = 0; ok && b < N_BLOCKS; b++) {
+        ok = load_q_layer(f, &m->dw[b], C * DW_KERNEL, C) && load_q_layer(f, &m->pw[b], C * C, C);
+    }
+    m->head_w = heap_caps_malloc(T_OUT * C * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ok = ok && m->head_w
-      && fread(m->head_w, sizeof(float), m->ch, f) == m->ch
+      && fread(m->head_w, sizeof(float), T_OUT * C, f) == T_OUT * C
       && fread(&m->head_b, sizeof(float), 1, f) == 1;
     fclose(f);
 
-    m->buf_a = heap_caps_calloc(N_FRAMES * m->ch, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    m->buf_b = heap_caps_calloc(N_FRAMES * m->ch, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!ok || !m->buf_a || !m->buf_b) {
+    m->stem_ring = heap_caps_calloc(N_FRAMES * C, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    m->buf_a = heap_caps_calloc(N_FRAMES * C, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    m->buf_b = heap_caps_calloc(N_FRAMES * C, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ok || !m->stem_ring || !m->buf_a || !m->buf_b) {
         ESP_LOGE(TAG, "Failed to load neural wake model weights (truncated file?)");
-        q_layer_t *layers[] = { &m->stem_pw, &m->b1_dw, &m->b1_pw, &m->b2_dw, &m->b2_pw };
-        for (size_t i = 0; i < sizeof(layers) / sizeof(layers[0]); i++) {
-            free(layers[i]->w); free(layers[i]->scale); free(layers[i]->bias);
-        }
-        free(m->head_w); free(m->buf_a); free(m->buf_b);
-        free(m);
+        free_ctx(m);
         return ESP_FAIL;
     }
 
     init_mel_filterbank(m);
     s_mww = m;
+
+    /* It runs 50 times a second inside the audio task: log what one run costs */
+    int64_t t0 = esp_timer_get_time();
+    for (int i = 0; i < 10; i++) infer_window(m);
+    int64_t per_run_us = (esp_timer_get_time() - t0) / 10;
+    memset(m->buf_a, 0, N_FRAMES * C * sizeof(float));
 
     t2_wake_backend_t backend = {
         .name  = "franklin_dscnn_int8",
@@ -420,8 +465,8 @@ esp_err_t t2_neural_wake_try_init(void)
         .ctx   = m,
     };
     t2_wake_register_custom_backend(&backend);
-    ESP_LOGI(TAG, "Loaded on-device neural 'Franklin' model (%lu ch, thr=%.2f x %lu)",
-             (unsigned long)m->ch, m->threshold, (unsigned long)m->hold_frames);
+    ESP_LOGI(TAG, "Loaded on-device neural 'Franklin' model (%lu ch, thr=%.2f x %lu, %lld us per run)",
+             (unsigned long)m->ch, m->threshold, (unsigned long)m->hold_frames, (long long)per_run_us);
     return ESP_OK;
 }
 

@@ -24,8 +24,12 @@ PCB_FABRICATION_REVIEW.md
 PCB_REVIEW_HANDOFF.md
 PCB_REVIEW_ROUND_2.md
 
-# Tools that Claude used
-tools/
+# Tools that Claude used (the top-level folder only: firmware/tools/ is part of the firmware)
+/tools/
+
+# Wake-word training: the Mac build of the C detector, and Python caches
+firmware/tools/wakeword/host/harness
+__pycache__/
 
 # ESP-IDF firmware build outputs
 firmware/build/
