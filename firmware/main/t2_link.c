@@ -11,10 +11,31 @@
 #include <stdio.h>
 #include <string.h>
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_websocket_client.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/message_buffer.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 static const char *TAG = "t2_link";
+
+/* Outgoing frames go through a queue and a sender task instead of being written by the caller.
+ * The wake preroll is a 45 KB burst; written straight from the audio task with a 40 ms timeout,
+ * the first one after an idle spell stalled on Wi-Fi, and esp_websocket_client drops the
+ * connection when a write times out (EVT, 2026-12-15). The sender can wait much longer. */
+#define TX_QUEUE_BYTES      (96 * 1024)     /* ~3 s of 16 kHz PCM, in PSRAM */
+#define TX_MSG_MAX          4096
+#define TX_SEND_TIMEOUT_MS  2000
+#define TX_TYPE_TEXT        0x01
+#define TX_TYPE_BIN         0x02
+
+static MessageBufferHandle_t s_tx = NULL;
+static SemaphoreHandle_t s_tx_write_lock = NULL;    /* message buffers allow one writer at a time */
+static SemaphoreHandle_t s_ws_lock = NULL;          /* sender vs t2_link_stop() destroying s_ws */
+static uint8_t *s_tx_scratch = NULL;                /* writer side: [type][payload] */
+static uint8_t *s_tx_item = NULL;                   /* sender side */
 
 static esp_websocket_client_handle_t s_ws = NULL;
 static t2_link_callbacks_t s_cbs = {0};
@@ -117,9 +138,68 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
     }
 }
 
+static void tx_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        size_t n = xMessageBufferReceive(s_tx, s_tx_item, TX_MSG_MAX + 1, portMAX_DELAY);
+        if (n < 2) continue;
+        xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+        /* Frames queued before a disconnect are stale: drop them */
+        if (s_connected && s_ws && esp_websocket_client_is_connected(s_ws)) {
+            if (s_tx_item[0] == TX_TYPE_BIN) {
+                esp_websocket_client_send_bin(s_ws, (const char *)s_tx_item + 1, (int)(n - 1),
+                                              pdMS_TO_TICKS(TX_SEND_TIMEOUT_MS));
+            } else {
+                esp_websocket_client_send_text(s_ws, (const char *)s_tx_item + 1, (int)(n - 1),
+                                               pdMS_TO_TICKS(TX_SEND_TIMEOUT_MS));
+            }
+        }
+        xSemaphoreGive(s_ws_lock);
+    }
+}
+
+static esp_err_t tx_init(void)
+{
+    if (s_tx) return ESP_OK;
+    s_tx_write_lock = xSemaphoreCreateMutex();
+    s_ws_lock = xSemaphoreCreateMutex();
+    s_tx_scratch = heap_caps_malloc(TX_MSG_MAX + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_tx_item = heap_caps_malloc(TX_MSG_MAX + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_tx = xMessageBufferCreateWithCaps(TX_QUEUE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_tx_write_lock || !s_ws_lock || !s_tx_scratch || !s_tx_item || !s_tx) return ESP_ERR_NO_MEM;
+    /* Stack in PSRAM: the sender only does socket I/O, never flash operations */
+    if (xTaskCreatePinnedToCoreWithCaps(tx_task, "t2_link_tx", 4096, NULL, 5, NULL, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS &&
+        xTaskCreatePinnedToCore(tx_task, "t2_link_tx", 4096, NULL, 5, NULL, 0) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t tx_enqueue(uint8_t type, const void *data, size_t len)
+{
+    if (!s_tx || len == 0 || len > TX_MSG_MAX) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_tx_write_lock, portMAX_DELAY);
+    s_tx_scratch[0] = type;
+    memcpy(s_tx_scratch + 1, data, len);
+    size_t put = xMessageBufferSend(s_tx, s_tx_scratch, len + 1, 0);
+    xSemaphoreGive(s_tx_write_lock);
+    if (put == 0) {
+        ESP_LOGW(TAG, "Send queue full, dropped a %u-byte frame", (unsigned)len);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 esp_err_t t2_link_start(const char *url, const char *token, const t2_link_callbacks_t *cbs)
 {
     if (!url || !url[0]) return ESP_ERR_INVALID_ARG;
+    esp_err_t qerr = tx_init();
+    if (qerr != ESP_OK) {
+        ESP_LOGE(TAG, "Send queue init failed: %s", esp_err_to_name(qerr));
+        return qerr;
+    }
     if (s_ws) t2_link_stop();
     if (cbs) s_cbs = *cbs;
 
@@ -170,12 +250,14 @@ esp_err_t t2_link_restart(const char *url, const char *token)
 
 void t2_link_stop(void)
 {
+    if (s_ws_lock) xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+    s_connected = false;
     if (s_ws) {
         esp_websocket_client_stop(s_ws);
         esp_websocket_client_destroy(s_ws);
         s_ws = NULL;
     }
-    s_connected = false;
+    if (s_ws_lock) xSemaphoreGive(s_ws_lock);
 }
 
 bool t2_link_is_connected(void)
@@ -192,10 +274,7 @@ esp_err_t t2_link_send_pcm(const int16_t *pcm16, size_t samples)
         return t2_usb_link_send_pcm(pcm16, samples);
     }
     if (!s_connected || !s_ws || !esp_websocket_client_is_connected(s_ws)) return ESP_ERR_INVALID_STATE;
-    int sent = esp_websocket_client_send_bin(s_ws, (const char *)pcm16,
-                                             (int)(samples * sizeof(int16_t)),
-                                             pdMS_TO_TICKS(40));
-    return (sent >= 0) ? ESP_OK : ESP_FAIL;
+    return tx_enqueue(TX_TYPE_BIN, pcm16, samples * sizeof(int16_t));
 }
 
 esp_err_t t2_link_send_json(const char *json)
@@ -205,8 +284,7 @@ esp_err_t t2_link_send_json(const char *json)
         return t2_usb_link_send_json(json);
     }
     if (!s_connected || !s_ws || !esp_websocket_client_is_connected(s_ws)) return ESP_ERR_INVALID_STATE;
-    int sent = esp_websocket_client_send_text(s_ws, json, (int)strlen(json), pdMS_TO_TICKS(100));
-    return (sent >= 0) ? ESP_OK : ESP_FAIL;
+    return tx_enqueue(TX_TYPE_TEXT, json, strlen(json));
 }
 
 esp_err_t t2_link_send_hello(void)
