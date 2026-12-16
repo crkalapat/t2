@@ -185,12 +185,14 @@ class GeminiLiveProvider(DuplexProvider):
             if len(self._pending_audio) < 400:
                 self._pending_audio.append(pcm16_16k)
             return
+        # "audio", not the old "mediaChunks": current Live models ignore mediaChunks without an
+        # error, so the session opens but never hears anything.
         await self._send({
             "realtimeInput": {
-                "mediaChunks": [{
+                "audio": {
                     "mimeType": "audio/pcm;rate=16000",
                     "data": base64.b64encode(pcm16_16k).decode("ascii"),
-                }]
+                }
             }
         })
 

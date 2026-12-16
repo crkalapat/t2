@@ -122,7 +122,7 @@ class OpenAILiveProvider(DuplexProvider):
             await self._send({
                 "type": "session.thinking.append",
                 "delegation_id": call_id,
-                "text": text[:400],
+                "content": text[:400],
             })
 
     async def send_tool_result(self, call_id: str, tool_name: str, result_text: str) -> None:
@@ -130,7 +130,7 @@ class OpenAILiveProvider(DuplexProvider):
             await self._send({
                 "type": "session.commentary.append",
                 "delegation_id": call_id,
-                "text": result_text[:1600],
+                "content": result_text[:1600],
             })
 
     async def close(self, reason: str = "client_close") -> None:
