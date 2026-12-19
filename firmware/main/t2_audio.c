@@ -303,8 +303,11 @@ static void audio_fetch_task(void *arg)
                 }
             } else if (wake_hit) {
                 last_wake_us = now_us;
-                /* FAST PATH: light the 15-LED ring IMMEDIATELY (< 5 ms!) before any network hop */
-                t2_leds_trigger_wake_instant();
+                /* FAST PATH: light the 15-LED ring IMMEDIATELY (< 5 ms!) before any network hop,
+                 * but only with a Core to answer: offline wakes stay dark */
+                if (st.core_connected) {
+                    t2_leds_trigger_wake_instant();
+                }
                 /* Duck playback locally on the spot for instant barge-in responsiveness */
                 if (voice_playing) {
                     t2_dsp_set_duck(&s_dsp, true);

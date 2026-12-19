@@ -257,6 +257,11 @@ static void start_turn(const char *source, bool follow_up)
 
     bool is_barge = t2_audio_is_playing() || (st.state == T2_STATE_SPEAKING);
 
+    if (!t2_link_is_connected() && strcmp(source, "voice") == 0) {
+        ESP_LOGW(TAG, "Voice wake while Core is disconnected (ignored)");
+        return;
+    }
+
     /* Instant visual feedback (if button-triggered; voice wake already fired LEDs in audio_fetch_task!) */
     if (strcmp(source, "voice") != 0) {
         t2_leds_trigger_wake_instant();
@@ -603,17 +608,13 @@ static void conductor_task(void *arg)
             }
 
             case EV_LINK_CHANGED: {
-                static bool s_tick_usb = false;
                 bool core_up = t2_link_is_connected();
                 t2_status_set_network(t2_wifi_is_connected(), core_up);
                 if (!core_up) {
                     t2_audio_set_streaming(false, false, 0);
                     t2_status_set_live(false, false);
-                } else if (t2_usb_link_is_active() && !s_tick_usb) {
-                    /* Tick once when USB Link comes up, not on every Wi-Fi link change after */
-                    t2_audio_play_sound(T2_SOUND_TICK);
                 }
-                s_tick_usb = t2_usb_link_is_active();
+                /* No sound on link changes: a sleeping Mac reattaches USB Link every few minutes */
                 t2_leds_notify_change();
                 break;
             }

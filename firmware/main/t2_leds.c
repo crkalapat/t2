@@ -343,8 +343,7 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
             /* Offline status dot on LED2 (top-left) when Wi-Fi or Core is disconnected
              * (not with the lights off: a blinking dot in a dark bedroom) */
             if ((!s->wifi_connected || !s->core_connected) && s_light_mode != T2_LIGHT_OFF) {
-                float k = 0.08f + 0.22f * (0.5f + 0.5f * sinf(t * 2.2f));
-                out[0] = rgb_scale(C_GOLD, k);
+                out[0] = rgb_scale(C_GOLD, 0.12f);
             }
             return;
         }
