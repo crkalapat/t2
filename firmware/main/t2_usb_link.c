@@ -22,6 +22,7 @@
 #define USB_TYPE_CLOSE      0x04
 
 #define USB_MAX_PAYLOAD     4096
+#define USB_TX_PIECE        128     /* bytes per write; must stay under the driver's TX ring */
 #define USB_HEARTBEAT_TO_US 4500000LL   /* 4.5 s without host frame -> exit back to CLI + Wi-Fi */
 
 static t2_link_callbacks_t s_cbs = {0};
@@ -61,8 +62,11 @@ static esp_err_t send_frame(uint8_t type, const uint8_t *payload, uint16_t len)
     if (w == (int)sizeof(hdr) && len > 0 && payload) {
         size_t off = 0;
         while (off < len) {
+            /* The console's USB-Serial/JTAG driver has a 256-byte TX ring, and a write larger than
+             * the ring can never fit: every 512-byte audio piece failed, so only frame headers
+             * reached the PC. Keep pieces well under it. */
             size_t chunk = len - off;
-            if (chunk > 512) chunk = 512;
+            if (chunk > USB_TX_PIECE) chunk = USB_TX_PIECE;
             int n = usb_serial_jtag_write_bytes(payload + off, chunk, pdMS_TO_TICKS(30));
             if (n <= 0) {
                 w = -1;

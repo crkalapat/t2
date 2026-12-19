@@ -362,6 +362,30 @@ static void handle_core_json(const char *json_str)
             t2_config_save_volume(st.volume_pct);
             t2_leds_notify_change();
         }
+    } else if (strcmp(type, "set_brightness") == 0) {
+        /* Voice: "Franklin, brightness to max". Saved, still capped by the USB-C power budget */
+        cJSON *pct = cJSON_GetObjectItem(root, "pct");
+        if (cJSON_IsNumber(pct)) {
+            int b = pct->valueint;
+            if (b < 5) b = 5;
+            if (b > 100) b = 100;
+            t2_config_t bcfg;
+            t2_config_get(&bcfg);
+            bcfg.led_brightness = (float)b / 100.0f;
+            t2_config_set(&bcfg);
+            t2_leds_set_brightness(bcfg.led_brightness);
+            t2_leds_notify_change();
+        }
+    } else if (strcmp(type, "set_lights") == 0) {
+        /* Voice: "night light", "good night" (slow fade to off), "lights on/off" */
+        const char *mode = cJSON_GetStringValue(cJSON_GetObjectItem(root, "mode"));
+        cJSON *fade = cJSON_GetObjectItem(root, "fade_s");
+        float fade_s = cJSON_IsNumber(fade) ? (float)fade->valuedouble : 0.0f;
+        if (fade_s < 0.0f) fade_s = 0.0f;
+        if (fade_s > 60.0f) fade_s = 60.0f;
+        if (mode && strcmp(mode, "night") == 0) t2_leds_set_light_mode(T2_LIGHT_NIGHT, fade_s);
+        else if (mode && strcmp(mode, "off") == 0) t2_leds_set_light_mode(T2_LIGHT_OFF, fade_s);
+        else if (mode && strcmp(mode, "on") == 0) t2_leds_set_light_mode(T2_LIGHT_GLOW, fade_s);
     } else if (strcmp(type, "set_quiet") == 0) {
         bool q = cJSON_IsTrue(cJSON_GetObjectItem(root, "quiet"));
         t2_status_set_quiet(q);
@@ -579,14 +603,17 @@ static void conductor_task(void *arg)
             }
 
             case EV_LINK_CHANGED: {
+                static bool s_tick_usb = false;
                 bool core_up = t2_link_is_connected();
                 t2_status_set_network(t2_wifi_is_connected(), core_up);
                 if (!core_up) {
                     t2_audio_set_streaming(false, false, 0);
                     t2_status_set_live(false, false);
-                } else if (t2_usb_link_is_active()) {
+                } else if (t2_usb_link_is_active() && !s_tick_usb) {
+                    /* Tick once when USB Link comes up, not on every Wi-Fi link change after */
                     t2_audio_play_sound(T2_SOUND_TICK);
                 }
+                s_tick_usb = t2_usb_link_is_active();
                 t2_leds_notify_change();
                 break;
             }

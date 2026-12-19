@@ -17,6 +17,7 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "led_strip.h"
@@ -81,6 +82,19 @@ static const rgb_t C_ORANGE = { 1.00f, 0.20f, 0.00f };
 static const rgb_t C_GREEN  = { 0.00f, 1.00f, 0.12f };
 static const rgb_t C_WARM   = { 1.00f, 0.38f, 0.06f };
 static const rgb_t C_AMBER  = { 1.00f, 0.30f, 0.00f };
+/* The idle "on" glow, as the 0-255 values each LED channel gets. It sits only a few steps above
+ * off, where one step of green already outshines several of red, so a fraction means that share of
+ * the LEDs get one more step (the case diffuses them into one tint). Tune live with "glow R G B". */
+static float s_glow_raw[3] = { 12.0f, 7.0f, 3.0f };
+
+/* What the ring shows when nothing is going on: the soft glow, the night light (bright warm yellow)
+ * or nothing. A change can fade slowly ("good night"); the mode is saved so a power blip at night
+ * doesn't bring the lights back. */
+static const rgb_t C_NIGHT_LIGHT = { 1.00f, 0.72f, 0.10f };
+static volatile uint8_t s_light_mode = T2_LIGHT_GLOW;
+static volatile uint8_t s_light_prev = T2_LIGHT_GLOW;
+static volatile int64_t s_light_change_us = 0;
+static volatile float s_light_fade_s = 0.0f;
 
 static led_strip_handle_t s_strip = NULL;
 static TaskHandle_t s_led_task = NULL;
@@ -120,6 +134,22 @@ static inline float circ_dist(float a, float b)
 {
     float d = fabsf(a - b);
     return (d > 0.5f) ? (1.0f - d) : d;
+}
+
+static rgb_t light_color(uint8_t mode, int i)
+{
+    if (mode == T2_LIGHT_NIGHT) return C_NIGHT_LIGHT;
+    if (mode == T2_LIGHT_OFF) return (rgb_t){ 0.0f, 0.0f, 0.0f };
+    float ch[3];
+    for (int c = 0; c < 3; c++) {
+        /* A fraction means that share of the LEDs get one more step: LED i gets
+         * floor((i+1)f) - floor(i f) extra */
+        float f = s_glow_raw[c] - floorf(s_glow_raw[c]);
+        float v = floorf(s_glow_raw[c]) + floorf((i + 1) * f + 0.5f) - floorf(i * f + 0.5f);
+        /* Undo the output gamma so the LED gets exactly v (at full user brightness) */
+        ch[c] = (v > 0.0f) ? powf(v / 255.0f, 1.0f / 2.2f) : 0.0f;
+    }
+    return (rgb_t){ ch[0], ch[1], ch[2] };
 }
 
 static void render_scene(const t2_status_t *s, float t, float age, float wake_age,
@@ -297,10 +327,22 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
                 for (int i = T2_LED_TOP_START; i < T2_LED_TOP_START + T2_LED_TOP_COUNT; i++) {
                     out[i] = rgb_scale(C_CYAN, k);
                 }
+            } else {
+                /* Nothing going on: the soft glow, the night light or nothing, faded from the
+                 * last one over the requested time */
+                float p = 1.0f;
+                if (s_light_fade_s > 0.0f) {
+                    p = smoothstep((float)(esp_timer_get_time() - s_light_change_us)
+                                   / (s_light_fade_s * 1e6f));
+                }
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    out[i] = rgb_mix(light_color(s_light_prev, i), light_color(s_light_mode, i), p);
+                }
             }
 
-            /* Offline status dot on LED2 (top-left) when Wi-Fi or Core is disconnected */
-            if (!s->wifi_connected || !s->core_connected) {
+            /* Offline status dot on LED2 (top-left) when Wi-Fi or Core is disconnected
+             * (not with the lights off: a blinking dot in a dark bedroom) */
+            if ((!s->wifi_connected || !s->core_connected) && s_light_mode != T2_LIGHT_OFF) {
                 float k = 0.08f + 0.22f * (0.5f + 0.5f * sinf(t * 2.2f));
                 out[0] = rgb_scale(C_GOLD, k);
             }
@@ -340,7 +382,7 @@ static void apply_volume_overlay(const t2_status_t *s, int64_t now_us, rgb_t fra
     }
 }
 
-static void write_frame_with_power_cap(const rgb_t frame[T2_LED_COUNT], float bright_cap)
+static void write_frame_with_power_cap(const rgb_t frame[T2_LED_COUNT], float bright_cap, float max_ma)
 {
     uint8_t px[T2_LED_COUNT][3];
     float est_ma = 0.0f;
@@ -358,8 +400,7 @@ static void write_frame_with_power_cap(const rgb_t frame[T2_LED_COUNT], float br
         }
     }
 
-    /* Enforce USB-C CC hardware current cap dynamically per frame */
-    float max_ma = (float)s_max_ma;
+    /* Enforce the current cap (USB-C CC tier, tightened while speaking) dynamically per frame */
     if (est_ma > max_ma && est_ma > 0.1f) {
         float scale = max_ma / est_ma;
         for (int i = 0; i < T2_LED_COUNT; i++) {
@@ -422,7 +463,14 @@ static void leds_task(void *arg)
         if (s_forced_off) {
             continue;
         }
-        write_frame_with_power_cap(cur, bright);
+        /* The speaker amp's peaks line up with the ring's loudest pulses: at high volume the two
+         * together dipped the rail enough to flip the hardware mute latch mid-reply. While
+         * speaking, give the ring less of the budget the louder the volume (85% -> 35%). */
+        float max_ma = (float)s_max_ma;
+        if (st.state == T2_STATE_SPEAKING) {
+            max_ma *= clampf(1.20f - (float)st.volume_pct / 100.0f, 0.35f, 1.0f);
+        }
+        write_frame_with_power_cap(cur, bright, max_ma);
     }
 }
 
@@ -430,6 +478,14 @@ esp_err_t t2_leds_init(uint16_t max_current_ma, float user_brightness)
 {
     s_max_ma = max_current_ma;
     s_user_bright = clampf(user_brightness, 0.05f, 1.0f);
+    nvs_handle_t h;
+    if (nvs_open("t2leds", NVS_READONLY, &h) == ESP_OK) {
+        uint8_t m = 0;
+        if (nvs_get_u8(h, "light", &m) == ESP_OK && m <= T2_LIGHT_OFF) {
+            s_light_mode = s_light_prev = m;
+        }
+        nvs_close(h);
+    }
 
     led_strip_config_t strip_cfg = {
         .strip_gpio_num = T2_LED_DATA_GPIO,
@@ -463,6 +519,42 @@ void t2_leds_set_power_budget(uint16_t max_current_ma)
 {
     s_max_ma = max_current_ma;
     t2_leds_notify_change();
+}
+
+void t2_leds_set_light_mode(t2_light_mode_t mode, float fade_s)
+{
+    if (mode > T2_LIGHT_OFF) return;
+    s_light_prev = s_light_mode;
+    s_light_fade_s = (fade_s > 0.0f) ? fade_s : 0.25f;
+    s_light_change_us = esp_timer_get_time();
+    s_light_mode = (uint8_t)mode;
+    nvs_handle_t h;
+    if (nvs_open("t2leds", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "light", (uint8_t)mode);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "Lights: %s (fade %.1f s)",
+             mode == T2_LIGHT_NIGHT ? "night light" : (mode == T2_LIGHT_OFF ? "off" : "glow"),
+             s_light_fade_s);
+    t2_leds_notify_change();
+}
+
+t2_light_mode_t t2_leds_get_light_mode(void)
+{
+    return (t2_light_mode_t)s_light_mode;
+}
+
+void t2_leds_set_glow(float r, float g, float b)
+{
+    s_glow_raw[0] = clampf(r, 0.0f, 255.0f);
+    s_glow_raw[1] = clampf(g, 0.0f, 255.0f);
+    s_glow_raw[2] = clampf(b, 0.0f, 255.0f);
+}
+
+void t2_leds_get_glow(float out[3])
+{
+    out[0] = s_glow_raw[0]; out[1] = s_glow_raw[1]; out[2] = s_glow_raw[2];
 }
 
 void t2_leds_set_brightness(float user_brightness)

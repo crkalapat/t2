@@ -56,6 +56,8 @@ void t2_audio_play_test_tone(float freq_hz, int duration_ms, float amplitude);
 
 /* Diagnostics (for `cli mic` / echo-ref calibration) */
 void t2_audio_get_meters(t2_audio_meters_t *out);
+/* Playback gaps since boot: times voice ran dry mid-reply, their total and longest length */
+void t2_audio_get_gap_stats(uint32_t *count, uint32_t *total_ms, uint32_t *max_ms);
 
 #ifdef __cplusplus
 }

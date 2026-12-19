@@ -26,6 +26,14 @@ extern "C" {
 esp_err_t t2_leds_init(uint16_t max_current_ma, float user_brightness);
 void t2_leds_set_power_budget(uint16_t max_current_ma);
 void t2_leds_set_brightness(float user_brightness);
+/* What the ring shows while idle. fade_s: how long to fade from the last one (0 = quick).
+ * Saved across restarts. */
+typedef enum { T2_LIGHT_GLOW = 0, T2_LIGHT_NIGHT = 1, T2_LIGHT_OFF = 2 } t2_light_mode_t;
+void t2_leds_set_light_mode(t2_light_mode_t mode, float fade_s);
+t2_light_mode_t t2_leds_get_light_mode(void);
+/* Idle glow, as 0-255 LED channel values; fractions dither across the ring. Not saved. */
+void t2_leds_set_glow(float r, float g, float b);
+void t2_leds_get_glow(float out[3]);
 
 /**
  * Ultra-low-latency wake trigger: immediately wakes the 60 fps LED task

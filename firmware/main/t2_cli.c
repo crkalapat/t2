@@ -21,6 +21,8 @@
 #include <string.h>
 #include "cJSON.h"
 #include "esp_console.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -90,6 +92,10 @@ static int cmd_status(int argc, char **argv)
     printf("Audio:     codec=%d R=%.1fdBFS L=%.1fdBFS EchoRef=%.1fdBFS Clean=%.1fdBFS VAD=%d\n",
            t2_codec_is_ready(), m.mic_right_dbfs, m.mic_left_dbfs,
            m.echo_ref_dbfs, m.clean_dbfs, m.vad_active);
+    uint32_t gaps, gap_total, gap_max;
+    t2_audio_get_gap_stats(&gaps, &gap_total, &gap_max);
+    printf("Playback:  %lu gaps since boot (%lu ms total, longest %lu ms)\n",
+           (unsigned long)gaps, (unsigned long)gap_total, (unsigned long)gap_max);
     printf("Free Heap: internal=%lu PSRAM=%lu\n",
            (unsigned long)esp_get_free_internal_heap_size(),
            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -139,6 +145,56 @@ static int cmd_tone(int argc, char **argv)
     printf("Playing %.0f Hz tone for %d ms (amp=%.2f) — run `mic` to check EchoRef peak (-3..-5 dBFS)\n",
            freq, ms, amp);
     t2_audio_play_test_tone(freq, ms, amp);
+    return 0;
+}
+
+static int cmd_bright(int argc, char **argv)
+{
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+    if (argc < 2) {
+        printf("LED brightness: %d%% (still capped by the USB-C power budget)\n",
+               (int)(cfg.led_brightness * 100.0f + 0.5f));
+        return 0;
+    }
+    int pct = atoi(argv[1]);
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;
+    cfg.led_brightness = (float)pct / 100.0f;
+    esp_err_t err = t2_config_set(&cfg);
+    t2_leds_set_brightness(cfg.led_brightness);
+    t2_leds_notify_change();
+    printf("LED brightness set to %d%%%s\n", pct, err == ESP_OK ? "" : " (not saved: flash write failed)");
+    return 0;
+}
+
+static int cmd_glow(int argc, char **argv)
+{
+    float g[3];
+    if (argc >= 4) {
+        t2_leds_set_glow(strtof(argv[1], NULL), strtof(argv[2], NULL), strtof(argv[3], NULL));
+        t2_leds_notify_change();
+    }
+    t2_leds_get_glow(g);
+    printf("Idle glow: R=%.2f G=%.2f B=%.2f (LED steps out of 255; not saved)\n", g[0], g[1], g[2]);
+    return 0;
+}
+
+static int cmd_lights(int argc, char **argv)
+{
+    static const char *names[] = { "on", "night", "off" };
+    if (argc >= 2) {
+        int m = -1;
+        if (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "glow") == 0) m = T2_LIGHT_GLOW;
+        else if (strcmp(argv[1], "night") == 0) m = T2_LIGHT_NIGHT;
+        else if (strcmp(argv[1], "off") == 0) m = T2_LIGHT_OFF;
+        if (m < 0) {
+            printf("Usage: lights on|night|off [fade_s]\n");
+            return 1;
+        }
+        t2_leds_set_light_mode((t2_light_mode_t)m, argc >= 3 ? strtof(argv[2], NULL) : 0.0f);
+    }
+    printf("Lights: %s\n", names[t2_leds_get_light_mode()]);
     return 0;
 }
 
@@ -466,6 +522,9 @@ esp_err_t t2_cli_init(void)
         { .command = "power",  .help = "Sample USB-C CC1/CC2 & power tier",   .func = cmd_power },
         { .command = "i2c",    .help = "Scan I2C bus (0x18 ES8311, 0x40 ES7210)", .func = cmd_i2c },
         { .command = "mic",    .help = "Print live ES7210 R/L/EchoRef dBFS [secs]", .func = cmd_mic },
+        { .command = "bright", .help = "LED brightness: bright [5-100] (saved)", .func = cmd_bright },
+        { .command = "lights", .help = "Idle lights: lights on|night|off [fade_s] (saved)", .func = cmd_lights },
+        { .command = "glow",   .help = "Idle glow: glow <R> <G> <B> (0-255 steps, fractions dither)", .func = cmd_glow },
         { .command = "tone",   .help = "Play test tone [freq_hz] [ms] [amp]", .func = cmd_tone },
         { .command = "vol",    .help = "Get/set volume percentage (0-100)",   .func = cmd_vol },
         { .command = "leds",   .help = "Preview LED state (wake/listen/think/work/speak/...)", .func = cmd_leds },
@@ -483,6 +542,18 @@ esp_err_t t2_cli_init(void)
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         esp_console_cmd_register(&cmds[i]);
     }
+
+    /* The console installs the USB-Serial/JTAG driver with 256-byte rings. USB Link streams the
+     * reply audio through the RX ring, and its ISR drops whatever doesn't fit: replies came out
+     * garbled and sped up. Reinstall it with roomy rings (over 4 KB, so they land in PSRAM). */
+    usb_serial_jtag_vfs_use_nonblocking();
+    usb_serial_jtag_driver_uninstall();
+    usb_serial_jtag_driver_config_t usj_cfg = { .tx_buffer_size = 8192, .rx_buffer_size = 32768 };
+    if (usb_serial_jtag_driver_install(&usj_cfg) != ESP_OK) {
+        usb_serial_jtag_driver_config_t usj_def = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+        usb_serial_jtag_driver_install(&usj_def);
+    }
+    usb_serial_jtag_vfs_use_driver();
 
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
     ESP_LOGI(TAG, "USB-Serial-JTAG CLI ready (type 'status' or 'help')");

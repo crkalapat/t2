@@ -40,6 +40,13 @@ static const char *TAG = "t2_audio";
 #define PLAY_RING_SAMPLES       (T2_AUDIO_SAMPLE_RATE * 45)
 #define VOICE_HOLD_US           300000LL /* Voice counts as "playing" until 300 ms after the last sample */
 #define PLAY_FRAME_SAMPLES      256     /* 16 ms @ 16 kHz */
+/* Jitter buffer: voice from Core arrives in bursts, and over the internet a burst can be late.
+ * Hold this much before starting a reply (and before resuming after the ring ran dry) so a
+ * late burst doesn't chop a word; play anyway once the first sample has waited PREBUF_MAX_WAIT. */
+#define PREBUF_SAMPLES          (T2_AUDIO_SAMPLE_RATE * 160 / 1000)
+#define PREBUF_MAX_WAIT_US      300000LL
+#define VOICE_FADE_SAMPLES      64      /* 4 ms fade at every start, stop and gap edge */
+#define GAP_WINDOW_US           1500000LL /* Ring ran dry and refilled within this = a gap mid-reply */
 #define BARGE_IN_HOLD_MS        180     /* 180 ms of sustained post-AEC speech interrupts playback */
 #define BARGE_IN_SETTLE_MS      240     /* Brief settle window when speech starts */
 
@@ -74,6 +81,11 @@ static volatile bool s_playing = false;          /* Anything audible (voice, ear
 static volatile int64_t s_last_voice_us = 0;     /* Last time a voice sample left the ring */
 static volatile int64_t s_voice_started_us = 0;  /* Start of the current voice burst (barge-in settle) */
 static SemaphoreHandle_t s_play_lock = NULL;
+
+/* Playback gap stats (ring ran dry mid-reply), shown by `status` and logged per gap */
+static volatile uint32_t s_gap_count = 0;
+static volatile uint32_t s_gap_ms_total = 0;
+static volatile uint32_t s_gap_ms_max = 0;
 
 /* Active earcon & test tone overlay */
 static const int16_t *s_earcon_ptr = NULL;
@@ -349,6 +361,10 @@ static void audio_play_task(void *arg)
     int16_t frame[PLAY_FRAME_SAMPLES];
     int64_t last_active_us = 0;
     bool fade_in_next = true;
+    bool voice_primed = false;     /* Jitter buffer filled: voice is flowing */
+    bool voice_fade_in = false;    /* Next voice frame starts from silence */
+    int64_t prebuf_since_us = 0;   /* When the unprimed ring first held voice */
+    int64_t dry_since_us = 0;      /* When the ring ran dry while voice was flowing (0 = not dry) */
 
     while (true) {
         if (!t2_codec_is_ready()) {
@@ -363,7 +379,37 @@ static void audio_play_task(void *arg)
         /* 1. Pull voice PCM from ring buffer */
         xSemaphoreTake(s_play_lock, portMAX_DELAY);
         size_t avail = (s_play_wr + PLAY_RING_SAMPLES - s_play_rd) % PLAY_RING_SAMPLES;
-        size_t take = (avail > PLAY_FRAME_SAMPLES) ? PLAY_FRAME_SAMPLES : avail;
+        if (voice_primed && avail == 0) {
+            voice_primed = false; /* Emptied by an instant stop: rebuffer the next reply */
+        }
+        if (!voice_primed) {
+            if (avail == 0) {
+                prebuf_since_us = 0;
+            } else {
+                if (prebuf_since_us == 0) prebuf_since_us = now_us;
+                if (avail >= PREBUF_SAMPLES || (now_us - prebuf_since_us) >= PREBUF_MAX_WAIT_US) {
+                    voice_primed = true;
+                    voice_fade_in = true;
+                    prebuf_since_us = 0;
+                    if (dry_since_us != 0) {
+                        int64_t gap_us = now_us - dry_since_us;
+                        if (gap_us < GAP_WINDOW_US) {
+                            uint32_t gap_ms = (uint32_t)(gap_us / 1000);
+                            s_gap_count++;
+                            s_gap_ms_total += gap_ms;
+                            if (gap_ms > s_gap_ms_max) s_gap_ms_max = gap_ms;
+                            ESP_LOGW(TAG, "Playback gap: voice ran dry for %lu ms mid-reply (gaps so far: %lu)",
+                                     (unsigned long)gap_ms, (unsigned long)s_gap_count);
+                        }
+                        dry_since_us = 0;
+                    }
+                }
+            }
+        }
+        size_t take = 0;
+        if (voice_primed) {
+            take = (avail > PLAY_FRAME_SAMPLES) ? PLAY_FRAME_SAMPLES : avail;
+        }
         if (take > 0) {
             has_audio = true;
             if (s_last_voice_us == 0 || (now_us - s_last_voice_us) > VOICE_HOLD_US) {
@@ -374,11 +420,31 @@ static void audio_play_task(void *arg)
                 frame[i] = s_play_ring[s_play_rd];
                 s_play_rd = (s_play_rd + 1) % PLAY_RING_SAMPLES;
             }
+            if (voice_fade_in) {
+                voice_fade_in = false;
+                size_t n = (take < VOICE_FADE_SAMPLES) ? take : VOICE_FADE_SAMPLES;
+                for (size_t i = 0; i < n; i++) {
+                    frame[i] = (int16_t)(frame[i] * ((float)i / (float)n));
+                }
+            }
+            if (take == avail) {
+                /* Ring is now dry: fade the tail so the cut (end of reply or a late burst) is a
+                 * soft stop instead of a click, then rebuffer before playing again. */
+                size_t n = (take < VOICE_FADE_SAMPLES) ? take : VOICE_FADE_SAMPLES;
+                for (size_t i = 0; i < n; i++) {
+                    frame[take - n + i] = (int16_t)(frame[take - n + i] * (1.0f - (float)(i + 1) / (float)n));
+                }
+                voice_primed = false;
+                dry_since_us = now_us;
+            }
         }
         if (s_play_fade_stop) {
             s_play_fade_stop = false;
             s_play_rd = s_play_wr;
             s_last_voice_us = 0;
+            voice_primed = false;
+            prebuf_since_us = 0;
+            dry_since_us = 0; /* A deliberate stop, not a gap */
             /* 4 ms linear fade-out prevents any click on mid-sentence interrupt */
             size_t fade_n = (take > 64) ? 64 : take;
             for (size_t i = 0; i < fade_n; i++) {
@@ -638,6 +704,13 @@ void t2_audio_play_test_tone(float freq_hz, int duration_ms, float amplitude)
     s_tone_phase = 0.0f;
     s_tone_rem_samples = (duration_ms * T2_AUDIO_SAMPLE_RATE) / 1000;
     s_tone_active = true;
+}
+
+void t2_audio_get_gap_stats(uint32_t *count, uint32_t *total_ms, uint32_t *max_ms)
+{
+    if (count) *count = s_gap_count;
+    if (total_ms) *total_ms = s_gap_ms_total;
+    if (max_ms) *max_ms = s_gap_ms_max;
 }
 
 void t2_audio_get_meters(t2_audio_meters_t *out)
