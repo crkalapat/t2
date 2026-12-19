@@ -92,7 +92,7 @@ Wi-Fi and USB-C links.
 
 Next up:
 
-- **Security:** a password on the setup network, and tighter handling of Core's tokens and
+- **Stronger security:** a password on the setup network, and tighter handling of Core's tokens and
   connections.
-- **Wake word:** more training data and a better "Franklin" model, so it catches quiet and far-off
+- **Wake word detection improvement:** more training data and a better "Franklin" model, so it catches quiet and far-off
   wakes and ignores sound-alikes.
