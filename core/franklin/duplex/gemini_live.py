@@ -28,7 +28,8 @@ GEMINI_WS_BASE = (
 )
 
 
-def _tool_declarations(agent_name: str, junto_agent: str = "") -> list[dict]:
+def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list[str] | None = None) -> list[dict]:
+    named = ", ".join(other_agents or [])
     extra = [{
         "name": f"ask_{junto_agent.lower()}",
         "description": (
@@ -172,11 +173,14 @@ def _tool_declarations(agent_name: str, junto_agent: str = "") -> list[dict]:
                 "description": (
                     f"Route any personal, web-search, calendar, email, notes, to-do, smart-home, "
                     f"coding, or multi-step task straight to {agent_name}."
+                    + (f" If the user names one of their agents ({named}), put that name in agent; "
+                       f"otherwise leave agent empty." if named else "")
                 ),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
                         "request": {"type": "STRING", "description": "The full user request to hand to the agent"},
+                        "agent": {"type": "STRING", "description": "The agent the user named, if any"},
                     },
                     "required": ["request"],
                 },
@@ -235,7 +239,7 @@ class GeminiLiveProvider(DuplexProvider):
                 "systemInstruction": {
                     "parts": [{"text": build_system_instructions(ctx)}]
                 },
-                "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent),
+                "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents),
                 # Transcribe the user: words, unlike mic level or T2's VAD, mean they are
                 # really talking (Core holds the session open on them)
                 "inputAudioTranscription": {},

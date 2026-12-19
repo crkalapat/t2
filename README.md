@@ -1,9 +1,9 @@
 # T2
 
-T2 is a small, slab-like voice device for your desk. You say "Franklin" and talk to your AI agents
-without going to your computer or picking up your phone. It's the second version of Tesseract,
-redesigned from scratch to be cheap and quick to build: no screen, no Raspberry Pi, just one custom
-board.
+T2 is a smart speaker for your AI agents. It sits on your desk: say "Franklin" and talk to your
+agents without going to your computer or picking up your phone. It's the second version of
+Tesseract, redesigned from scratch to be cheap and quick to build: no screen, no Raspberry Pi, just
+one custom board in its own enclosure.
 
 ## What it does
 
@@ -86,6 +86,13 @@ to Claude Code, Codex, Cursor or any other MCP app.
 
 ## Status
 
-T2 is at its first board revision (EVT, December 2026). It works end to end: wake word, live
-voice, agents through Hermes and Junto, agent notifications, and both the Wi-Fi and USB-C links.
-Next up: the enclosure, a password on the setup network, and more wake-word training data.
+T2 is at its first board revision (EVT, December 2026), and its enclosure is done. It works end to
+end: wake word, live voice, agents through Hermes and Junto, agent notifications, and both the
+Wi-Fi and USB-C links.
+
+Next up:
+
+- **Security:** a password on the setup network, and tighter handling of Core's tokens and
+  connections.
+- **Wake word:** more training data and a better "Franklin" model, so it catches quiet and far-off
+  wakes and ignores sound-alikes.

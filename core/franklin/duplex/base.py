@@ -22,6 +22,7 @@ class SessionContext:
     follow_up: bool = False
     history: list[tuple[str, str]] = field(default_factory=list)
     junto_agent: str = ""        # e.g. "Dot": an agent in the user's Junto that ask_junto_agent reaches
+    other_agents: list[str] = field(default_factory=list)   # agents the user can name: "ask Claude Code ..."
 
 
 @dataclass

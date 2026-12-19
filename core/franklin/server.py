@@ -5,9 +5,11 @@ models (GPT-Live / Gemini Live), local skills, and direct Agent routing.
 from __future__ import annotations
 
 import asyncio
+import os
 import datetime as dt
 import hmac
 import json
+import re
 import logging
 import time
 from typing import Callable
@@ -21,7 +23,7 @@ from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
 from .skills import LocalSkills, SkillResult
 from .audio_util import apply_gain_pcm16, pcm16_dbfs
-from .junto import JuntoClient
+from .junto import JuntoClient, CODING_KINDS
 from .wake_confirm import WakeConfirmer
 
 log = logging.getLogger("franklin.server")
@@ -30,6 +32,8 @@ log = logging.getLogger("franklin.server")
 ECHO_TAIL_S = 0.3
 # Silence allowed after a wake before the user's first request is answered (thinking pauses)
 FIRST_ASK_S = 8.0
+WORKING_MAX_S = 20 * 60      # stop T2's working animation if a coding agent never pings
+MIN_SPIN_S = 2.0             # show the working animation at least this long before "done"
 # One-shot device commands: a turn that only used these closes right after the short reply,
 # with no follow-up window ("turn the lights down" needs nobody listening afterwards)
 COMMAND_TOOLS = {"set_lights", "set_brightness", "set_volume", "set_timer", "cancel_timer", "set_alarm", "set_reminder"}
@@ -125,6 +129,8 @@ class T2DeviceSession:
         self._vad_at = 0.0
         self._active_jobs: dict[str, asyncio.Task] = {}
         self._held_results: list[str] = []      # Quiet mode waiting announcements
+        self._agents_working: dict[str, float] = {}   # coding agents on a task -> when they started
+        self._session_closed_at = 0.0           # the working animation only shows once a session closes
 
         # Classic turn state
         self._classic_buf = bytearray()
@@ -139,6 +145,9 @@ class T2DeviceSession:
     # ── Franklin Link framing ────────────────────────────────────────────────
 
     async def send_json(self, obj: dict) -> None:
+        if (obj.get("type") == "task" and obj.get("state") == "none" and self._agents_working):
+            # A coding agent is still on a task: keep T2's working animation instead of clearing it
+            obj = {"type": "task", "state": "waiting", "progress": 0.0}
         try:
             await self.ws.send(json.dumps(obj))
         except ConnectionClosed:
@@ -163,8 +172,14 @@ class T2DeviceSession:
         or listening. Each change is otherwise only sent once, so a reply after an agent job
         left T2 on "working" until the session closed."""
         playing = now < self._play_end
-        want = "speaking" if playing else ("working" if self._active_jobs else "listening")
-        if self._state in ("speaking", "working", "listening") and self._state != want:
+        if (not playing and self._command_turn and self._agents_working
+                and self._play_end > self._cmd_at):
+            # Handed off to a coding agent and Franklin said so: show the working spin for the
+            # moment before the session closes, not the listening lights
+            want = "idle"
+        else:
+            want = "speaking" if playing else ("working" if self._active_jobs else "listening")
+        if self._state in ("speaking", "working", "listening", "idle") and self._state != want:
             await self.set_state(want)
 
     async def request_wifi_scan(self, timeout_s: float = 8.0) -> list[dict]:
@@ -201,6 +216,55 @@ class T2DeviceSession:
             elif cmd.get("type") == "set_quiet":
                 self.quiet_mode = bool(cmd["quiet"])
 
+    async def _agent_started(self, name: str) -> None:
+        """A coding agent took a task: T2 shows its working animation until the agent pings back
+        (or WORKING_MAX_S passes, in case it never does)."""
+        key = name.strip().lower() or "agent"
+        started = time.monotonic()
+        self._agents_working[key] = started
+        await self.send_json({"type": "task", "state": "waiting", "progress": 0.0})
+
+        async def expire() -> None:
+            await asyncio.sleep(WORKING_MAX_S)
+            if self._agents_working.get(key) == started:
+                del self._agents_working[key]
+                log.info("%s never pinged T2; clearing its working animation", name)
+                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+        asyncio.create_task(expire())
+
+    def _working_key(self, source: str) -> str | None:
+        key = source.strip().lower()
+        if key in self._agents_working:
+            return key
+        if len(self._agents_working) == 1:
+            return next(iter(self._agents_working))   # it named itself differently ("Claude Code")
+        return None
+
+    async def _finish_after_spin(self, key: str, status: str) -> None:
+        """Let the working animation show for MIN_SPIN_S before "done": a quick agent otherwise
+        finished while the session was still closing, and the spin never showed."""
+        started = self._agents_working.get(key, time.monotonic())
+        deadline = time.monotonic() + 30.0
+        while self._provider is not None and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+        wait = MIN_SPIN_S - (time.monotonic() - max(started, self._session_closed_at))
+        if wait > 0:
+            await asyncio.sleep(wait)
+        self._agents_working.pop(key, None)
+        await self._announce_finish(status)
+
+    async def _announce_finish(self, status: str) -> None:
+        if status == "failed":
+            await self.send_json({"type": "sound", "id": "error"})
+            if self._provider is None and self._state == "idle":
+                await self.set_state("error")
+                await asyncio.sleep(1.6)
+                if self._state == "error":
+                    await self.set_state("idle")
+        else:
+            await self.send_json({"type": "sound", "id": "done"})
+        await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+
     async def notify_agent(self, status: str, source: str, message: str) -> None:
         """An outside agent (through the T2 MCP tool) says it finished. T2 chimes and the ring
         breathes green until the user taps Action, which reads the note aloud. A failure flashes
@@ -212,16 +276,12 @@ class T2DeviceSession:
         if not note.endswith((".", "!", "?")):
             note += "."
         self._held_results.append(note)
-        if status == "failed":
-            await self.send_json({"type": "sound", "id": "error"})
-            if self._provider is None and self._state == "idle":
-                await self.set_state("error")
-                await asyncio.sleep(1.6)
-                if self._state == "error":
-                    await self.set_state("idle")
-        else:
-            await self.send_json({"type": "sound", "id": "done"})
-        await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+        key = self._working_key(source)
+        if key is not None:
+            # Return now (the agent's tool call is waiting); chime once the spin has shown
+            asyncio.create_task(self._finish_after_spin(key, status))
+            return
+        await self._announce_finish(status)
 
     async def _speak_classic(self, text: str, tint: str = "none") -> None:
         if not text.strip():
@@ -260,6 +320,7 @@ class T2DeviceSession:
             follow_up=follow_up,
             history=list(self.memory.turns),
             junto_agent=self.cfg.junto.agent_name if self.junto.enabled else "",
+            other_agents=([self.cfg.agent.name] + self.junto.agent_names()) if self.junto.enabled else [],
         )
         try:
             provider = self._duplex_factory()
@@ -285,6 +346,7 @@ class T2DeviceSession:
         if self._provider is not None:
             log.info("Duplex session closing (%s)", reason)
         provider, self._provider = self._provider, None
+        self._session_closed_at = time.monotonic()
         # The watchdog itself calls this on idle: cancelling the running task would abort the
         # close at its next await, before T2 is told the session ended (its lights stayed on).
         if self._linger_task and self._linger_task is not asyncio.current_task():
@@ -472,6 +534,8 @@ class T2DeviceSession:
                 log.info("Asking the team in Junto (code=%s, dot=%s)", bool(coding), bool(dot_req))
                 result = await self.junto.ask_team(coding, dot_req, on_progress=team_progress)
                 self._last_activity = time.monotonic()
+                if coding:
+                    await self._agent_started(os.environ.get("JUNTO_CODER", "fx"))
                 await self.send_json({"type": "task", "state": "none", "progress": 0.0})
                 if self._provider is provider:
                     await provider.send_tool_result(call_id, tool_name, result)
@@ -548,12 +612,25 @@ class T2DeviceSession:
                 await provider.send_progress(call_id, label)
 
             # T2's default agent, chosen in Junto, takes the general requests Hermes would get
-            default = (self.junto.default_agent()
-                       if self.junto.enabled and not to_junto and tool_name in ("", "ask_agent") else None)
+            handed_off = False
+            # "Ask Claude Code ..." goes to that agent, "ask Hermes ..." to Franklin's own, and
+            # anything else to T2's default agent from Junto
+            named = str((tool_args or {}).get("agent", "")).strip() if tool_name in ("", "ask_agent") else ""
+            own = re.sub(r"[^a-z0-9]", "", named.lower()) in {
+                re.sub(r"[^a-z0-9]", "", self.cfg.agent.name.lower()), "franklin"}
+            default = (None if own or to_junto or not self.junto.enabled or tool_name not in ("", "ask_agent")
+                       else (self.junto.find_agent(named) if named else None) or self.junto.default_agent())
             if default:
                 target = str(default.get("name", "agent"))
                 log.info("Asking T2's default agent %s in Junto", target)
                 result = await self.junto.ask_agent_dm(default, request, on_progress=on_progress)
+                if default.get("kind") in CODING_KINDS:
+                    handed_off = True
+                    await self._agent_started(target)
+                    # Nothing left to talk about: close right after "fx is on it", so the
+                    # working animation shows instead of T2 listening
+                    self._command_turn, self._conversational = True, False
+                    self._cmd_at = time.monotonic()
             elif to_junto and self._junto_busy:
                 # A second request while one is out is usually a correction ("don't have Hermes do
                 # the calendar"): pass it along, but let the first wait read the answer, or both
@@ -580,6 +657,9 @@ class T2DeviceSession:
                 await self.set_state("idle")
                 await provider.send_tool_result(call_id, tool_name or "ask_agent",
                                                 "Done. Result saved in quiet mode.")
+            elif self._provider is provider and handed_off:
+                # It only took the task: the working animation runs until it pings T2
+                await provider.send_tool_result(call_id, tool_name or "ask_agent", result)
             elif self._provider is provider:
                 await self.send_json({"type": "task", "state": "done", "progress": 1.0})
                 await provider.send_tool_result(call_id, tool_name or "ask_agent", result)

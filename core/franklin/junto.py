@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 
@@ -59,6 +60,21 @@ class JuntoClient:
             except Exception as e:  # noqa: BLE001 - Junto may be closed; keep the last answer
                 log.debug("Junto T2 settings check failed: %s", e)
             await asyncio.sleep(30.0)
+
+    def agent_names(self) -> list[str]:
+        return [str(a.get("name")) for a in JuntoClient._t2.get("agents", []) if a.get("name")]
+
+    def find_agent(self, name: str) -> dict | None:
+        """The Junto agent the user named ("Claude Code", "codex", "fx"), or None."""
+        want = re.sub(r"[^a-z0-9]", "", name.lower())
+        if not want:
+            return None
+        for a in JuntoClient._t2.get("agents", []):
+            keys = {re.sub(r"[^a-z0-9]", "", str(a.get(k, "")).lower()) for k in ("handle", "name", "kind")}
+            keys.discard("")
+            if want in keys or any(want.startswith(k) or k.startswith(want) for k in keys):
+                return a
+        return None
 
     def default_agent(self) -> dict | None:
         """The Junto agent T2 sends general requests to, or None for Franklin's own agent."""
