@@ -108,6 +108,66 @@ def _tool_declarations(agent_name: str, junto_agent: str = "") -> list[dict]:
                 },
             },
             {
+                "name": "ask_team",
+                "description": (
+                    "Hand work to the user's team room in Junto in one go: a coding task for fx (their "
+                    "fast coding agent, working in the T2 project) and/or a request for Dot (their "
+                    "ChatGPT agent: calendar, email, web, personal stuff). Use it whenever the user "
+                    "mentions fx or 'my coding agent', or asks for fx and Dot together. fx pings T2 "
+                    "itself when its code is done; Dot's answer comes back here in 15 to 60 seconds. "
+                    "Say a quick 'on it' first."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "coding_request": {"type": "STRING", "description": "The full coding task for fx, or empty"},
+                        "dot_request": {"type": "STRING", "description": "The full request for Dot, or empty"},
+                    },
+                },
+            },
+            {
+                "name": "set_lights",
+                "description": (
+                    "Control T2's own light. mode night_light: a bright warm yellow night light. "
+                    "mode on: back to the normal soft white glow (\"turn on the lights\"). mode off: "
+                    "lights off (\"turn off the lights\"). Set gentle true to fade out slowly: always "
+                    "for good night (including when the user says good night before your name, as in "
+                    "\"good night Franklin\") and for \"turn off the night light\". For good night, "
+                    "call this with mode off and gentle true, then just say good night briefly."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "mode": {"type": "STRING", "enum": ["night_light", "on", "off"]},
+                        "gentle": {"type": "BOOLEAN", "description": "Fade out slowly (good night)"},
+                    },
+                    "required": ["mode"],
+                },
+            },
+            {
+                "name": "set_brightness",
+                "description": (
+                    "Set the brightness of T2's light ring, 5 to 100 percent. Use 100 for max or "
+                    "brightest, about 20 for dim. For brighter or dimmer without a number, change it "
+                    "by about 25 points."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"pct": {"type": "INTEGER", "description": "Brightness percent, 5-100"}},
+                    "required": ["pct"],
+                },
+            },
+            {
+                "name": "get_agent_updates",
+                "description": (
+                    "Get the waiting updates from the user's AI agents (finished or failed tasks they "
+                    "reported to T2). Call this whenever the user asks what happened, what's the status, "
+                    "for a status report, what changed, any updates, or whether an agent is done; then "
+                    "tell them the updates briefly. Calling it clears T2's waiting light."
+                ),
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
                 "name": "ask_agent",
                 "description": (
                     f"Route any personal, web-search, calendar, email, notes, to-do, smart-home, "
@@ -176,6 +236,9 @@ class GeminiLiveProvider(DuplexProvider):
                     "parts": [{"text": build_system_instructions(ctx)}]
                 },
                 "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent),
+                # Transcribe the user: words, unlike mic level or T2's VAD, mean they are
+                # really talking (Core holds the session open on them)
+                "inputAudioTranscription": {},
             }
         }
         await self._send(setup_msg)

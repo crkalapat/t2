@@ -7,7 +7,10 @@ realtime provider is unreachable or unconfigured.
 from __future__ import annotations
 
 import base64
+import io
 import logging
+import os
+import wave
 import re
 from typing import AsyncIterator
 
@@ -19,6 +22,13 @@ from .config import ClassicCfg
 log = logging.getLogger("franklin.classic")
 
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+# Speech without an OpenRouter key: Gemini first (the same voice as Gemini Live), then OpenAI
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+GEMINI_TTS_VOICE = "en-us-cruz"
+OPENAI_BASE = "https://api.openai.com/v1"
+OPENAI_TTS_MODEL = "gpt-4o-mini-tts"
+OPENAI_TTS_VOICE = "ash"
 _GHOST_TAGS = re.compile(r"\*[^*]*\*|\[[^\]]*\]|\([^)]*\)")
 _GHOSTS = {
     "you", "thank you for watching", "thanks for watching",
@@ -86,23 +96,62 @@ class ClassicSpeech:
             raw_text = r.json().get("text", "")
             return clean_transcript(raw_text, wake_name=wake_name)
 
+    async def _gemini_tts(self, text: str, key: str) -> AsyncIterator[bytes]:
+        """Gemini TTS answers in one piece (about 2 s for a sentence), as WAV or raw 16-bit PCM."""
+        body = {
+            "contents": [{"parts": [{"text": text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_TTS_VOICE}}},
+            },
+        }
+        async with httpx.AsyncClient(base_url=GEMINI_BASE, headers={"x-goog-api-key": key},
+                                     transport=self._transport,
+                                     timeout=httpx.Timeout(45.0, connect=4.0)) as client:
+            r = await client.post(f"/models/{GEMINI_TTS_MODEL}:generateContent", json=body)
+        if r.status_code != 200:
+            raise RuntimeError(f"Gemini TTS HTTP {r.status_code}: {r.text[:200]}")
+        part = r.json()["candidates"][0]["content"]["parts"][0]["inlineData"]
+        audio, mime = base64.b64decode(part["data"]), part.get("mimeType", "")
+        if audio[:4] == b"RIFF":
+            with wave.open(io.BytesIO(audio)) as w:
+                rate, pcm = w.getframerate(), w.readframes(w.getnframes())
+        else:                                   # audio/L16;rate=24000
+            rate = int(mime.split("rate=")[1].split(";")[0]) if "rate=" in mime else 24000
+            pcm = audio
+        pcm = pcm[: len(pcm) // 2 * 2]
+        out = resample_pcm16(pcm, rate, 16000) if rate != 16000 else pcm
+        for i in range(0, len(out), 6400):     # 200 ms chunks
+            yield out[i:i + 6400]
+
     async def synthesize_stream(self, text: str) -> AsyncIterator[bytes]:
         """Yield 16 kHz mono signed 16-bit PCM chunks suitable for direct binary WS push to T2."""
         clean = clean_for_speech(text)
         if not clean:
             return
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not self.cfg.api_key and gemini_key:
+            async for pcm in self._gemini_tts(clean, gemini_key):
+                yield pcm
+            return
+        base_url, headers = OPENROUTER_BASE, None
+        model, voice = self.cfg.tts_model, self.cfg.tts_voice
         if not self.cfg.api_key:
-            raise RuntimeError(f"Missing {self.cfg.api_key_env} for Classic TTS")
+            openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+            if not openai_key:
+                raise RuntimeError(f"Missing {self.cfg.api_key_env} (or OPENAI_API_KEY) for Classic TTS")
+            base_url, headers = OPENAI_BASE, {"Authorization": f"Bearer {openai_key}"}
+            model, voice = OPENAI_TTS_MODEL, OPENAI_TTS_VOICE
 
         body = {
-            "model": self.cfg.tts_model,
-            "voice": self.cfg.tts_voice,
+            "model": model,
+            "voice": voice,
             "input": clean,
             "response_format": "pcm",
         }
         async with httpx.AsyncClient(
-            base_url=OPENROUTER_BASE,
-            headers=self._headers(),
+            base_url=base_url,
+            headers=headers or self._headers(),
             transport=self._transport,
             timeout=httpx.Timeout(30.0, connect=4.0),
         ) as client:

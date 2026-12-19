@@ -37,6 +37,8 @@ USB_TYPE_HEARTBEAT = 0x03
 USB_TYPE_CLOSE = 0x04
 
 ESPRESSIF_VID = 0x303A
+USB_AUDIO_BYTES_PER_S = 16000 * 2   # 16 kHz mono PCM16, as T2 plays it
+USB_AUDIO_LEAD_S = 0.5             # how far ahead of playback to send (fits T2's RX buffer)
 ESP32S3_JTAG_PID = 0x1001
 
 
@@ -108,6 +110,7 @@ class UsbLinkTransport:
         self.loop = loop
         self.remote_address = (ser.port, 0)
         self.request = None
+        self._audio_clock = 0.0     # when the audio sent so far finishes playing
         self._rx_q: asyncio.Queue[str | bytes | None] = asyncio.Queue(maxsize=256)
         self._tx_lock = threading.Lock()
         self._closed = False
@@ -136,6 +139,16 @@ class UsbLinkTransport:
             data = item.encode("utf-8")
             await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_JSON, data)
         else:
+            # Send reply audio at speaking pace, at most USB_AUDIO_LEAD_S ahead: T2's USB driver
+            # drops whatever its receive buffer can't hold, so a burst faster than playback came
+            # out garbled and sped up.
+            now = time.monotonic()
+            if self._audio_clock < now:
+                self._audio_clock = now
+            ahead = self._audio_clock - now - USB_AUDIO_LEAD_S
+            if ahead > 0:
+                await asyncio.sleep(ahead)
+            self._audio_clock += len(item) / USB_AUDIO_BYTES_PER_S
             # Chunk audio payloads <= 1024 B so framing stays low-latency
             for i in range(0, len(item), 1024):
                 await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_AUDIO, item[i : i + 1024])

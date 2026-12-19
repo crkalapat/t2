@@ -52,3 +52,6 @@ core/models/
 firmware/.cache/
 .cache/
 .vscode/
+
+# Generated MCP settings (absolute local paths): core/t2-notify-mcp --print-config
+core/*.mcp.json

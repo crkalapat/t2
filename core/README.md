@@ -30,3 +30,39 @@ Run tests:
 ```bash
 .venv/bin/pytest tests/
 ```
+
+## Notify me on T2 (MCP)
+
+Any AI agent that supports MCP can ping T2 when it finishes: tell it "notify me on T2 when
+you're done". T2 chimes and its ring breathes green until you tap Action, which reads the
+agent's one-line note aloud. A failure plays the error chime (and flashes red if T2 is idle).
+If T2 is offline, Core holds the note until it reconnects.
+
+1. Add Core's address and token to `core/.env` (the token is Core's `T2_CORE_TOKEN`):
+
+   ```bash
+   T2_NOTIFY_URL=wss://your-core-host:8443   # ws://127.0.0.1:8795 when Core runs on this machine
+   T2_NOTIFY_TOKEN=...
+   ```
+
+2. Print the MCP settings for this machine. The default `json` form works for Claude Desktop,
+   Cursor, Gemini CLI and most other apps; `toml` is for Codex. They hold no secrets.
+
+   ```bash
+   ./t2-notify-mcp --print-config > t2-notify.mcp.json   # git ignores *.mcp.json
+   ./t2-notify-mcp --print-config toml
+   ```
+
+3. Add it to an AI app:
+   - **Claude Code:** `claude mcp add t2-notify --scope user -- "$PWD/t2-notify-mcp"`
+   - **Claude Desktop:** merge the `mcpServers` entry into
+     `~/Library/Application Support/Claude/claude_desktop_config.json`, then restart it.
+   - **Cursor:** merge it into `~/.cursor/mcp.json`.
+   - **Gemini CLI:** merge it into `~/.gemini/settings.json`.
+   - **Codex:** paste the `toml` form into `~/.codex/config.toml`.
+
+4. Test without an AI: `./t2-notify-mcp --test "hello from my agent"`.
+
+The agent sees one tool, `notify_t2(message, status="done"|"failed", source)`. It runs on the
+machine where the AI runs, so web-only assistants (ChatGPT, claude.ai) can't use it yet; they
+need a remote MCP URL.

@@ -1,0 +1,5 @@
+#!/bin/sh
+# T2 notify MCP server (stdio). Point any AI's MCP settings at this file; see core/README.md.
+# Address and token come from core/.env (T2_NOTIFY_URL, T2_NOTIFY_TOKEN).
+DIR="$(cd "$(dirname "$0")" && pwd)"
+exec "$DIR/.venv/bin/python" -m franklin.notify_mcp "$@"

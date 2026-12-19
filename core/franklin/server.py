@@ -30,9 +30,15 @@ log = logging.getLogger("franklin.server")
 ECHO_TAIL_S = 0.3
 # Silence allowed after a wake before the user's first request is answered (thinking pauses)
 FIRST_ASK_S = 8.0
+# One-shot device commands: a turn that only used these closes right after the short reply,
+# with no follow-up window ("turn the lights down" needs nobody listening afterwards)
+COMMAND_TOOLS = {"set_lights", "set_brightness", "set_volume", "set_timer", "cancel_timer", "set_alarm", "set_reminder"}
+COMMAND_LINGER_S = 1.2       # after the reply ends: room for "...and also" to keep it open
+COMMAND_SILENT_S = 4.0       # if the model never answers the command, close this long after it
 # Uplink chunks this loud (and this far over the noise floor) count as the user talking
 MIC_SPEECH_MIN_DB = -60.0
 MIC_SPEECH_OVER_FLOOR_DB = 10.0
+WORDS_HOLD_S = 2.5            # after a reply, user speech holds the session this long past their last word
 
 
 class ConversationMemory:
@@ -109,9 +115,13 @@ class T2DeviceSession:
         self._activity_src = ""                 # what last reset the idle timer (for the log)
         self._state = "idle"                    # last state sent to T2
         self._model_replied = False             # has the model said anything yet this session?
+        self._command_turn = False              # only one-shot commands so far: close right after
+        self._conversational = False            # a question or agent request: normal linger
+        self._cmd_at = 0.0
         self._mic_floor_db = -70.0              # running noise floor of T2's uplink
         self._play_end = 0.0                    # when T2 will finish playing the audio sent so far
         self._user_speaking = False             # T2's voice activity: never hang up mid-sentence
+        self._heard_words_at = 0.0              # last time the model transcribed the user's words
         self._vad_at = 0.0
         self._active_jobs: dict[str, asyncio.Task] = {}
         self._held_results: list[str] = []      # Quiet mode waiting announcements
@@ -191,6 +201,28 @@ class T2DeviceSession:
             elif cmd.get("type") == "set_quiet":
                 self.quiet_mode = bool(cmd["quiet"])
 
+    async def notify_agent(self, status: str, source: str, message: str) -> None:
+        """An outside agent (through the T2 MCP tool) says it finished. T2 chimes and the ring
+        breathes green until the user taps Action, which reads the note aloud. A failure flashes
+        red first. Nothing is spoken unasked, so it never talks over a conversation."""
+        if status == "failed":
+            note = f"{source} ran into a problem" + (f": {message}" if message else ".")
+        else:
+            note = f"{source} is done" + (f": {message}" if message else ".")
+        if not note.endswith((".", "!", "?")):
+            note += "."
+        self._held_results.append(note)
+        if status == "failed":
+            await self.send_json({"type": "sound", "id": "error"})
+            if self._provider is None and self._state == "idle":
+                await self.set_state("error")
+                await asyncio.sleep(1.6)
+                if self._state == "error":
+                    await self.set_state("idle")
+        else:
+            await self.send_json({"type": "sound", "id": "done"})
+        await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+
     async def _speak_classic(self, text: str, tint: str = "none") -> None:
         if not text.strip():
             return
@@ -220,7 +252,7 @@ class T2DeviceSession:
 
         ctx = SessionContext(
             assistant_name=self.cfg.name,
-            agent_name=self.cfg.agent.name,
+            agent_name=(self.junto.default_agent() or {}).get("name") or self.cfg.agent.name,
             now_str=dt.datetime.now().strftime("%A, %B %d, %Y, %I:%M %p"),
             location=self.cfg.location,
             units=self.cfg.units,
@@ -241,6 +273,9 @@ class T2DeviceSession:
         self._last_activity = time.monotonic()
         self._play_end = 0.0
         self._model_replied = False
+        self._heard_words_at = 0.0
+        self._command_turn = self._conversational = False
+        self._cmd_at = 0.0
         await self.send_json({"type": "live", "active": True, "standby": False})
         self._provider_task = asyncio.create_task(self._duplex_reader(provider))
         self._linger_task = asyncio.create_task(self._duplex_watchdog())
@@ -298,11 +333,23 @@ class T2DeviceSession:
                 quiet_since = max(self._last_activity, self._play_end)
                 # A lost "speech ended" message must not hold the session open forever
                 speaking = self._user_speaking and (now - self._vad_at) < 20.0
+                if self._model_replied:
+                    # After a reply, room noise (a fan, a TV, someone across the room) trips T2's
+                    # VAD and kept sessions open for minutes. Only words the model transcribed
+                    # count as the user still talking.
+                    speaking = speaking and (now - self._heard_words_at) < WORDS_HOLD_S
                 # Until the model has answered, the user may still be finding their words
                 # ("Franklin... uh... what's..."), so allow a thinking pause; once it has replied,
                 # close the configured linger after its reply ends.
                 # A reply to the bare name ("Yeah?") must not start the short close either, so the
                 # session also stays open at least FIRST_ASK_S from the wake.
+                if self._command_turn and not self._active_jobs and not speaking:
+                    replied = self._play_end > self._cmd_at
+                    if ((replied and now - quiet_since >= COMMAND_LINGER_S)
+                            or (not replied and now - self._cmd_at >= COMMAND_SILENT_S
+                                and now - self._last_activity >= COMMAND_LINGER_S)):
+                        await self._close_duplex("command_done", enter_standby=False)
+                        return
                 limit = self.cfg.duplex.linger_s if self._model_replied else max(self.cfg.duplex.linger_s, FIRST_ASK_S)
                 if (not self._active_jobs and not speaking
                         and (now - started) >= FIRST_ASK_S
@@ -348,12 +395,20 @@ class T2DeviceSession:
         elif ev.kind == "transcript":
             self._last_activity = time.monotonic()
             self._activity_src = f"transcript {ev.role}: {ev.text[:40]!r}"
-            self.memory.add(ev.role or "assistant", ev.text)
+            if ev.role == "user":
+                # Streamed in word-sized pieces: a sign they're talking, not a memory entry
+                if ev.text.strip():
+                    self._heard_words_at = self._last_activity
+            else:
+                self.memory.add(ev.role or "assistant", ev.text)
 
         elif ev.kind == "user_activity":
             # The model heard the user start or stop talking. T2 only reports speech edges, so
             # speech that began before the wake (one breath: "Franklin, ask...") never shows there.
             self._user_speaking = ev.text == "start"
+            if self._user_speaking and self._command_turn and time.monotonic() - self._cmd_at > 1.0:
+                self._command_turn = False      # They kept talking after the command: a conversation
+                self._conversational = True
             self._vad_at = self._last_activity = time.monotonic()
             self._activity_src = f"model heard speech {ev.text}"
 
@@ -372,6 +427,12 @@ class T2DeviceSession:
 
         elif ev.kind == "tool_call":
             # Gemini Live native function call -> local skill or ask_agent!
+            if ev.tool_name in COMMAND_TOOLS and not self._conversational:
+                self._command_turn = True
+                self._cmd_at = time.monotonic()
+            else:
+                self._command_turn = False
+                self._conversational = True
             self._last_activity = time.monotonic()
             task = asyncio.create_task(self._run_delegated_job(provider, ev.call_id, ev.tool_name, ev.tool_args))
             self._active_jobs[ev.call_id or f"tool-{id(task)}"] = task
@@ -392,6 +453,67 @@ class T2DeviceSession:
             to_junto = bool(tool_name) and tool_name == junto_tool and self.junto.enabled
             if to_junto:
                 target = self.cfg.junto.agent_name
+
+            # 0b. One request for the team room: fx codes (and pings T2 itself), Dot answers
+            if tool_name == "ask_team" and self.junto.enabled:
+                coding = str((tool_args or {}).get("coding_request", "")).strip()
+                dot_req = str((tool_args or {}).get("dot_request", "")).strip()
+                if not coding and not dot_req:
+                    await provider.send_tool_result(call_id, tool_name, "I didn't catch the request.")
+                    return
+                await self.send_json({"type": "task", "state": "running", "progress": 0.12})
+                await self.set_state("working")
+
+                async def team_progress(label: str, prog: float) -> None:
+                    self._last_activity = time.monotonic()
+                    await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
+                    await provider.send_progress(call_id, label)
+
+                log.info("Asking the team in Junto (code=%s, dot=%s)", bool(coding), bool(dot_req))
+                result = await self.junto.ask_team(coding, dot_req, on_progress=team_progress)
+                self._last_activity = time.monotonic()
+                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                if self._provider is provider:
+                    await provider.send_tool_result(call_id, tool_name, result)
+                else:                            # The conversation ended while Dot worked
+                    await self.send_json({"type": "sound", "id": "done"})
+                    await self._speak_classic(result, tint="done")
+                return
+
+            # 0a. Night light, "good night" (slow fade to off), lights on / off
+            if tool_name == "set_lights":
+                mode = str(tool_args.get("mode", "on")).lower()
+                gentle = bool(tool_args.get("gentle", False))
+                fw_mode = {"night_light": "night", "night": "night", "off": "off"}.get(mode, "on")
+                fade_s = 12.0 if (fw_mode == "off" and gentle) else (1.5 if fw_mode != "off" else 0.3)
+                await self.send_json({"type": "set_lights", "mode": fw_mode, "fade_s": fade_s})
+                log.info("Lights: %s (fade %.1f s) by voice", fw_mode, fade_s)
+                done = {"night": "The night light is on.",
+                        "on": "The lights are back to the normal glow.",
+                        "off": "The lights are fading out." if gentle else "The lights are off."}[fw_mode]
+                await provider.send_tool_result(call_id, tool_name, done)
+                return
+
+            # 0b. "Brightness to max" / "dim the lights": T2 saves it, still within its power cap
+            if tool_name == "set_brightness":
+                try:
+                    pct = max(5, min(100, int(round(float(tool_args.get("pct", 100))))))
+                except (TypeError, ValueError):
+                    pct = 100
+                await self.send_json({"type": "set_brightness", "pct": pct})
+                log.info("Brightness set to %d%% by voice", pct)
+                await provider.send_tool_result(call_id, tool_name, f"Light brightness set to {pct} percent.")
+                return
+
+            # 0. "What happened?" / "status report": read waiting agent notes and clear T2's glow
+            if tool_name == "get_agent_updates":
+                notes, self._held_results = self._held_results, []
+                if notes:
+                    await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                log.info("Agent updates read in conversation (%d)", len(notes))
+                await provider.send_tool_result(
+                    call_id, tool_name, " ".join(notes) if notes else "No new updates from the user's agents.")
+                return
 
             # 1. Explicit local tool call from Gemini Live
             if tool_name and tool_name != "ask_agent" and not to_junto:
@@ -425,7 +547,14 @@ class T2DeviceSession:
                 await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
                 await provider.send_progress(call_id, label)
 
-            if to_junto and self._junto_busy:
+            # T2's default agent, chosen in Junto, takes the general requests Hermes would get
+            default = (self.junto.default_agent()
+                       if self.junto.enabled and not to_junto and tool_name in ("", "ask_agent") else None)
+            if default:
+                target = str(default.get("name", "agent"))
+                log.info("Asking T2's default agent %s in Junto", target)
+                result = await self.junto.ask_agent_dm(default, request, on_progress=on_progress)
+            elif to_junto and self._junto_busy:
                 # A second request while one is out is usually a correction ("don't have Hermes do
                 # the calendar"): pass it along, but let the first wait read the answer, or both
                 # waits pick up the same reply and it gets read twice.
@@ -702,11 +831,10 @@ class T2DeviceSession:
                 await self._close_duplex("hw_muted", enter_standby=False)
 
         elif t == "read_held":
-            if self._held_results:
-                text = self._held_results.pop(0)
-                if not self._held_results:
-                    await self.send_json({"type": "task", "state": "none", "progress": 0.0})
-                await self._speak_classic(text, tint="done")
+            texts, self._held_results = self._held_results, []
+            await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+            if texts:
+                await self._speak_classic(" ".join(texts), tint="done")
 
         elif t == "wifi_scan_result":
             if self._scan_fut and not self._scan_fut.done():
@@ -728,6 +856,8 @@ class T2DeviceSession:
         floor = self._mic_floor_db
         # The floor follows quiet chunks down at once and drifts up slowly through sustained sound
         self._mic_floor_db = db if db < floor else floor + 0.002 * (db - floor)
+        if self._model_replied:
+            return                              # after a reply only transcribed words count
         if db > max(MIC_SPEECH_MIN_DB, floor + MIC_SPEECH_OVER_FLOOR_DB):
             self._last_activity = now
             self._activity_src = f"mic speech ({db:.0f} dBFS)"
@@ -777,6 +907,41 @@ class T2DeviceSession:
 
 async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = None) -> None:
     confirmer = wake_confirmer if wake_confirmer is not None else WakeConfirmer(cfg.wake, wake_word=cfg.name)
+    sessions: set[T2DeviceSession] = set()
+
+    pending_notes: list[tuple[str, str, str]] = []   # Notifications that arrived with no T2 online
+
+    async def handle_notifier(ws: ServerConnection) -> None:
+        """One agent notification: {"type":"notify","status":"done|failed","source":..,"message":..}"""
+        try:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+            if not isinstance(msg, dict) or msg.get("type") != "notify":
+                raise ValueError("not a notify message")
+        except (asyncio.TimeoutError, ValueError, TypeError, ConnectionClosed):
+            await ws.close(4400, "Expected one notify message")
+            return
+        status = "failed" if str(msg.get("status", "")).lower() == "failed" else "done"
+        source = " ".join(str(msg.get("source") or "Your agent").split())[:60] or "Your agent"
+        message = " ".join(str(msg.get("message") or "").split())[:500]
+        live = list(sessions)
+        if live:
+            await asyncio.gather(*(s.notify_agent(status, source, message) for s in live),
+                                 return_exceptions=True)
+        else:
+            pending_notes.append((status, source, message))
+            del pending_notes[:-10]
+        log.info("Agent notification from %s (%s): %s", source, status,
+                 f"sent to {len(live)} T2" if live else "queued until T2 connects")
+        try:
+            await ws.send(json.dumps({"ok": True, "delivered": len(live), "queued": not live}))
+            await ws.close()
+        except ConnectionClosed:
+            pass
+
+    async def deliver_pending(session: T2DeviceSession) -> None:
+        await asyncio.sleep(3.0)                 # Let T2's hello land first
+        while pending_notes and session in sessions:
+            await session.notify_agent(*pending_notes.pop(0))
 
     async def handler(ws: ServerConnection) -> None:
         if cfg.token:
@@ -785,9 +950,18 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
             if not hmac.compare_digest(auth, expected):
                 await ws.close(4401, "Unauthorized")
                 return
+        if ws.request and ws.request.path.split("?")[0].rstrip("/") == "/notify":
+            await handle_notifier(ws)
+            return
         log.info("T2 connected from %s", ws.remote_address)
         session = T2DeviceSession(ws, cfg, wake_confirmer=confirmer)
-        await session.run()
+        sessions.add(session)
+        if pending_notes:
+            asyncio.create_task(deliver_pending(session))
+        try:
+            await session.run()
+        finally:
+            sessions.discard(session)
         log.info("T2 disconnected")
 
     log.info("Franklin Core listening on ws://%s:%d (mode=%s, duplex=%s, agent=%s, stage2=%s)",
