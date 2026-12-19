@@ -21,9 +21,10 @@ from .wake_confirm import WakeConfirmer
 
 async def _run_all(cfg, enable_usb: bool, usb_port: str, ui_port: int) -> None:
     confirmer = WakeConfirmer(cfg.wake, wake_word=cfg.name)
-    tasks = [asyncio.create_task(run_server(cfg, wake_confirmer=confirmer))]
+    sessions: set = set()       # live T2 sessions over Wi-Fi and USB, for agent notifications
+    tasks = [asyncio.create_task(run_server(cfg, wake_confirmer=confirmer, shared_sessions=sessions))]
     if enable_usb:
-        usb = UsbAutoConnector(cfg, fixed_port=usb_port, wake_confirmer=confirmer)
+        usb = UsbAutoConnector(cfg, fixed_port=usb_port, wake_confirmer=confirmer, sessions=sessions)
         tasks.append(asyncio.create_task(usb.run()))
         if ui_port > 0:
             ui = SetupHttpServer(cfg, usb, host="127.0.0.1", port=ui_port)

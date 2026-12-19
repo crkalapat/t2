@@ -905,9 +905,12 @@ class T2DeviceSession:
             await self._close_duplex("device_disconnected", enter_standby=False)
 
 
-async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = None) -> None:
+async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = None,
+                     shared_sessions: set | None = None) -> None:
+    """shared_sessions: the live T2 sessions, shared with the USB bridge so agent notifications
+    also reach a T2 plugged into this computer."""
     confirmer = wake_confirmer if wake_confirmer is not None else WakeConfirmer(cfg.wake, wake_word=cfg.name)
-    sessions: set[T2DeviceSession] = set()
+    sessions: set[T2DeviceSession] = shared_sessions if shared_sessions is not None else set()
 
     pending_notes: list[tuple[str, str, str]] = []   # Notifications that arrived with no T2 online
 
@@ -927,6 +930,12 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
         if live:
             await asyncio.gather(*(s.notify_agent(status, source, message) for s in live),
                                  return_exceptions=True)
+        elif msg.get("queue") is False:
+            # The sender tries another Core next (T2 may be on Wi-Fi there): don't hold a copy here
+            log.info("Agent notification from %s: no T2 here, not queued", source)
+            await ws.send(json.dumps({"ok": True, "delivered": 0, "queued": False}))
+            await ws.close()
+            return
         else:
             pending_notes.append((status, source, message))
             del pending_notes[:-10]

@@ -241,7 +241,9 @@ def _probe_t2_line_cmd(ser: serial.Serial, cmd: str, timeout_s: float = 2.0) -> 
 class UsbAutoConnector:
     """Watches USB ports, auto-discovers this PC's agent, and bridges T2 seamlessly."""
 
-    def __init__(self, cfg: CoreConfig, fixed_port: str = "", wake_confirmer: WakeConfirmer | None = None):
+    def __init__(self, cfg: CoreConfig, fixed_port: str = "", wake_confirmer: WakeConfirmer | None = None,
+                 sessions: set | None = None):
+        self.sessions = sessions if sessions is not None else set()   # shared with run_server
         self.cfg = cfg
         self.fixed_port = fixed_port
         self.wake_confirmer = wake_confirmer
@@ -342,11 +344,13 @@ class UsbAutoConnector:
             wake_confirmer=self.wake_confirmer,
         )
         self.active_session = session
+        self.sessions.add(session)
 
         try:
             await session.run()
         finally:
             self.active_session = None
+            self.sessions.discard(session)
             await transport.close()
             self.connected_port = ""
             log.info("T2 unplugged from %s (watching for reconnect...)", port)

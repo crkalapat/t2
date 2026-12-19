@@ -12,7 +12,9 @@ Send a test ping: `t2-notify-mcp --test "hello"`.
 
 Settings come from the environment, falling back to core/.env:
 
-    T2_NOTIFY_URL     Core's address (default ws://127.0.0.1:8795; wss:// for a remote Core)
+    T2_NOTIFY_URL     Core's address (default ws://127.0.0.1:8795; wss:// for a remote Core).
+                      Several, comma-separated, are tried in order until one has T2 connected,
+                      e.g. this laptop's Core (T2 on USB) and then the cloud Core (T2 on Wi-Fi).
     T2_NOTIFY_TOKEN   Core's bearer token (falls back to T2_CORE_TOKEN)
     T2_NOTIFY_SOURCE  Default name spoken for the agent, e.g. "Claude Code"
 
@@ -63,22 +65,40 @@ TOOL = {
 }
 
 
-def _settings() -> tuple[str, str, str]:
+def _settings() -> tuple[list[str], str, str]:
     _load_dotenv(Path(__file__).resolve().parent.parent / ".env")
-    url = os.environ.get("T2_NOTIFY_URL", "").strip() or "ws://127.0.0.1:8795"
+    raw = os.environ.get("T2_NOTIFY_URL", "").strip() or "ws://127.0.0.1:8795"
+    urls = [u.strip().rstrip("/") + "/notify" for u in raw.split(",") if u.strip()]
     token = (os.environ.get("T2_NOTIFY_TOKEN", "") or os.environ.get("T2_CORE_TOKEN", "")).strip()
     source = os.environ.get("T2_NOTIFY_SOURCE", "").strip() or "Your agent"
-    return url.rstrip("/") + "/notify", token, source
+    return urls, token, source
+
+
+def _send_one(url: str, headers: dict | None, note: dict, timeout: float) -> dict:
+    with connect(url, additional_headers=headers, open_timeout=timeout, close_timeout=3) as ws:
+        ws.send(json.dumps(note))
+        return json.loads(ws.recv(timeout=10))
 
 
 def send_notification(message: str, status: str = "done", source: str = "") -> dict:
-    url, token, default_source = _settings()
+    """Deliver to the first Core that has T2 connected. Only the last one queues the note if T2
+    is offline everywhere, so it never lights up twice."""
+    urls, token, default_source = _settings()
     headers = {"Authorization": f"Bearer {token}"} if token else None
     note = {"type": "notify", "status": status if status in ("done", "failed") else "done",
             "source": source.strip() or default_source, "message": message.strip()}
-    with connect(url, additional_headers=headers, open_timeout=10, close_timeout=3) as ws:
-        ws.send(json.dumps(note))
-        return json.loads(ws.recv(timeout=10))
+    last_error: Exception | None = None
+    for i, url in enumerate(urls):
+        final = i == len(urls) - 1
+        try:
+            # A Core that isn't running here fails fast; only the last one gets the full wait
+            reply = _send_one(url, headers, dict(note, queue=final), 10 if final else 3)
+        except Exception as e:  # noqa: BLE001 - try the next Core
+            last_error = e
+            continue
+        if reply.get("delivered") or final:
+            return reply
+    raise last_error or RuntimeError("No Core address configured")
 
 
 def _call_tool(args: dict) -> dict:

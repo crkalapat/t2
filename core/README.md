@@ -45,6 +45,10 @@ If T2 is offline, Core holds the note until it reconnects.
    T2_NOTIFY_TOKEN=...
    ```
 
+   To reach T2 whether it's plugged into this computer or on Wi-Fi, list both Cores, local
+   first: `T2_NOTIFY_URL=ws://127.0.0.1:8790,wss://your-core-host:8443`. The note goes to the
+   first one T2 is connected to.
+
 2. Print the MCP settings for this machine. The default `json` form works for Claude Desktop,
    Cursor, Gemini CLI and most other apps; `toml` is for Codex. They hold no secrets.
 
