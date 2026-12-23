@@ -81,6 +81,8 @@ static int cmd_status(int argc, char **argv)
     printf("\n=== T2 Status ===\n");
     printf("State:     %s (muted=%d, quiet=%d, night=%d)\n",
            t2_state_name(st.state), st.muted, st.quiet_mode, st.night_mode);
+    printf("Task:      %s (progress=%.2f)\n",
+           t2_task_state_name(st.task_state), st.task_progress);
     printf("Mode:      %s (live_active=%d, standby=%d)\n",
            cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
            st.live_active, st.live_standby);
@@ -249,13 +251,42 @@ static int cmd_leds(int argc, char **argv)
 static int cmd_wifi(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("Usage: wifi <ssid> [password] | wifi setup\n");
+        printf("Usage: wifi <ssid> [password] | wifi setup | wifi list | wifi forget <ssid>\n");
         return 0;
     }
     if (strcmp(argv[1], "setup") == 0) {
         t2_wifi_start_setup_portal();
         printf("SoftAP setup portal started (SSID: T2-Setup, http://192.168.4.1)\n");
         return 0;
+    }
+    if (strcmp(argv[1], "list") == 0) {
+        int n = t2_wifi_profile_count();
+        if (n == 0) {
+            printf("No saved Wi-Fi networks (max %d).\n", T2_WIFI_MAX_PROFILES);
+            return 0;
+        }
+        char active[64];
+        bool has_active = t2_wifi_current_ssid(active, sizeof(active));
+        printf("Saved Wi-Fi networks (%d/%d, most recent first):\n", n, T2_WIFI_MAX_PROFILES);
+        for (int i = 0; i < n; i++) {
+            char ssid[64];
+            if (!t2_wifi_profile_ssid(i, ssid, sizeof(ssid))) continue;
+            printf("  %d. %s%s\n", i + 1, ssid,
+                   (has_active && strcmp(active, ssid) == 0) ? " (current)" : "");
+        }
+        return 0;
+    }
+    if (strcmp(argv[1], "forget") == 0) {
+        if (argc < 3) {
+            printf("Usage: wifi forget <ssid>\n");
+            return 1;
+        }
+        if (t2_wifi_forget_profile(argv[2])) {
+            printf("Forgot Wi-Fi network '%s'. %d saved remaining.\n", argv[2], t2_wifi_profile_count());
+            return 0;
+        }
+        printf("No saved Wi-Fi network named '%s'.\n", argv[2]);
+        return 1;
     }
     t2_config_t cfg;
     t2_config_get(&cfg);
@@ -268,7 +299,8 @@ static int cmd_wifi(int argc, char **argv)
         cfg.wifi_pass[0] = '\0';
     }
     t2_config_set(&cfg);
-    printf("Saved Wi-Fi SSID '%s'. Connecting...\n", cfg.wifi_ssid);
+    printf("Saved Wi-Fi SSID '%s' (remembers up to %d networks). Connecting...\n",
+           cfg.wifi_ssid, T2_WIFI_MAX_PROFILES);
     t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
     return 0;
 }
@@ -381,8 +413,18 @@ static int cmd_t2cfg(int argc, char **argv)
         cJSON_AddStringToObject(root, "device", "t2");
         cJSON_AddStringToObject(root, "firmware", "0.1.0");
         cJSON_AddStringToObject(root, "name", cfg.device_name);
-        cJSON_AddStringToObject(root, "wifi_ssid", cfg.wifi_ssid);
+        char active_ssid[64] = {0};
+        t2_wifi_current_ssid(active_ssid, sizeof(active_ssid));
+        cJSON_AddStringToObject(root, "wifi_ssid", active_ssid);
         cJSON_AddBoolToObject(root, "wifi_connected", st.wifi_connected);
+        cJSON *wifi_list = cJSON_AddArrayToObject(root, "wifi_networks");
+        int wifi_count = t2_wifi_profile_count();
+        for (int i = 0; i < wifi_count; i++) {
+            char ssid[64];
+            if (t2_wifi_profile_ssid(i, ssid, sizeof(ssid))) {
+                cJSON_AddItemToArray(wifi_list, cJSON_CreateString(ssid));
+            }
+        }
         cJSON_AddStringToObject(root, "core_url", cfg.core_url);
         cJSON_AddBoolToObject(root, "core_connected", st.core_connected);
         cJSON_AddStringToObject(root, "transport", t2_usb_link_is_active() ? "usb" : "wifi");
@@ -429,7 +471,8 @@ static int cmd_t2cfg(int argc, char **argv)
 
         cJSON *root = cJSON_Parse(raw);
         if (!root) {
-            printf("@T2 {\"ok\":false,\"error\":\"invalid_json\"}\n");
+            /* The console strips bare double quotes: they must be sent as \" */
+            printf("@T2 {\"ok\":false,\"error\":\"invalid_json\",\"hint\":\"escape quotes: t2cfg set {\\\"volume\\\":50}\"}\n");
             return 1;
         }
         t2_config_t cfg;
@@ -463,9 +506,12 @@ static int cmd_t2cfg(int argc, char **argv)
             int vp = vol->valueint;
             if (vp < 0) vp = 0;
             if (vp > 100) vp = 100;
-            cfg.volume_pct = (uint8_t)vp;
-            t2_status_set_volume(cfg.volume_pct, true);
-            t2_audio_set_volume(cfg.volume_pct);
+            /* The status layer applies the USB-C power cap: play and save the capped value */
+            t2_status_set_volume((uint8_t)vp, true);
+            t2_status_t vst;
+            t2_status_get(&vst);
+            cfg.volume_pct = vst.volume_pct;
+            t2_audio_set_volume(vst.volume_pct);
         }
         cJSON_Delete(root);
         esp_err_t save_err = t2_config_set(&cfg);
@@ -533,7 +579,7 @@ esp_err_t t2_cli_init(void)
         { .command = "mode",   .help = "Set voice mode: duplex | classic",    .func = cmd_mode },
         { .command = "gain",   .help = "Tune ES7210 PGA: gain <mic|echo> <dB>", .func = cmd_gain },
         { .command = "timer",    .help = "Local timer: timer <secs> [label] | timer clear", .func = cmd_timer },
-        { .command = "t2cfg",    .help = "Machine JSON setup API: t2cfg <get|scan|set> [json]", .func = cmd_t2cfg },
+        { .command = "t2cfg",    .help = "Machine JSON setup API: t2cfg <get|scan|set> [json] (escape quotes: {\\\"volume\\\":50})", .func = cmd_t2cfg },
         { .command = "usb_link", .help = "Enter framed binary USB Franklin Link mode", .func = cmd_usb_link },
         { .command = "top",      .help = "CPU use per task: top [secs]",       .func = cmd_top },
         { .command = "reboot",   .help = "Restart ESP32-S3",                    .func = cmd_reboot },

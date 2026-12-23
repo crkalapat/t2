@@ -25,15 +25,18 @@ prefix are log output and can be ignored. A command line can be at most 1024 cha
 
 | Command | Reply |
 | --- | --- |
-| `t2cfg get` | Device state: `device`, `firmware`, `name`, `wifi_ssid`, `wifi_connected`, `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
+| `t2cfg get` | Device state: `device`, `firmware`, `name`, `wifi_ssid` (current/most recently used network), `wifi_connected`, `wifi_networks` (array of remembered SSIDs, up to 8), `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
 | `t2cfg scan` | Nearby 2.4 GHz networks: `{"networks":[{"ssid":"…","rssi":-54,"auth":true}, …]}` (up to 16, duplicates removed) |
 | `t2cfg set <json>` | `{"ok":true}`, or `{"ok":false,"error":"invalid_json"\|"nvs"}` |
 | `usb_link` | `{"usb_link":true}`, then switches to Mode B |
 
 `t2cfg set` accepts any of `wifi_ssid`, `wifi_pass`, `core_url`, `core_token`, `mode`
 (`duplex`/`classic`) and `volume` (0–100). Settings are saved to flash immediately.
-Giving `wifi_ssid` or `wifi_pass` reconnects Wi-Fi; changing `core_url` or `core_token`
-reconnects to Core.
+Giving `wifi_ssid` or `wifi_pass` adds/updates that network in the remembered Wi-Fi list
+(keeping up to 8; `wifi_ssid`/`wifi_pass` are also kept as the last-configured pair for older
+tools) and reconnects Wi-Fi; changing `core_url` or `core_token` reconnects to Core.
+At boot T2 tries the remembered networks in most-recently-used order, failing over after each
+unsuccessful association. The `wifi list` and `wifi forget <ssid>` console commands manage the list.
 
 A malformed command gets `{"error":"…"}`. The console also has human-only commands such
 as `status`, `leds`, `vol`, `tone` and `wifi setup`; run `help` for the list.
@@ -77,7 +80,17 @@ Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
   `read_held`, `wifi_scan_result`, `config_saved`
 - **Core to T2:** `state`, `live`, `task`, `audio_stop`, `wake_reject`, `sound`,
   `set_volume`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `stream_ctrl`,
-  `wifi_scan`, `config_update`
+  `record_ctrl`, `wifi_scan`, `config_update`, `strips`, `strip_state`, `strips_clear`
+
+`record_ctrl` (`{"recording": true, "seconds": 30}`) is accepted only in USB Link mode. While
+recording, T2 suppresses wake detection, barge-in, and VAD while continuing to stream clean
+16 kHz post-AEC audio; Core sends `{"recording": false}` when the clip is saved. It auto-closes
+if the USB link drops or the window expires.
+
+`strips` assigns agents to sides of the ring (`slots`: `{slot, r, g, b}` for slot 0=top,
+1=right, 2=bottom, 3=left; missing sides clear). `strip_state` sets one side's state
+(`working`, `done`, `failed`, `idle`) and `strips_clear` returns every side to idle. A `done`
+side glows green until cleared; the others keep the normal ring scene.
 
 `wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
 port is in Mode B. `config_update` takes the same fields as `t2cfg set` except `volume`

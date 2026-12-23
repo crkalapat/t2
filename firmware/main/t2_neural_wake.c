@@ -353,6 +353,9 @@ static bool mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
                 m->hop_counter = 0;
                 float score = infer_window(m);
                 m->last_score = score;
+#ifdef T2_OBSERVE_INFERENCE
+                T2_OBSERVE_INFERENCE(score);
+#endif
                 if (m->cooldown > 0) {
                     m->cooldown--;
                 } else if (score >= m->threshold) {

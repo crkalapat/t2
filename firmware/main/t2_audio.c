@@ -68,6 +68,7 @@ static SemaphoreHandle_t s_preroll_lock = NULL;
 
 /* Streaming & barge-in flags */
 static volatile bool s_streaming = false;
+static volatile bool s_recording = false;
 static volatile bool s_barge_in_voice = true;
 static volatile bool s_flush_requested = false;
 static volatile int s_flush_ms = 1200;
@@ -242,6 +243,7 @@ static void audio_fetch_task(void *arg)
 {
     (void)arg;
     bool prev_vad = false;
+    bool rec_state = false;
     int64_t barge_vad_start_us = 0;
     int64_t last_wake_us = 0;
 
@@ -274,13 +276,23 @@ static void audio_fetch_task(void *arg)
         t2_status_get(&st);
         t2_status_set_levels(st.muted ? 0.0f : norm_rms, st.spk_rms);
 
+        /* Flush preroll when streaming turns on, before this frame joins the buffer: step 4
+         * streams this frame, so flushing after the push would send it twice. Skip it if the
+         * uplink was switched off again (stop, mute) before this frame came round. */
+        if (s_flush_requested) {
+            s_flush_requested = false;
+            if (s_streaming && !st.muted) {
+                preroll_flush_to_callback(s_flush_ms);
+            }
+        }
+
         /* Always keep 1.5 s clean post-AEC preroll rolling */
         preroll_push(pcm, samples);
 
-        /* Flush preroll immediately when streaming transitions on */
-        if (s_flush_requested) {
-            s_flush_requested = false;
-            preroll_flush_to_callback(s_flush_ms);
+        const bool recording = s_recording;
+        if (recording != rec_state) {
+            rec_state = recording;
+            t2_wake_reset();
         }
 
         /* 1. Stage-1 Wake detection (ignored while hardware-muted, 800 ms debounce) */
@@ -290,7 +302,7 @@ static void audio_fetch_task(void *arg)
              * not "Franklin", so it must never start a turn. */
             ESP_LOGD(TAG, "WakeNet channel select (ignored as wake)");
         }
-        if (!st.muted && (now_us - last_wake_us > 800000)) {
+        if (!recording && !st.muted && (now_us - last_wake_us > 800000)) {
             t2_wake_result_t wr = t2_wake_feed(pcm, samples, res->vad_state == VAD_SPEECH, voice_playing);
             bool wake_hit = (wr != T2_WAKE_NONE);
 
@@ -319,7 +331,7 @@ static void audio_fetch_task(void *arg)
         }
 
         /* 2. Voice barge-in while speaking (post-AEC VAD = only fires on near-end user speech) */
-        if (voice_playing && s_barge_in_voice && !st.muted) {
+        if (!recording && voice_playing && s_barge_in_voice && !st.muted) {
             bool settled = (now_us - s_voice_started_us) > (BARGE_IN_SETTLE_MS * 1000LL);
             if (settled && res->vad_state == VAD_SPEECH) {
                 if (barge_vad_start_us == 0) {
@@ -341,7 +353,9 @@ static void audio_fetch_task(void *arg)
 
         /* 3. VAD edge events (for classic mode end-of-speech & live standby reopen) */
         bool cur_vad = (res->vad_state == VAD_SPEECH) && !st.muted;
-        if (cur_vad != prev_vad) {
+        if (recording) {
+            prev_vad = cur_vad;
+        } else if (cur_vad != prev_vad) {
             prev_vad = cur_vad;
             if (s_evt_cb) {
                 s_evt_cb(cur_vad ? T2_AUDIO_EVT_VAD_START : T2_AUDIO_EVT_VAD_END, s_cb_ctx);
@@ -626,6 +640,8 @@ void t2_audio_set_streaming(bool enable, bool flush_preroll, int preroll_ms)
     if (enable && flush_preroll && preroll_ms > 0) {
         s_flush_ms = preroll_ms;
         s_flush_requested = true;
+    } else if (!enable) {
+        s_flush_requested = false; /* a stop cancels a preroll flush that hasn't run yet */
     }
     s_streaming = enable;
 }
@@ -633,6 +649,11 @@ void t2_audio_set_streaming(bool enable, bool flush_preroll, int preroll_ms)
 bool t2_audio_is_streaming(void)
 {
     return s_streaming;
+}
+
+void t2_audio_set_recording(bool enable)
+{
+    s_recording = enable;
 }
 
 void t2_audio_set_barge_in_voice(bool enable)
@@ -694,6 +715,15 @@ void t2_audio_play_sound(t2_sound_id_t id)
     taskENTER_CRITICAL(&s_earcon_mux);
     s_earcon_ptr = clip->samples;
     s_earcon_len = clip->count;
+    s_earcon_pos = 0;
+    taskEXIT_CRITICAL(&s_earcon_mux);
+}
+
+void t2_audio_stop_sound(void)
+{
+    taskENTER_CRITICAL(&s_earcon_mux);
+    s_earcon_ptr = NULL;
+    s_earcon_len = 0;
     s_earcon_pos = 0;
     taskEXIT_CRITICAL(&s_earcon_mux);
 }

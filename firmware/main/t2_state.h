@@ -69,6 +69,7 @@ typedef struct {
     t2_device_state_t state;
     int64_t state_since_us;
     t2_task_state_t task_state;
+    int64_t task_since_us;      /* When task_state last changed (or failed re-fired) */
     float task_progress;        /* 0.0..1.0 */
     t2_tint_t tint;
     bool muted;                 /* Hardware mute latch sensed on GPIO40 */
@@ -116,6 +117,7 @@ void t2_status_set_night(bool night);
 void t2_status_set_levels(float mic_rms, float spk_rms);
 
 const char *t2_state_name(t2_device_state_t st);
+const char *t2_task_state_name(t2_task_state_t ts);
 
 #ifdef __cplusplus
 }

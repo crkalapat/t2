@@ -26,6 +26,14 @@ typedef struct {
 
 static t2_sound_clip_t s_clips[T2_SOUND_COUNT];
 
+/* Prerecorded 16 kHz mono PCM16 voice prompt, generated with Franklin's current Gemini voice
+ * (model gemini-3.8-flash-lite-tts, voice en-us-cruz):
+ *   "I can't connect to Wi-Fi. Check the Wi-Fi settings, or hold the volume up and volume down
+ *    buttons for three seconds to set it up."
+ * Kept in flash and copied into PSRAM beside the synthesized earcons at startup. */
+extern const uint8_t wifi_connect_error_pcm_start[] asm("_binary_wifi_connect_error_pcm_start");
+extern const uint8_t wifi_connect_error_pcm_end[]   asm("_binary_wifi_connect_error_pcm_end");
+
 static esp_err_t synth_seq(t2_sound_id_t id, const note_t *notes, size_t n_notes, float total_s)
 {
     const float sr = (float)T2_AUDIO_SAMPLE_RATE;
@@ -114,7 +122,21 @@ esp_err_t t2_sounds_init(void)
     ESP_ERROR_CHECK(synth_seq(T2_SOUND_ALARM,    n_alarm,    4, 1.1f));
     ESP_ERROR_CHECK(synth_seq(T2_SOUND_TIMER,    n_timer,    2, 0.9f));
 
-    ESP_LOGI(TAG, "Synthesized %d earcons in PSRAM", T2_SOUND_COUNT);
+    size_t voice_bytes = (size_t)(wifi_connect_error_pcm_end - wifi_connect_error_pcm_start);
+    size_t voice_samples = voice_bytes / sizeof(int16_t);
+    int16_t *voice = heap_caps_malloc(voice_samples * sizeof(int16_t),
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!voice) voice = malloc(voice_samples * sizeof(int16_t));
+    if (!voice) {
+        ESP_LOGE(TAG, "No memory for the prerecorded Wi-Fi error prompt");
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(voice, wifi_connect_error_pcm_start, voice_samples * sizeof(int16_t));
+    s_clips[T2_SOUND_WIFI_ERROR].samples = voice;
+    s_clips[T2_SOUND_WIFI_ERROR].count = voice_samples;
+
+    ESP_LOGI(TAG, "Synthesized %d earcons and loaded a %.1f s voice prompt in PSRAM",
+             T2_SOUND_COUNT, (double)voice_samples / (double)T2_AUDIO_SAMPLE_RATE);
     return ESP_OK;
 }
 

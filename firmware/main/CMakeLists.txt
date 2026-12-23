@@ -17,6 +17,7 @@ idf_component_register(
         "t2_usb_link.c"
         "t2_cli.c"
     INCLUDE_DIRS "."
+    EMBED_FILES "wifi_connect_error.pcm"
     REQUIRES
         driver
         esp_adc

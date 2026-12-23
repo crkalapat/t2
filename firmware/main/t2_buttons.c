@@ -69,6 +69,7 @@ static void buttons_task(void *arg)
     bool act_prev = false, vup_prev = false, vdn_prev = false;
     int64_t combo_since_us = 0;
     bool combo_fired = false;
+    bool vol_locked = false; /* after a Vol+ & Vol- chord: no volume steps until both are released */
 
     while (true) {
         int64_t now = esp_timer_get_time();
@@ -108,6 +109,7 @@ static void buttons_task(void *arg)
 
         /* 3. Volume Up (SW3, top-left) + Volume Down (SW4, bottom-left) + 3 s combo */
         if (vup.stable && vdn.stable) {
+            vol_locked = true;
             if (combo_since_us == 0) {
                 combo_since_us = now;
                 combo_fired = false;
@@ -116,6 +118,12 @@ static void buttons_task(void *arg)
                 ESP_LOGI(TAG, "Vol+ & Vol- 3 s combo -> Wi-Fi setup");
                 if (s_cb) s_cb(T2_BTN_EVT_WIFI_SETUP_COMBO, s_hw_muted, s_ctx);
             }
+        } else if (vol_locked) {
+            /* Letting go of one button of the chord must not start the other one's auto-repeat
+             * (its press time is from before the hold) */
+            combo_since_us = 0;
+            combo_fired = false;
+            if (!vup.stable && !vdn.stable) vol_locked = false;
         } else {
             combo_since_us = 0;
             combo_fired = false;

@@ -22,6 +22,7 @@ typedef enum {
     T2_SOUND_MUTE_OFF,      /* C5 -> G5 mic unmuted */
     T2_SOUND_ALARM,         /* 4-pulse A5 alarm burst */
     T2_SOUND_TIMER,         /* D6 -> G6 gentle timer chime */
+    T2_SOUND_WIFI_ERROR,    /* Prerecorded Franklin voice: cannot connect to Wi-Fi */
     T2_SOUND_COUNT,
 } t2_sound_id_t;
 

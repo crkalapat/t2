@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -31,6 +32,20 @@ void t2_leds_set_brightness(float user_brightness);
 typedef enum { T2_LIGHT_GLOW = 0, T2_LIGHT_NIGHT = 1, T2_LIGHT_OFF = 2 } t2_light_mode_t;
 void t2_leds_set_light_mode(t2_light_mode_t mode, float fade_s);
 t2_light_mode_t t2_leds_get_light_mode(void);
+
+/* Agent light strips: each side of the ring (slot 0=top, 1=right, 2=bottom, 3=left) can belong
+ * to one agent. An assigned side shows a faint agent-color marker when idle, pulses its color
+ * while the agent works, and glows green (or red on failure) when it finishes, until cleared. */
+typedef enum {
+    T2_STRIP_IDLE = 0,
+    T2_STRIP_WORKING = 1,
+    T2_STRIP_DONE = 2,
+    T2_STRIP_FAILED = 3,
+} t2_strip_state_t;
+/* Assign or clear one side and its agent color (0-255 channels). */
+void t2_leds_set_strip(int slot, bool assigned, uint8_t r, uint8_t g, uint8_t b);
+void t2_leds_set_strip_state(int slot, t2_strip_state_t state);
+void t2_leds_clear_strip_states(void);
 /* Idle glow, as 0-255 LED channel values; fractions dither across the ring. Not saved. */
 void t2_leds_set_glow(float r, float g, float b);
 void t2_leds_get_glow(float out[3]);

@@ -139,18 +139,31 @@ bool t2_timers_add(const char *label, int duration_s, bool is_alarm)
 int t2_timers_cancel(const char *label_or_null)
 {
     int removed = 0;
+    bool removed_ringing = false;
+    bool still_ringing = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < MAX_TIMERS; i++) {
         if (!s_slots[i].active) continue;
-        if (!label_or_null || !label_or_null[0] || strcasecmp(s_slots[i].label, label_or_null) == 0) {
+        /* Labels are stored truncated, so compare only as far as the stored copy goes */
+        if (!label_or_null || !label_or_null[0] ||
+            strncasecmp(s_slots[i].label, label_or_null, sizeof(s_slots[i].label) - 1) == 0) {
+            if (s_slots[i].ringing) removed_ringing = true;
             s_slots[i].active = false;
             s_slots[i].ringing = false;
             removed++;
+        } else if (s_slots[i].ringing) {
+            still_ringing = true;
         }
     }
     xSemaphoreGive(s_lock);
     if (removed > 0) {
         t2_status_set_timer(-1.0f, 0.0f, false, false);
+        /* Cancelling the one that was ringing must leave the alarm scene, like a dismiss does */
+        if (removed_ringing && !still_ringing) {
+            t2_status_t st;
+            t2_status_get(&st);
+            if (st.state == T2_STATE_ALARM) t2_status_set_state(T2_STATE_IDLE);
+        }
         t2_leds_notify_change();
     }
     return removed;

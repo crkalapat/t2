@@ -12,7 +12,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/message_buffer.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #define USB_SYNC_0          0xA5
 #define USB_SYNC_1          0x5A
@@ -25,8 +27,17 @@
 #define USB_TX_PIECE        128     /* bytes per write; must stay under the driver's TX ring */
 #define USB_HEARTBEAT_TO_US 4500000LL   /* 4.5 s without host frame -> exit back to CLI + Wi-Fi */
 
+#define USB_AUDIO_FRAME     1024
+/* Outgoing frames go through a queue and a sender task, as on the Wi-Fi link: PCM comes from the
+ * real-time audio task, which must never wait on a slow or stalled host (30 ms per USB write). */
+#define USB_TX_QUEUE_BYTES  (96 * 1024)     /* ~3 s of 16 kHz PCM, in PSRAM */
+
 static t2_link_callbacks_t s_cbs = {0};
-static SemaphoreHandle_t s_tx_lock = NULL;
+static SemaphoreHandle_t s_tx_lock = NULL;          /* one frame on the wire at a time */
+static SemaphoreHandle_t s_txq_write_lock = NULL;   /* message buffers allow one writer at a time */
+static MessageBufferHandle_t s_txq = NULL;
+static uint8_t *s_txq_scratch = NULL;               /* writer side: [type][payload] */
+static uint8_t *s_txq_item = NULL;                  /* sender side */
 static volatile bool s_active = false;
 
 static uint8_t crc8_smbus(uint8_t init, const uint8_t *data, size_t len)
@@ -59,7 +70,9 @@ static esp_err_t send_frame(uint8_t type, const uint8_t *payload, uint16_t len)
 
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
     int w = usb_serial_jtag_write_bytes(hdr, sizeof(hdr), pdMS_TO_TICKS(30));
-    if (w == (int)sizeof(hdr) && len > 0 && payload) {
+    if (w != (int)sizeof(hdr)) {
+        w = -1; /* a partial header must not be followed by payload or CRC bytes */
+    } else if (len > 0 && payload) {
         size_t off = 0;
         while (off < len) {
             /* The console's USB-Serial/JTAG driver has a 256-byte TX ring, and a write larger than
@@ -82,11 +95,43 @@ static esp_err_t send_frame(uint8_t type, const uint8_t *payload, uint16_t len)
     return (w >= 0) ? ESP_OK : ESP_FAIL;
 }
 
+static void usb_tx_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        size_t n = xMessageBufferReceive(s_txq, s_txq_item, USB_MAX_PAYLOAD + 1, portMAX_DELAY);
+        if (n < 1 || !s_active) continue; /* frames queued for a session that has ended are stale */
+        send_frame(s_txq_item[0], s_txq_item + 1, (uint16_t)(n - 1));
+    }
+}
+
+static esp_err_t enqueue_frame(uint8_t type, const uint8_t *payload, size_t len)
+{
+    if (!s_active || !s_txq) return ESP_ERR_INVALID_STATE;
+    if (len > USB_MAX_PAYLOAD) return ESP_ERR_INVALID_SIZE;
+    xSemaphoreTake(s_txq_write_lock, portMAX_DELAY);
+    s_txq_scratch[0] = type;
+    if (len) memcpy(s_txq_scratch + 1, payload, len);
+    size_t put = xMessageBufferSend(s_txq, s_txq_scratch, len + 1, 0);
+    xSemaphoreGive(s_txq_write_lock);
+    return put ? ESP_OK : ESP_FAIL; /* full: drop rather than block the caller */
+}
+
 esp_err_t t2_usb_link_init(const t2_link_callbacks_t *cbs)
 {
     if (!s_tx_lock) {
         s_tx_lock = xSemaphoreCreateMutex();
-        if (!s_tx_lock) return ESP_ERR_NO_MEM;
+        s_txq_write_lock = xSemaphoreCreateMutex();
+        s_txq_scratch = heap_caps_malloc(USB_MAX_PAYLOAD + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_txq_item = heap_caps_malloc(USB_MAX_PAYLOAD + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_txq = xMessageBufferCreateWithCaps(USB_TX_QUEUE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_tx_lock || !s_txq_write_lock || !s_txq_scratch || !s_txq_item || !s_txq) return ESP_ERR_NO_MEM;
+        /* Stack in PSRAM: the sender only writes to USB-Serial/JTAG, never flash */
+        if (xTaskCreatePinnedToCoreWithCaps(usb_tx_task, "t2_usb_tx", 3072, NULL, 5, NULL, 0,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS &&
+            xTaskCreatePinnedToCore(usb_tx_task, "t2_usb_tx", 3072, NULL, 5, NULL, 0) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
     }
     if (cbs) s_cbs = *cbs;
     return ESP_OK;
@@ -101,8 +146,9 @@ esp_err_t t2_usb_link_send_json(const char *json)
 {
     if (!s_active || !json) return ESP_ERR_INVALID_STATE;
     size_t len = strlen(json);
-    if (len > USB_MAX_PAYLOAD) len = USB_MAX_PAYLOAD;
-    return send_frame(USB_TYPE_JSON, (const uint8_t *)json, (uint16_t)len);
+    if (len > USB_MAX_PAYLOAD) return ESP_ERR_INVALID_SIZE; /* truncating would send broken JSON */
+    /* Queued, not written: it must stay in order with the PCM around it (wake -> preroll -> stop) */
+    return enqueue_frame(USB_TYPE_JSON, (const uint8_t *)json, len);
 }
 
 esp_err_t t2_usb_link_send_pcm(const int16_t *pcm16, size_t samples)
@@ -111,8 +157,8 @@ esp_err_t t2_usb_link_send_pcm(const int16_t *pcm16, size_t samples)
     size_t bytes = samples * sizeof(int16_t);
     const uint8_t *p = (const uint8_t *)pcm16;
     while (bytes > 0) {
-        uint16_t chunk = (bytes > 1024) ? 1024 : (uint16_t)bytes;
-        esp_err_t err = send_frame(USB_TYPE_AUDIO, p, chunk);
+        size_t chunk = (bytes > USB_AUDIO_FRAME) ? USB_AUDIO_FRAME : bytes;
+        esp_err_t err = enqueue_frame(USB_TYPE_AUDIO, p, chunk);
         if (err != ESP_OK) return err;
         p += chunk;
         bytes -= chunk;

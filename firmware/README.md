@@ -41,6 +41,8 @@ Connect via USB-C (`idf.py monitor`) and type `help` or run:
 | `gain echo 3.0` | Tune ES7210 echo-ref or mic PGA gain (`gain mic 24.0`) |
 | `vol 50` | Test volume scaling & left-edge vertical LED bar |
 | `leds wake` | Preview LED states (`idle`, `wake`, `listen`, `think`, `work`, `speak`, `error`, `alarm`, `setup`) |
-| `wifi <ssid> <pass>` | Save Wi-Fi & connect (or `wifi setup` / hold Vol+ & Vol− 3 s for `T2-Setup` web portal) |
+| `wifi <ssid> <pass>` | Add/update a Wi-Fi network (up to 8 remembered) and connect (or `wifi setup` / hold Vol+ & Vol− 3 s for `T2-Setup` web portal) |
+| `wifi list` | List remembered Wi-Fi networks, most recent first |
+| `wifi forget <ssid>` | Remove one remembered Wi-Fi network |
 | `server ws://<host>:8790/ws [token]` | Point T2 at Franklin Core |
 | `mode duplex\|classic` | Switch between full-duplex realtime and classic turn-based mode |

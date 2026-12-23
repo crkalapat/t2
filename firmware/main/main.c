@@ -214,6 +214,30 @@ static void apply_volume_step(int delta_pct)
 #define QUIET_WAKE_TIMEOUT_US   3000000LL
 static int64_t s_quiet_wake_us = 0;
 
+/* Laptop recording mode: Core captures a clean 30 s clip over USB Link. Detect the wake word
+ * silently (no chime / LEDs / uplink flush) while recording, and auto-close if Core disappears. */
+static bool s_recording = false;
+static int64_t s_recording_until_us = 0;
+
+static void set_recording_mode(bool on, int seconds)
+{
+    if (on && !t2_usb_link_is_active()) {
+        ESP_LOGW(TAG, "Refusing recording: no USB Link to laptop");
+        t2_audio_play_sound(T2_SOUND_ERROR);
+        return;
+    }
+    s_recording = on;
+    if (on) {
+        if (seconds < 1) seconds = 1;
+        if (seconds > 60) seconds = 60;
+        s_recording_until_us = esp_timer_get_time() + (int64_t)(seconds + 3) * 1000000LL;
+    } else {
+        s_recording_until_us = 0;
+    }
+    t2_audio_set_recording(on);
+    ESP_LOGI(TAG, "Recording mode %s", on ? "on" : "off");
+}
+
 static void start_quiet_turn(void)
 {
     t2_status_t st;
@@ -226,13 +250,38 @@ static void start_quiet_turn(void)
     t2_audio_set_streaming(true, true, preroll_ms);
 }
 
+/* Stop a quiet wake's uplink: Core rejected it, never answered, or the turn was cancelled.
+ * A live session keeps its own uplink. */
+static void end_quiet_turn(void)
+{
+    s_quiet_wake_us = 0;
+    t2_status_t st;
+    t2_status_get(&st);
+    t2_audio_set_streaming(st.live_active, false, 0);
+}
+
+/* The mic must never keep streaming in the dark: if Core has not answered a quiet wake in
+ * time (dropped message, Stage-2 crash), close the uplink locally. */
+static void expire_quiet_turn(void)
+{
+    if (s_quiet_wake_us == 0) return;
+    if ((esp_timer_get_time() - s_quiet_wake_us) < QUIET_WAKE_TIMEOUT_US) return;
+    ESP_LOGW(TAG, "Core never answered a quiet wake; closing the uplink");
+    end_quiet_turn();
+}
+
 /* Core confirmed a quiet wake: now show it like any other */
 static void confirm_quiet_turn(void)
 {
     if (s_quiet_wake_us == 0) return;
     bool fresh = (esp_timer_get_time() - s_quiet_wake_us) < QUIET_WAKE_TIMEOUT_US;
+    t2_status_t st;
+    t2_status_get(&st);
+    if (!fresh || st.muted) {
+        end_quiet_turn();
+        return;
+    }
     s_quiet_wake_us = 0;
-    if (!fresh) return;
     t2_config_t cfg;
     t2_config_get(&cfg);
     t2_leds_trigger_wake_instant();
@@ -241,6 +290,59 @@ static void confirm_quiet_turn(void)
     if (cfg.wake_chime && !t2_audio_is_playing()) {
         t2_audio_play_sound(T2_SOUND_WAKE);
     }
+}
+
+/* Wi-Fi failures are spoken with a prerecorded prompt in Franklin's voice. Wait through a few
+ * reconnect attempts before announcing, and announce once per outage; trying to talk to T2
+ * while it is offline announces it again. */
+#define WIFI_DOWN_ANNOUNCE_US   10000000LL
+static int64_t s_wifi_down_since_us = 0;
+static bool s_wifi_error_announced = false;
+static int64_t s_wifi_voice_until_us = 0;
+
+static void announce_wifi_error(void)
+{
+    const t2_sound_clip_t *clip = t2_sounds_get(T2_SOUND_WIFI_ERROR);
+    if (!clip || !clip->samples || clip->count == 0) {
+        t2_audio_play_sound(T2_SOUND_ERROR);
+        return;
+    }
+    if (t2_audio_is_playing()) {
+        t2_audio_playback_stop(true);
+    }
+    t2_audio_play_sound(T2_SOUND_WIFI_ERROR);
+    s_wifi_voice_until_us = esp_timer_get_time() +
+                            (int64_t)((double)clip->count * 1000000.0 / T2_AUDIO_SAMPLE_RATE);
+    /* Restart the error flash on every attempt, then speak the reason */
+    t2_status_set_state(T2_STATE_IDLE);
+    t2_status_set_state(T2_STATE_ERROR);
+    t2_leds_notify_change();
+    ESP_LOGW(TAG, "Wi-Fi unavailable: playing spoken error prompt");
+}
+
+static void check_wifi_failure_announcement(void)
+{
+    int64_t now = esp_timer_get_time();
+    t2_status_t st;
+    t2_status_get(&st);
+    if (st.wifi_connected) {
+        s_wifi_down_since_us = 0;
+        s_wifi_error_announced = false;
+        return;
+    }
+    if (t2_wifi_is_setup_active() || t2_usb_link_is_active()) {
+        s_wifi_down_since_us = 0;   /* setup portal or USB Link is a working alternative */
+        s_wifi_error_announced = false;
+        return;
+    }
+    if (s_wifi_down_since_us == 0) {
+        s_wifi_down_since_us = now;
+        return;
+    }
+    if (s_wifi_error_announced || (now - s_wifi_down_since_us) < WIFI_DOWN_ANNOUNCE_US) return;
+    if ((st.state != T2_STATE_IDLE && st.state != T2_STATE_ERROR) || t2_timers_is_ringing()) return;
+    s_wifi_error_announced = true;
+    announce_wifi_error();
 }
 
 static void start_turn(const char *source, bool follow_up)
@@ -256,9 +358,21 @@ static void start_turn(const char *source, bool follow_up)
     }
 
     bool is_barge = t2_audio_is_playing() || (st.state == T2_STATE_SPEAKING);
+    s_quiet_wake_us = 0; /* a real turn supersedes a pending quiet one: don't let it expire this uplink */
 
-    if (!t2_link_is_connected() && strcmp(source, "voice") == 0) {
-        ESP_LOGW(TAG, "Voice wake while Core is disconnected (ignored)");
+    if (!t2_link_is_connected()) {
+        if (!t2_wifi_is_connected()) {
+            /* No Wi-Fi: say why instead of only flashing red */
+            announce_wifi_error();
+        } else if (strcmp(source, "voice") != 0) {
+            /* Wi-Fi is up but Core is unreachable: button attempts still show the error */
+            t2_leds_trigger_wake_instant();
+            t2_audio_play_sound(T2_SOUND_ERROR);
+            t2_status_set_state(T2_STATE_ERROR);
+            t2_leds_notify_change();
+        } else {
+            ESP_LOGW(TAG, "Voice wake while Core is disconnected (ignored)");
+        }
         return;
     }
 
@@ -277,19 +391,41 @@ static void start_turn(const char *source, bool follow_up)
         t2_audio_play_sound(T2_SOUND_WAKE);
     }
 
-    if (!t2_link_is_connected()) {
-        ESP_LOGW(TAG, "Wake triggered while Core is disconnected");
-        t2_audio_play_sound(T2_SOUND_ERROR);
-        t2_status_set_state(T2_STATE_ERROR);
-        t2_leds_notify_change();
-        return;
-    }
-
     /* Flush preroll: 1.4 s for voice wake (gives Core Stage-2 full context of "Franklin"),
      * 600 ms for barge-in/follow-up */
     int preroll_ms = (strcmp(source, "button") == 0) ? 0 : (is_barge ? 700 : (follow_up ? 400 : 1400));
     t2_link_send_wake(source, follow_up, is_barge, preroll_ms);
     t2_audio_set_streaming(true, preroll_ms > 0, preroll_ms);
+}
+
+/* A scan blocks for 2-4 s: run it on its own task so buttons and Core messages keep flowing.
+ * Internal-RAM stack: the Wi-Fi driver may write its NVS config. */
+static volatile bool s_scan_running = false;
+
+static void wifi_scan_task(void *arg)
+{
+    (void)arg;
+    char *buf = malloc(1536);
+    char *resp = malloc(1600);
+    if (buf && resp) {
+        t2_wifi_scan_json(buf, 1536);
+        snprintf(resp, 1600, "{\"type\":\"wifi_scan_result\",\"data\":%s}", buf);
+        t2_link_send_json(resp);
+    }
+    free(resp);
+    free(buf);
+    s_scan_running = false;
+    vTaskDelete(NULL);
+}
+
+static void start_wifi_scan(void)
+{
+    if (s_scan_running) return; /* the running scan's result answers this request too */
+    s_scan_running = true;
+    if (xTaskCreatePinnedToCore(wifi_scan_task, "t2_wifi_scan", 5120, NULL, 4, NULL, 0) != pdPASS) {
+        s_scan_running = false;
+        ESP_LOGW(TAG, "Could not start Wi-Fi scan task");
+    }
 }
 
 static void handle_core_json(const char *json_str)
@@ -327,7 +463,7 @@ static void handle_core_json(const char *json_str)
     } else if (strcmp(type, "wake_accept") == 0) {
         confirm_quiet_turn();
     } else if (strcmp(type, "wake_reject") == 0) {
-        s_quiet_wake_us = 0;
+        s_quiet_wake_us = 0; /* streaming is reset just below */
         /* Stage-2 rejected false Stage-1 wake: restore ducked volume cleanly */
         ESP_LOGI(TAG, "Core rejected Stage-1 wake (false trigger)");
         t2_status_t st;
@@ -344,6 +480,42 @@ static void handle_core_json(const char *json_str)
         float prog = cJSON_IsNumber(p) ? (float)p->valuedouble : 0.0f;
         t2_status_set_task(ts, prog);
         t2_leds_notify_change();
+    } else if (strcmp(type, "strips") == 0) {
+        /* Agent light-strip ownership: slots[] lists {slot, r, g, b}; missing sides are cleared. */
+        bool seen[4] = { false, false, false, false };
+        cJSON *slots = cJSON_GetObjectItem(root, "slots");
+        if (cJSON_IsArray(slots)) {
+            cJSON *item;
+            cJSON_ArrayForEach(item, slots) {
+                cJSON *s = cJSON_GetObjectItem(item, "slot");
+                cJSON *r = cJSON_GetObjectItem(item, "r");
+                cJSON *g = cJSON_GetObjectItem(item, "g");
+                cJSON *b = cJSON_GetObjectItem(item, "b");
+                if (!cJSON_IsNumber(s) || !cJSON_IsNumber(r) || !cJSON_IsNumber(g) || !cJSON_IsNumber(b)) continue;
+                int slot = s->valueint;
+                if (slot < 0 || slot > 3 || seen[slot]) continue;
+                t2_leds_set_strip(slot, true,
+                                  (uint8_t)(r->valueint < 0 ? 0 : (r->valueint > 255 ? 255 : r->valueint)),
+                                  (uint8_t)(g->valueint < 0 ? 0 : (g->valueint > 255 ? 255 : g->valueint)),
+                                  (uint8_t)(b->valueint < 0 ? 0 : (b->valueint > 255 ? 255 : b->valueint)));
+                seen[slot] = true;
+            }
+        }
+        for (int slot = 0; slot < 4; slot++) {
+            if (!seen[slot]) t2_leds_set_strip(slot, false, 0, 0, 0);
+        }
+    } else if (strcmp(type, "strip_state") == 0) {
+        cJSON *slot = cJSON_GetObjectItem(root, "slot");
+        const char *state = cJSON_GetStringValue(cJSON_GetObjectItem(root, "state"));
+        if (cJSON_IsNumber(slot) && state) {
+            t2_strip_state_t st = T2_STRIP_IDLE;
+            if (strcmp(state, "working") == 0) st = T2_STRIP_WORKING;
+            else if (strcmp(state, "done") == 0) st = T2_STRIP_DONE;
+            else if (strcmp(state, "failed") == 0) st = T2_STRIP_FAILED;
+            t2_leds_set_strip_state(slot->valueint, st);
+        }
+    } else if (strcmp(type, "strips_clear") == 0) {
+        t2_leds_clear_strip_states();
     } else if (strcmp(type, "sound") == 0) {
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(root, "id"));
         if (id) {
@@ -411,18 +583,13 @@ static void handle_core_json(const char *json_str)
     } else if (strcmp(type, "timer_cancel") == 0) {
         const char *lbl = cJSON_GetStringValue(cJSON_GetObjectItem(root, "label"));
         t2_timers_cancel(lbl);
+    } else if (strcmp(type, "record_ctrl") == 0) {
+        bool on = cJSON_IsTrue(cJSON_GetObjectItem(root, "recording"));
+        cJSON *sec = cJSON_GetObjectItem(root, "seconds");
+        int seconds = (cJSON_IsNumber(sec) && sec->valuedouble > 0) ? (int)(sec->valuedouble + 0.5) : 30;
+        set_recording_mode(on, seconds);
     } else if (strcmp(type, "wifi_scan") == 0) {
-        char *buf = malloc(1536);
-        if (buf) {
-            t2_wifi_scan_json(buf, 1536);
-            char *resp = malloc(1600);
-            if (resp) {
-                snprintf(resp, 1600, "{\"type\":\"wifi_scan_result\",\"data\":%s}", buf);
-                t2_link_send_json(resp);
-                free(resp);
-            }
-            free(buf);
-        }
+        start_wifi_scan();
     } else if (strcmp(type, "config_update") == 0) {
         t2_config_t cfg;
         t2_config_get(&cfg);
@@ -470,7 +637,15 @@ static void conductor_task(void *arg)
     (void)arg;
     app_ev_t ev;
 
-    while (xQueueReceive(s_ev_q, &ev, portMAX_DELAY) == pdTRUE) {
+    while (true) {
+        bool got = xQueueReceive(s_ev_q, &ev, pdMS_TO_TICKS(250)) == pdTRUE;
+        expire_quiet_turn();
+        check_wifi_failure_announcement();
+        if (s_recording && esp_timer_get_time() >= s_recording_until_us) {
+            set_recording_mode(false, 0);
+            ESP_LOGW(TAG, "Recording window expired; wake detection restored");
+        }
+        if (!got) continue;
         t2_status_t st;
         t2_status_get(&st);
 
@@ -523,6 +698,7 @@ static void conductor_task(void *arg)
                     /* Quiet mode: tap Action to read out waiting agent result */
                     t2_link_send_read_held();
                 } else if (st.state == T2_STATE_LISTENING) {
+                    s_quiet_wake_us = 0;
                     t2_audio_set_streaming(false, false, 0);
                     t2_link_send_stop(false);
                     t2_status_set_state(T2_STATE_IDLE);
@@ -536,6 +712,7 @@ static void conductor_task(void *arg)
                 ESP_LOGI(TAG, "Action hold -> cancel everything & reset conversation");
                 t2_timers_dismiss_ringing();
                 t2_audio_playback_stop(true);
+                s_quiet_wake_us = 0;
                 t2_audio_set_streaming(false, false, 0);
                 t2_link_send_stop(true);
                 t2_status_set_live(false, false);
@@ -563,9 +740,7 @@ static void conductor_task(void *arg)
             case EV_BTN_WIFI_SETUP:
                 if (t2_wifi_is_setup_active()) {
                     t2_wifi_stop_setup_portal();
-                    t2_config_t cfg;
-                    t2_config_get(&cfg);
-                    if (cfg.wifi_ssid[0]) t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
+                    t2_wifi_connect_saved();
                 } else {
                     t2_wifi_start_setup_portal();
                 }
@@ -574,6 +749,7 @@ static void conductor_task(void *arg)
             case EV_BTN_MUTE_CHANGED:
                 t2_status_set_muted(ev.flag);
                 if (ev.flag) {
+                    s_quiet_wake_us = 0;
                     t2_audio_set_streaming(false, false, 0);
                     if (st.state == T2_STATE_LISTENING) {
                         t2_status_set_state(T2_STATE_IDLE); /* idle scene shows the red mute ring */
@@ -588,6 +764,14 @@ static void conductor_task(void *arg)
 
             case EV_WIFI_CHANGED: {
                 t2_status_set_network(ev.flag, t2_link_is_connected());
+                if (ev.flag) {
+                    s_wifi_down_since_us = 0;
+                    s_wifi_error_announced = false;
+                    if (s_wifi_voice_until_us > esp_timer_get_time()) {
+                        t2_audio_stop_sound();   /* reconnected while the prompt was playing */
+                        s_wifi_voice_until_us = 0;
+                    }
+                }
                 t2_leds_notify_change();
                 if (ev.flag && !s_link_started) {
                     t2_config_t cfg;
@@ -611,8 +795,13 @@ static void conductor_task(void *arg)
                 bool core_up = t2_link_is_connected();
                 t2_status_set_network(t2_wifi_is_connected(), core_up);
                 if (!core_up) {
+                    s_quiet_wake_us = 0;
                     t2_audio_set_streaming(false, false, 0);
                     t2_status_set_live(false, false);
+                }
+                if (s_recording && !t2_usb_link_is_active()) {
+                    set_recording_mode(false, 0);
+                    ESP_LOGW(TAG, "USB Link lost; recording stopped");
                 }
                 /* No sound on link changes: a sleeping Mac reattaches USB Link every few minutes */
                 t2_leds_notify_change();
@@ -690,10 +879,10 @@ void app_main(void)
     /* 9. Interactive USB-Serial/JTAG bring-up console + `t2cfg` / `usb_link` */
     t2_cli_init();
 
-    /* 10. Wi-Fi STA (or stay ready for USB / SoftAP setup if no SSID yet) */
+    /* 10. Wi-Fi STA (or stay ready for USB / SoftAP setup if no networks yet) */
     ESP_ERROR_CHECK(t2_wifi_init(on_wifi_changed, NULL));
-    if (cfg.wifi_ssid[0]) {
-        t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
+    if (t2_wifi_connect_saved() != ESP_OK) {
+        ESP_LOGW(TAG, "No saved Wi-Fi networks yet — set one over USB or hold Vol+ & Vol- 3s");
     }
 
     /* Transition smoothly from boot rainbow to IDLE */

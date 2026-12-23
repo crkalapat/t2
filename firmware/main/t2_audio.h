@@ -41,6 +41,7 @@ esp_err_t t2_audio_init(t2_audio_event_cb_t evt_cb, t2_audio_pcm_cb_t pcm_cb, vo
 /* Stream control (when enabled, clean post-AEC 16 kHz PCM frames are delivered to pcm_cb) */
 void t2_audio_set_streaming(bool enable, bool flush_preroll, int preroll_ms);
 bool t2_audio_is_streaming(void);
+void t2_audio_set_recording(bool enable);
 void t2_audio_set_barge_in_voice(bool enable);
 
 /* Playback API (16 kHz mono PCM16, low-latency ring buffer + DSP + pop-free amp gating) */
@@ -52,6 +53,7 @@ void t2_audio_set_volume(uint8_t vol_pct);
 
 /* Earcons & bring-up test tone */
 void t2_audio_play_sound(t2_sound_id_t id);
+void t2_audio_stop_sound(void);
 void t2_audio_play_test_tone(float freq_hz, int duration_ms, float amplitude);
 
 /* Diagnostics (for `cli mic` / echo-ref calibration) */

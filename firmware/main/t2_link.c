@@ -111,8 +111,10 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
                 if (d->payload_offset == 0) s_pcm_has_carry = false; /* new frame starts aligned */
                 deliver_pcm_bytes((const uint8_t *)d->data_ptr, (size_t)d->data_len);
             } else if (d->op_code == 0x01 || d->op_code == 0x00) {
-                /* Text JSON frame (reassemble if fragmented) */
-                if (d->payload_offset == 0) s_txt_len = 0;
+                /* Text JSON message. A big frame arrives in pieces (payload_offset), and a
+                 * fragmented message as a 0x01 frame plus 0x00 continuations: only a new 0x01
+                 * frame starts a new message, and only the FIN frame's last piece ends it. */
+                if (d->op_code == 0x01 && d->payload_offset == 0) s_txt_len = 0;
                 size_t copy = (size_t)d->data_len;
                 if (s_txt_len + copy >= sizeof(s_txt_buf)) {
                     copy = sizeof(s_txt_buf) - 1 - s_txt_len;
@@ -122,7 +124,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
                     s_txt_len += copy;
                     s_txt_buf[s_txt_len] = '\0';
                 }
-                if (d->payload_offset + d->data_len >= d->payload_len && s_txt_len > 0) {
+                if (d->fin && d->payload_offset + d->data_len >= d->payload_len && s_txt_len > 0) {
                     if (s_cbs.on_json) s_cbs.on_json(s_txt_buf, s_txt_len, s_cbs.ctx);
                     s_txt_len = 0;
                 }

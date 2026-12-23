@@ -13,13 +13,16 @@
 #include <string.h>
 #include "cJSON.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_sntp.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs.h"
 
 static const char *TAG = "t2_wifi";
 
@@ -33,6 +36,37 @@ static int s_retry_count = 0;
 static httpd_handle_t s_httpd = NULL;
 static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
+static volatile uint32_t s_portal_gen = 0;   /* bumps on every portal start, for its watchdog */
+
+/* Remembered Wi-Fi networks. The list lives in PSRAM and is persisted as one NVS blob in the
+ * existing config namespace, so it doesn't grow t2_config_t (which is copied onto several task
+ * stacks) or the tight internal heap. New/edited SSIDs go to the front; after a few seconds on one
+ * network, the next connection attempt moves on to the next remembered network. */
+#define WIFI_NVS_NS                 "t2_cfg"
+#define WIFI_NVS_KEY                "wifi_store"
+#define T2_WIFI_STORE_VERSION       1u
+#define T2_WIFI_TRIES_PER_PROFILE   1   /* one failed association, then try the next SSID */
+
+typedef struct {
+    char ssid[64];
+    char pass[64];
+} wifi_profile_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t count;
+    wifi_profile_t profiles[T2_WIFI_MAX_PROFILES];
+} wifi_store_t;
+
+static SemaphoreHandle_t s_prof_lock = NULL;
+static wifi_store_t *s_store = NULL;
+static bool s_store_loaded = false;   /* a valid blob exists (even if it is empty) */
+static int s_active = -1;             /* index of the profile currently being tried/connected */
+static int s_cur_fails = 0;           /* failed attempts on s_active since the last switch */
+
+/* The portal is an open network that accepts new credentials and a new Core URL, and the device
+ * is off the home network while it runs: never leave it up unattended. */
+#define SETUP_PORTAL_TIMEOUT_MS (10 * 60 * 1000)
 
 static const char SETUP_HTML[] =
     "<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -85,6 +119,174 @@ static bool form_get_field(const char *body, const char *key, char *out, size_t 
     return false;
 }
 
+static void copy_field(char *dst, size_t dst_len, const char *src)
+{
+    if (!dst || dst_len == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    strncpy(dst, src, dst_len - 1);
+    dst[dst_len - 1] = '\0';
+}
+
+static void profile_to_wifi_config(const wifi_profile_t *p, wifi_config_t *wc)
+{
+    memset(wc, 0, sizeof(*wc));
+    copy_field((char *)wc->sta.ssid, sizeof(wc->sta.ssid), p->ssid);
+    copy_field((char *)wc->sta.password, sizeof(wc->sta.password), p->pass);
+    wc->sta.threshold.authmode = p->pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+}
+
+static int find_profile_locked(const char *ssid)
+{
+    if (!s_store || !ssid) return -1;
+    for (uint32_t i = 0; i < s_store->count; i++) {
+        if (strcmp(s_store->profiles[i].ssid, ssid) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static void profiles_save_locked(void)
+{
+    if (!s_store) return;
+    s_store->version = T2_WIFI_STORE_VERSION;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(WIFI_NVS_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, WIFI_NVS_KEY, s_store, sizeof(*s_store));
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not save Wi-Fi list: %s", esp_err_to_name(err));
+    } else {
+        s_store_loaded = true;
+    }
+}
+
+static void profiles_load(void)
+{
+    s_store = heap_caps_calloc(1, sizeof(*s_store), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_store) s_store = calloc(1, sizeof(*s_store));
+    if (!s_store) {
+        ESP_LOGE(TAG, "No memory for the Wi-Fi network list");
+        return;
+    }
+
+    nvs_handle_t h;
+    size_t len = sizeof(*s_store);
+    bool ok = false;
+    if (nvs_open(WIFI_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_blob(h, WIFI_NVS_KEY, s_store, &len) == ESP_OK &&
+            len == sizeof(*s_store) && s_store->version == T2_WIFI_STORE_VERSION &&
+            s_store->count <= T2_WIFI_MAX_PROFILES) {
+            ok = true;
+        }
+        nvs_close(h);
+    }
+    if (!ok) {
+        memset(s_store, 0, sizeof(*s_store));
+        s_store_loaded = false;
+    } else {
+        uint32_t out = 0;
+        for (uint32_t i = 0; i < s_store->count; i++) {
+            wifi_profile_t *p = &s_store->profiles[i];
+            if (!memchr(p->ssid, '\0', sizeof(p->ssid)) || !p->ssid[0] ||
+                !memchr(p->pass, '\0', sizeof(p->pass))) {
+                continue;
+            }
+            if (out != i) s_store->profiles[out] = *p;
+            out++;
+        }
+        s_store->count = out;
+        s_store_loaded = true;
+    }
+    s_store->version = T2_WIFI_STORE_VERSION;
+    ESP_LOGI(TAG, "Saved Wi-Fi networks: %u%s", (unsigned)s_store->count,
+             s_store_loaded ? "" : " (none yet; seeding from config)");
+}
+
+/* Add or update a network and move it to the front (most recently used). Drops the oldest entry
+ * when all T2_WIFI_MAX_PROFILES slots are full. Caller holds s_prof_lock. */
+static void profiles_add_mru_locked(const char *ssid, const char *pass)
+{
+    if (!s_store || !ssid || !ssid[0]) return;
+    wifi_profile_t entry = {0};
+    copy_field(entry.ssid, sizeof(entry.ssid), ssid);
+    copy_field(entry.pass, sizeof(entry.pass), pass);
+
+    int found = find_profile_locked(entry.ssid);
+    if (found == 0 && strcmp(s_store->profiles[0].pass, entry.pass) == 0) return;
+
+    uint32_t count = s_store->count;
+    int insert_pos;
+    if (found < 0) {
+        if (count < T2_WIFI_MAX_PROFILES) count++;
+        insert_pos = (int)count - 1;
+    } else {
+        insert_pos = found;
+    }
+    for (int i = insert_pos; i > 0; i--) {
+        s_store->profiles[i] = s_store->profiles[i - 1];
+    }
+    s_store->profiles[0] = entry;
+    s_store->count = count;
+    profiles_save_locked();
+}
+
+static void profiles_promote_active_locked(void)
+{
+    if (!s_store || s_active <= 0 || s_active >= (int)s_store->count) return;
+    wifi_profile_t active = s_store->profiles[s_active];
+    for (int i = s_active; i > 0; i--) {
+        s_store->profiles[i] = s_store->profiles[i - 1];
+    }
+    s_store->profiles[0] = active;
+    s_active = 0;
+    profiles_save_locked();
+}
+
+static esp_err_t wifi_connect_profile_full(int idx)
+{
+    if (!s_prof_lock) return ESP_ERR_INVALID_STATE;
+    wifi_config_t wc = {0};
+    char ssid[64] = {0};
+    int pos = 0, count = 0;
+
+    xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+    if (!s_store || idx < 0 || idx >= (int)s_store->count) {
+        xSemaphoreGive(s_prof_lock);
+        return ESP_ERR_INVALID_ARG;
+    }
+    profile_to_wifi_config(&s_store->profiles[idx], &wc);
+    copy_field(ssid, sizeof(ssid), s_store->profiles[idx].ssid);
+    pos = idx + 1;
+    count = (int)s_store->count;
+    s_active = idx;
+    s_cur_fails = 0;
+    xSemaphoreGive(s_prof_lock);
+
+    /* Pause auto-reconnect while reconfiguring the driver, so the disconnect event from
+     * esp_wifi_stop() cannot trigger a failover before the new credentials are set. */
+    s_sta_wanted = false;
+    esp_wifi_stop();
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    if (err == ESP_OK) {
+        s_sta_wanted = true;
+        err = esp_wifi_start();
+    }
+    if (err != ESP_OK) {
+        s_sta_wanted = false;
+        ESP_LOGE(TAG, "Wi-Fi STA start failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID '%s' (%d/%d)...", ssid, pos, count);
+    return ESP_OK;
+}
+
 static esp_err_t http_get_root(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
@@ -101,6 +303,22 @@ static void portal_finish_task(void *arg)
     t2_config_t cfg;
     t2_config_get(&cfg);
     t2_wifi_connect_sta(cfg.wifi_ssid, cfg.wifi_pass);
+    vTaskDelete(NULL);
+}
+
+static void portal_timeout_task(void *arg)
+{
+    const uint32_t gen = (uint32_t)(uintptr_t)arg;
+    for (int waited = 0; waited < SETUP_PORTAL_TIMEOUT_MS; waited += 1000) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!s_setup_active || s_portal_gen != gen) {
+            vTaskDelete(NULL);  /* closed, or a newer portal has its own watchdog */
+            return;
+        }
+    }
+    ESP_LOGW(TAG, "Setup portal idle for %d min: closing it", SETUP_PORTAL_TIMEOUT_MS / 60000);
+    t2_wifi_stop_setup_portal();
+    t2_wifi_connect_saved();
     vTaskDelete(NULL);
 }
 
@@ -154,14 +372,57 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         if (was && s_cb) s_cb(false, s_ctx);
         if (!s_setup_active && s_sta_wanted && !s_scanning) {
             s_retry_count++;
-            ESP_LOGW(TAG, "Wi-Fi disconnected (retry %d), reconnecting...", s_retry_count);
+            bool switched = false;
+            wifi_config_t wc = {0};
+            char ssid[64] = {0};
+            int pos = 0, count = 0;
+
+            if (s_prof_lock) {
+                xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+                if (s_store && s_store->count > 1) {
+                    s_cur_fails++;
+                    if (s_cur_fails >= T2_WIFI_TRIES_PER_PROFILE) {
+                        int next = (s_active >= 0 && s_active < (int)s_store->count)
+                                   ? (s_active + 1) % (int)s_store->count : 0;
+                        profile_to_wifi_config(&s_store->profiles[next], &wc);
+                        copy_field(ssid, sizeof(ssid), s_store->profiles[next].ssid);
+                        s_active = next;
+                        s_cur_fails = 0;
+                        pos = next + 1;
+                        count = (int)s_store->count;
+                        switched = true;
+                    }
+                }
+                xSemaphoreGive(s_prof_lock);
+            }
+
+            if (switched) {
+                esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+                if (err != ESP_OK) {
+                    ESP_LOGW(TAG, "Could not select Wi-Fi '%s': %s", ssid, esp_err_to_name(err));
+                } else {
+                    ESP_LOGW(TAG, "Wi-Fi disconnected; trying remembered SSID '%s' (%d/%d)...",
+                             ssid, pos, count);
+                }
+            } else {
+                ESP_LOGW(TAG, "Wi-Fi disconnected (retry %d), reconnecting...", s_retry_count);
+            }
             esp_wifi_connect();
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
-        ESP_LOGI(TAG, "Wi-Fi connected, IP: " IPSTR, IP2STR(&ev->ip_info.ip));
         s_connected = true;
         s_retry_count = 0;
+
+        if (s_prof_lock) {
+            xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+            s_cur_fails = 0;
+            profiles_promote_active_locked();
+            xSemaphoreGive(s_prof_lock);
+        }
+        char ssid[64] = {0};
+        t2_wifi_current_ssid(ssid, sizeof(ssid));
+        ESP_LOGI(TAG, "Wi-Fi connected to '%s', IP: " IPSTR, ssid, IP2STR(&ev->ip_info.ip));
 
         /* Start SNTP once connected so alarms/logs have real wall-clock time */
         if (!esp_sntp_enabled()) {
@@ -177,6 +438,10 @@ esp_err_t t2_wifi_init(t2_wifi_cb_t on_change, void *ctx)
 {
     s_cb = on_change;
     s_ctx = ctx;
+
+    s_prof_lock = xSemaphoreCreateMutex();
+    if (!s_prof_lock) return ESP_ERR_NO_MEM;
+    profiles_load();
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -200,28 +465,39 @@ esp_err_t t2_wifi_connect_sta(const char *ssid, const char *pass)
         ESP_LOGW(TAG, "No Wi-Fi SSID configured yet — use CLI `wifi <ssid> <pass>` or hold Vol+ & Vol- 3s");
         return ESP_ERR_INVALID_ARG;
     }
+    if (!s_prof_lock) return ESP_ERR_INVALID_STATE;
 
-    wifi_config_t wc = {0};
-    strncpy((char *)wc.sta.ssid, ssid, sizeof(wc.sta.ssid) - 1);
-    if (pass) {
-        strncpy((char *)wc.sta.password, pass, sizeof(wc.sta.password) - 1);
-    }
-    wc.sta.threshold.authmode = (pass && pass[0]) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    /* Remember it (without dropping the others) and try it first */
+    xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+    profiles_add_mru_locked(ssid, pass);
+    s_active = 0;
+    s_cur_fails = 0;
+    xSemaphoreGive(s_prof_lock);
+    return wifi_connect_profile_full(0);
+}
 
-    /* No ESP_ERROR_CHECK here: this runs from the CLI, the conductor and the portal, and a
-     * transient Wi-Fi driver error must not reboot the device. */
-    s_sta_wanted = true;
-    esp_wifi_stop();
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_STA, &wc);
-    if (err == ESP_OK) err = esp_wifi_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Wi-Fi STA start failed: %s", esp_err_to_name(err));
-        return err;
+esp_err_t t2_wifi_connect_saved(void)
+{
+    if (!s_prof_lock) return ESP_ERR_INVALID_STATE;
+
+    /* One-time migration from the single-network config saved by older firmware. */
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+
+    int idx = 0;
+    xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+    if (s_store && !s_store_loaded && s_store->count == 0 && cfg.wifi_ssid[0]) {
+        profiles_add_mru_locked(cfg.wifi_ssid, cfg.wifi_pass);
     }
-    esp_wifi_set_ps(WIFI_PS_NONE);
-    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID '%s'...", ssid);
-    return ESP_OK;
+    if (!s_store || s_store->count == 0) {
+        xSemaphoreGive(s_prof_lock);
+        ESP_LOGW(TAG, "No saved Wi-Fi networks — use CLI `wifi <ssid> <pass>` or hold Vol+ & Vol- 3s");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_active < 0 || s_active >= (int)s_store->count) s_active = 0;
+    idx = s_active;
+    xSemaphoreGive(s_prof_lock);
+    return wifi_connect_profile_full(idx);
 }
 
 esp_err_t t2_wifi_start_setup_portal(void)
@@ -235,10 +511,17 @@ esp_err_t t2_wifi_start_setup_portal(void)
     ap.ap.max_connection = 4;
     ap.ap.authmode = WIFI_AUTH_OPEN;
 
+    /* No ESP_ERROR_CHECK: a Wi-Fi driver error here must not reboot the device */
     esp_wifi_stop();
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_AP);
+    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap);
+    if (err == ESP_OK) err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Setup portal start failed: %s", esp_err_to_name(err));
+        s_setup_active = false;
+        t2_wifi_connect_saved();
+        return err;
+    }
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
     if (httpd_start(&s_httpd, &hcfg) == ESP_OK) {
@@ -246,6 +529,11 @@ esp_err_t t2_wifi_start_setup_portal(void)
         const httpd_uri_t u_save = { .uri = "/save", .method = HTTP_POST, .handler = http_post_save };
         httpd_register_uri_handler(s_httpd, &u_root);
         httpd_register_uri_handler(s_httpd, &u_save);
+    }
+
+    uint32_t gen = ++s_portal_gen;
+    if (xTaskCreate(portal_timeout_task, "t2_portal_to", 3072, (void *)(uintptr_t)gen, 3, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "Could not start setup portal timeout");
     }
 
     t2_status_set_state(T2_STATE_SETUP);
@@ -268,6 +556,95 @@ void t2_wifi_stop_setup_portal(void)
 
 bool t2_wifi_is_connected(void)    { return s_connected; }
 bool t2_wifi_is_setup_active(void) { return s_setup_active; }
+
+int t2_wifi_profile_count(void)
+{
+    int n = 0;
+    if (s_prof_lock) {
+        xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+        n = s_store ? (int)s_store->count : 0;
+        xSemaphoreGive(s_prof_lock);
+    }
+    return n;
+}
+
+bool t2_wifi_profile_ssid(int index, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return false;
+    out[0] = '\0';
+    if (!s_prof_lock) return false;
+    bool ok = false;
+    xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+    if (s_store && index >= 0 && index < (int)s_store->count) {
+        copy_field(out, out_len, s_store->profiles[index].ssid);
+        ok = true;
+    }
+    xSemaphoreGive(s_prof_lock);
+    return ok;
+}
+
+bool t2_wifi_current_ssid(char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return false;
+    out[0] = '\0';
+    if (!s_prof_lock) return false;
+    bool ok = false;
+    xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+    if (s_store && s_store->count > 0) {
+        int idx = (s_active >= 0 && s_active < (int)s_store->count) ? s_active : 0;
+        copy_field(out, out_len, s_store->profiles[idx].ssid);
+        ok = true;
+    }
+    xSemaphoreGive(s_prof_lock);
+    return ok;
+}
+
+int t2_wifi_forget_profile(const char *ssid)
+{
+    if (!s_prof_lock || !ssid || !ssid[0]) return 0;
+    int removed = 0;
+    bool restart = false;
+    bool cleared_all = false;
+    int next_idx = 0;
+
+    xSemaphoreTake(s_prof_lock, portMAX_DELAY);
+    if (s_store) {
+        int idx = find_profile_locked(ssid);
+        if (idx >= 0) {
+            bool was_active = (idx == s_active);
+            if (idx < s_active) s_active--;
+            for (int i = idx; i + 1 < (int)s_store->count; i++) {
+                s_store->profiles[i] = s_store->profiles[i + 1];
+            }
+            s_store->count--;
+            memset(&s_store->profiles[s_store->count], 0, sizeof(wifi_profile_t));
+            if (was_active) {
+                if (s_store->count > 0) {
+                    s_active = (idx < (int)s_store->count) ? idx : 0;
+                    next_idx = s_active;
+                    restart = true;
+                } else {
+                    s_active = -1;
+                    cleared_all = true;
+                }
+            }
+            profiles_save_locked();
+            removed = 1;
+        }
+    }
+    xSemaphoreGive(s_prof_lock);
+
+    if (restart) {
+        wifi_connect_profile_full(next_idx);
+    } else if (cleared_all) {
+        s_sta_wanted = false;
+        bool was = s_connected;
+        s_connected = false;
+        if (was && s_cb) s_cb(false, s_ctx);
+        esp_wifi_disconnect();
+    }
+    return removed;
+}
 
 esp_err_t t2_wifi_scan_json(char *out_buf, size_t out_len)
 {

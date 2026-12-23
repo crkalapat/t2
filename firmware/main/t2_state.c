@@ -6,6 +6,7 @@
 #include "t2_state.h"
 #include "t2_board.h"
 
+#include <math.h>
 #include <string.h>
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -125,25 +126,29 @@ esp_err_t t2_config_set(const t2_config_t *cfg)
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
 
-    nvs_set_str(h, "wifi_ssid", cfg->wifi_ssid);
-    nvs_set_str(h, "wifi_pass", cfg->wifi_pass);
-    nvs_set_str(h, "core_url", cfg->core_url);
-    nvs_set_str(h, "core_tok", cfg->core_token);
-    nvs_set_str(h, "dev_name", cfg->device_name);
-    nvs_set_u8(h, "vol", cfg->volume_pct);
-    nvs_set_u8(h, "vmode", cfg->voice_mode);
-    nvs_set_u8(h, "quiet", cfg->quiet_mode ? 1 : 0);
-    nvs_set_u8(h, "night", cfg->night_mode ? 1 : 0);
-    nvs_set_u8(h, "chime", cfg->wake_chime ? 1 : 0);
-    nvs_set_u8(h, "barge2", cfg->barge_in_voice ? 1 : 0);
-    nvs_set_u8(h, "hipwr", cfg->high_power_ok ? 1 : 0);
-    nvs_set_i32(h, "mic_db", (int32_t)(cfg->mic_gain_db * 10.0f));
-    nvs_set_i32(h, "echo_db", (int32_t)(cfg->echo_gain_db * 10.0f));
-    nvs_set_i32(h, "led_br", (int32_t)(cfg->led_brightness * 100.0f));
+    /* Keep the first failure: a full NVS must not be reported as a successful save */
+    esp_err_t first = ESP_OK;
+#define KEEP(call) do { esp_err_t e_ = (call); if (first == ESP_OK) first = e_; } while (0)
+    KEEP(nvs_set_str(h, "wifi_ssid", cfg->wifi_ssid));
+    KEEP(nvs_set_str(h, "wifi_pass", cfg->wifi_pass));
+    KEEP(nvs_set_str(h, "core_url", cfg->core_url));
+    KEEP(nvs_set_str(h, "core_tok", cfg->core_token));
+    KEEP(nvs_set_str(h, "dev_name", cfg->device_name));
+    KEEP(nvs_set_u8(h, "vol", cfg->volume_pct));
+    KEEP(nvs_set_u8(h, "vmode", cfg->voice_mode));
+    KEEP(nvs_set_u8(h, "quiet", cfg->quiet_mode ? 1 : 0));
+    KEEP(nvs_set_u8(h, "night", cfg->night_mode ? 1 : 0));
+    KEEP(nvs_set_u8(h, "chime", cfg->wake_chime ? 1 : 0));
+    KEEP(nvs_set_u8(h, "barge2", cfg->barge_in_voice ? 1 : 0));
+    KEEP(nvs_set_u8(h, "hipwr", cfg->high_power_ok ? 1 : 0));
+    KEEP(nvs_set_i32(h, "mic_db", (int32_t)lroundf(cfg->mic_gain_db * 10.0f)));
+    KEEP(nvs_set_i32(h, "echo_db", (int32_t)lroundf(cfg->echo_gain_db * 10.0f)));
+    KEEP(nvs_set_i32(h, "led_br", (int32_t)lroundf(cfg->led_brightness * 100.0f)));
+#undef KEEP
 
     err = nvs_commit(h);
     nvs_close(h);
-    return err;
+    return (first != ESP_OK) ? first : err;
 }
 
 esp_err_t t2_config_save_volume(uint8_t vol_pct)
@@ -289,9 +294,15 @@ void t2_status_set_task(t2_task_state_t ts, float progress)
     if (progress < 0.0f) progress = 0.0f;
     if (progress > 1.0f) progress = 1.0f;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_status.task_state = ts;
-    s_status.task_progress = progress;
-    s_status.version++;
+    if (s_status.task_state != ts || ts == T2_TASK_FAILED) {
+        s_status.task_state = ts;
+        s_status.task_progress = progress;
+        s_status.task_since_us = esp_timer_get_time();
+        s_status.version++;
+    } else if (s_status.task_progress != progress) {
+        s_status.task_progress = progress;
+        s_status.version++;
+    }
     xSemaphoreGive(s_lock);
 }
 
@@ -344,5 +355,18 @@ const char *t2_state_name(t2_device_state_t st)
         case T2_STATE_ALARM:        return "alarm";
         case T2_STATE_SETUP:        return "setup";
         default:                    return "unknown";
+    }
+}
+
+const char *t2_task_state_name(t2_task_state_t ts)
+{
+    switch (ts) {
+        case T2_TASK_NONE:    return "none";
+        case T2_TASK_RUNNING: return "running";
+        case T2_TASK_WAITING: return "waiting";
+        case T2_TASK_READY:   return "ready";
+        case T2_TASK_DONE:    return "done";
+        case T2_TASK_FAILED:  return "failed";
+        default:              return "unknown";
     }
 }

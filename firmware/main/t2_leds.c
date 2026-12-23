@@ -98,6 +98,20 @@ static volatile float s_light_fade_s = 0.0f;
 
 static led_strip_handle_t s_strip = NULL;
 static TaskHandle_t s_led_task = NULL;
+
+/* Agent light strips: four sides of the ring, each optionally owned by an agent. */
+typedef struct {
+    volatile bool assigned;
+    volatile uint8_t r, g, b;
+    volatile uint8_t state;      /* t2_strip_state_t */
+} t2_strip_slot_t;
+static t2_strip_slot_t s_strips[4];
+static const struct { uint8_t start, count; } s_strip_sides[4] = {
+    { T2_LED_TOP_START,    T2_LED_TOP_COUNT    },  /* slot 0: top    (LED2..LED5)  */
+    { T2_LED_RIGHT_START,  T2_LED_RIGHT_COUNT  },  /* slot 1: right  (LED6..LED8)  */
+    { T2_LED_BOTTOM_START, T2_LED_BOTTOM_COUNT },  /* slot 2: bottom (LED9..LED12) */
+    { T2_LED_LEFT_START,   T2_LED_LEFT_COUNT   },  /* slot 3: left   (LED13..LED16) */
+};
 static volatile uint16_t s_max_ma = T2_PWR_USBC_SAFE_LED_MA_MAX;
 static volatile float s_user_bright = 0.70f;
 static volatile int64_t s_wake_flash_us = 0;
@@ -281,6 +295,16 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
         case T2_STATE_IDLE:
         default: {
             float breathe = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * t / 3.0f);
+            /* A failed task is a brief red flash, never a permanent ring. The flash starts when
+             * both the failure and the idle scene are current (a failure that arrives while T2 is
+             * still working/speaking shows when it returns to idle), then clears the stale state. */
+            int64_t failed_since_us = s->task_since_us;
+            if (s->state_since_us > failed_since_us) failed_since_us = s->state_since_us;
+            float failed_age = (float)(esp_timer_get_time() - failed_since_us) / 1e6f;
+            bool failed_pulse = (s->task_state == T2_TASK_FAILED && failed_age < 1.75f);
+            if (s->task_state == T2_TASK_FAILED && !failed_pulse) {
+                t2_status_set_task(T2_TASK_NONE, 0.0f);
+            }
 
             /* Priority 1: Hardware mic mute always wins (privacy first!) */
             if (s->muted) {
@@ -293,9 +317,15 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
                     float d = circ_dist(s_geom[i].angle_01, head);
                     out[i] = rgb_scale(C_AMBER, 0.05f + 0.65f * expf(-(d / 0.09f) * (d / 0.09f)));
                 }
-            } else if (s->task_state == T2_TASK_FAILED) {
+            } else if (failed_pulse) {
+                float k;
+                if (failed_age < 0.75f) {
+                    k = (fmodf(failed_age, 0.36f) < 0.18f) ? 0.55f : 0.0f;
+                } else {
+                    k = clampf(1.0f - (failed_age - 0.75f), 0.0f, 1.0f) * 0.35f;
+                }
                 for (int i = 0; i < T2_LED_COUNT; i++) {
-                    out[i] = rgb_scale(C_RED, 0.10f + 0.40f * breathe);
+                    out[i] = rgb_scale(C_RED, k);
                 }
             } else if (s->task_state == T2_TASK_READY || s->task_state == T2_TASK_DONE) {
                 for (int i = 0; i < T2_LED_COUNT; i++) {
@@ -381,6 +411,50 @@ static void apply_volume_overlay(const t2_status_t *s, int64_t now_us, rgb_t fra
     }
 }
 
+/**
+ * Agent light-strip overlay: recolors the LED sides owned by agents (working = a comet cycling
+ * along that side in the agent's color, done = green breathing, failed = red). Assigned sides
+ * at rest show the normal ring color — every side stays the same unless an agent is active.
+ * Runs while idle (including muted: the mute-red ring must not cover an active strip).
+ */
+static void apply_strip_overlay(const t2_status_t *s, float t, rgb_t frame[T2_LED_COUNT])
+{
+    if (s->state != T2_STATE_IDLE) return;
+    for (int slot = 0; slot < 4; slot++) {
+        if (!s_strips[slot].assigned) continue;
+        uint8_t state = s_strips[slot].state;
+        if (state == T2_STRIP_IDLE) continue;
+        rgb_t agent = { s_strips[slot].r / 255.0f, s_strips[slot].g / 255.0f, s_strips[slot].b / 255.0f };
+        int start = s_strip_sides[slot].start;
+        int count = s_strip_sides[slot].count;
+        if (state == T2_STRIP_WORKING) {
+            /* A comet cycles along just this agent's side while it works. */
+            float head = fmodf(t * 1.15f, 1.0f) * (float)count;
+            for (int j = 0; j < count; j++) {
+                float d = fabsf((float)j + 0.5f - head);
+                if (d > (float)count / 2.0f) d = (float)count - d;
+                float glow = expf(-(d / 0.85f) * (d / 0.85f));
+                frame[start + j] = rgb_scale(agent, 0.10f + 0.85f * glow);
+            }
+            continue;
+        }
+        rgb_t col;
+        float k;
+        if (state == T2_STRIP_DONE) {
+            float breathe = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * t / 1.8f);
+            col = C_GREEN;
+            k = 0.30f + 0.70f * breathe;
+        } else {   /* T2_STRIP_FAILED */
+            float pulse = 0.5f + 0.5f * sinf(2.0f * (float)M_PI * t / 1.2f);
+            col = C_RED;
+            k = 0.22f + 0.55f * pulse;
+        }
+        for (int i = start; i < start + count; i++) {
+            frame[i] = rgb_scale(col, k);
+        }
+    }
+}
+
 static void write_frame_with_power_cap(const rgb_t frame[T2_LED_COUNT], float bright_cap, float max_ma)
 {
     uint8_t px[T2_LED_COUNT][3];
@@ -455,6 +529,7 @@ static void leds_task(void *arg)
             }
         }
 
+        apply_strip_overlay(&st, t, cur);
         apply_volume_overlay(&st, now_us, cur);
         memcpy(prev, cur, sizeof(prev));
 
@@ -559,6 +634,38 @@ void t2_leds_get_glow(float out[3])
 void t2_leds_set_brightness(float user_brightness)
 {
     s_user_bright = clampf(user_brightness, 0.05f, 1.0f);
+    t2_leds_notify_change();
+}
+
+void t2_leds_set_strip(int slot, bool assigned, uint8_t r, uint8_t g, uint8_t b)
+{
+    if (slot < 0 || slot >= 4) return;
+    bool changed = s_strips[slot].assigned != assigned
+                || (assigned && (s_strips[slot].r != r || s_strips[slot].g != g || s_strips[slot].b != b));
+    s_strips[slot].assigned = assigned;
+    s_strips[slot].r = r;
+    s_strips[slot].g = g;
+    s_strips[slot].b = b;
+    if (!assigned || changed) {
+        s_strips[slot].state = T2_STRIP_IDLE;
+    }
+    t2_leds_notify_change();
+}
+
+void t2_leds_set_strip_state(int slot, t2_strip_state_t state)
+{
+    if (slot < 0 || slot >= 4) return;
+    if (!s_strips[slot].assigned) return;
+    if ((int)state < T2_STRIP_IDLE || (int)state > T2_STRIP_FAILED) state = T2_STRIP_IDLE;
+    s_strips[slot].state = (uint8_t)state;
+    t2_leds_notify_change();
+}
+
+void t2_leds_clear_strip_states(void)
+{
+    for (int slot = 0; slot < 4; slot++) {
+        s_strips[slot].state = T2_STRIP_IDLE;
+    }
     t2_leds_notify_change();
 }
 
