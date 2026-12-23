@@ -7,27 +7,28 @@
 #include <string.h>
 
 #define QUIET_DB        -96.0f
-#define MIN_TALK_DB     -65.0f  /* Quieter than this isn't someone talking to T2 (5 ft away: about -60; the room: -73) */
+#define MIN_TALK_DB     -62.0f  /* Quieter than this isn't someone talking to T2; Core listens for softer voices */
 #define MIN_DIPPED_DB   -68.0f  /* ...while turned down, when its softer syllables can be heard too */
-#define OVER_LEAK_DB    3.0f    /* This much louder than the leak explains */
+#define OVER_LEAK_DB    4.0f    /* This much louder than the leak explains */
 #define LOUD_RANGE_DB   10.0f   /* Learn the leak only while T2 is about as loud as it gets */
 #define LOUD_FALL_DB_S  3.0f
 #define FIRST_LEARN_MS  700     /* Playback to hear before trusting the leak after power-on */
 #define STALE_MS        800     /* T2 loud this long without that much leak: the canceller got better, so relearn */
 #define STALE_DB        4.0f
 #define STALE_FALL_DB_S 8.0f
-#define SUSPECT_MS      96      /* This much of it: turn down and listen */
+#define SUSPECT_MS      130     /* This much of it: turn down and listen */
 #define SUSPECT_MAX_MS  260
 #define ECHO_DROP_DB    10.0f   /* Turning down 18 dB takes echo down this much at least; a person stays as loud */
 #define ROOM_START_DB   -75.0f
-#define ROOM_MARGIN_DB  4.0f    /* In a noisy room, only someone louder than its noise stops T2 */
+#define ROOM_MARGIN_DB  5.0f    /* In a noisy room, only someone louder than its noise stops T2 */
 #define ROOM_UP_DB_S    2.0f
 #define ONSET_MS        700     /* A reply's first sound gets past the canceller; nobody interrupts it this early */
 #define VOLUME_UP_DB    6.0f    /* The volume went up: the speaker leaks differently now, so learn it again */
 #define SETTLE_MS       70      /* The turned-down echo is still arriving */
 #define CONFIRM_MS      130     /* Talking heard while turned down: it's a person */
 #define GIVE_UP_MS      650
-#define REST_MS         1200
+#define REST_MS         1200    /* Doubles with every false alarm: dipping again and again sounds choppy */
+#define MAX_REST_SHIFT  4
 #define FALSE_ALARM_DB  3.0f
 
 void t2_talkover_init(t2_talkover_t *t)
@@ -40,7 +41,8 @@ void t2_talkover_init(t2_talkover_t *t)
 
 void t2_talkover_reset(t2_talkover_t *t)
 {
-    t->over_ms = t->dip_ms = t->talk_ms = t->rest_ms = t->play_ms = 0;
+    t->over_ms = t->dip_ms = t->talk_ms = t->play_ms = 0;
+    if (t->false_alarms > 0) t->false_alarms--;
     t->dipped = false;
     t->heard = (t2_talk_heard_t){ .ref_db = QUIET_DB };
     for (int i = 0; i < T2_TALK_REF_FRAMES; i++) t->ref[i] = QUIET_DB;
@@ -111,6 +113,7 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
         if (t->dip_ms > SETTLE_MS && over) t->talk_ms += frame_ms;
         if (t->talk_ms >= CONFIRM_MS && can_stop) {
             t->stops++;
+            t->false_alarms = t->rest_ms = 0;
             t2_talkover_reset(t);
             return T2_TALK_STOP;
         }
@@ -123,7 +126,8 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
             }
             t->dipped = false;
             t->over_ms = 0;
-            t->rest_ms = REST_MS;
+            t->rest_ms = REST_MS << t->false_alarms;
+            if (t->false_alarms < MAX_REST_SHIFT) t->false_alarms++;
             t->leak_db += FALSE_ALARM_DB;
             t->heard.dip_talk_ms = t->talk_ms;
             return T2_TALK_RESUME;

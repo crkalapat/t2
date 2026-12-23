@@ -51,6 +51,7 @@ typedef struct {
     bool  dipped;
     int   dip_ms;               /* time since turning down */
     int   talk_ms;              /* talking heard since then */
+    int   false_alarms;         /* lately */
     int   rest_ms;              /* don't try again for this long after a false alarm */
     int64_t suspect_since_ms;
     uint32_t dips, stops;

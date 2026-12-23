@@ -74,10 +74,10 @@ float t2_dsp_process_pcm16(t2_playback_dsp_t *dsp, int16_t *samples, size_t coun
 {
     if (!samples || count == 0) return 0.0f;
 
-    /* Fast attack for ducking (~5 ms at 16 kHz), smooth release (~60 ms) */
+    /* Ducking fades down in ~20 ms and back up in ~150 ms: faster than that sounds like a dropout */
     const float vol_step = 0.004f;
-    const float duck_atk = 0.015f;
-    const float duck_rel = 0.0012f;
+    const float duck_atk = 0.003f;
+    const float duck_rel = 0.0004f;
 
     /* Limiter ceiling at -1.5 dBFS (0.84) keeps PAM8302A + speaker strictly linear for AEC */
     const float ceiling = 0.84f;

@@ -68,14 +68,16 @@ TALK_OVER_BUF_S = 3.0        # ...and how much is held in case Core takes longer
 # Core listens for people while T2 talks. When it may have heard one, it has T2 turn down 18 dB for a
 # moment ("duck"): T2's own echo all but goes away, and a person doesn't.
 OVER_START_S = 0.7           # nobody interrupts sooner, and a reply's first sound gets past the canceller
-OVER_SURE = 0.9
+OVER_SURE = 0.95
 OVER_SETTLE_S = 0.3          # until the turned-down sound comes back through the mic
 OVER_CHECK_S = 0.9
 OVER_SILENT_S = 0.65         # give up this soon if there is no voice at all
 OVER_STILL_SURE = 0.5
 OVER_TALK_S = 0.128         # this much speech while turned down is a person
-OVER_REST_S = 1.5
+OVER_REST_S = 1.5             # triples with every false alarm in a conversation: dipping over and over sounds choppy
+OVER_ROOM_DB = 5.0           # louder than the room's own noise by this much
 OVER_MAX_VOLUME = 65         # louder than this, T2's echo passes for a voice too often; T2 still listens itself
+OVER_AFTER_S = 8.0           # T2's canceller needs about this much of its own voice after a restart to learn the room
 OVER_MIN_DB = -67.0
 OVER_DROP_DB = 12.0          # a sound that got this much quieter along with T2 was its own echo
 OVER_USER_DB = 14.0          # much quieter than the user in this conversation is someone else, further away
@@ -257,6 +259,9 @@ class T2DeviceSession:
         self._before_duck_db = -96.0            # how loud the mic was as T2 turned down
         self._over_db: collections.deque[float] = collections.deque(maxlen=8)
         self._over_rest_until = 0.0
+        self._talked_s = 0.0                    # how much T2 has said since it connected
+        self._over_false = 0                    # false alarms in this conversation
+        self._room_db = -96.0                   # the room's noise, as T2 last reported it
         self._user_db: float | None = None      # how loud the user is in this conversation
         self._audio_gen = 0                     # goes up when a reply is cut off, to stop sending it
         self._reply_open = False                # the model is still sending the current reply
@@ -1031,6 +1036,7 @@ class T2DeviceSession:
         self._speech_at = 0.0
         self._user_db = None
         self._duck_at = self._over_rest_until = 0.0
+        self._over_false = 0
         self._talk_over_buf.clear()
         await self.send_json({"type": "live", "active": True, "standby": False})
         if not wake_is_current():
@@ -1169,6 +1175,7 @@ class T2DeviceSession:
                 if self._over_listener is not None:
                     self._over_listener.reset()
             self._play_end = max(self._play_end, now) + len(pcm) / 2 / 16000
+            self._talked_s += len(pcm) / 32000
             if pcm.strip(b"\x00"):
                 if starting and self._speech_at:
                     log.info("TIMING speech_to_reply=%d ms", (now - self._speech_at) * 1000)
@@ -1854,6 +1861,7 @@ class T2DeviceSession:
             self.muted = bool(msg.get("muted", False))
             self.night_mode = bool(msg.get("night", False))
             self._elsewhere = False
+            self._talked_s = 0.0
             self._over_listener = None
             if msg.get("duck") and self.wake_confirmer and self.wake_confirmer.ready:
                 self._over_listener = self.wake_confirmer.speech_over_reply()
@@ -2019,6 +2027,7 @@ class T2DeviceSession:
             log.info("TIMING %s=%d ms (%s, volume %d%%)", what, int(msg.get("ms", 0)),
                      str(msg.get("how", "?"))[:20], self.volume_pct)
         elif what == "talk_over":
+            self._room_db = float(msg.get("room_db") or -96.0)
             log.info("Talk-over check: leak %.0f dB below the speaker, volume %d%%, dips %d, stops %d, "
                      "speaker %.0f dB, room %.0f dB, loud %d ms, voice %d ms, over the echo %d ms, last dip heard %d ms",
                      -float(msg.get("leak_db", 0.0)), self.volume_pct,
@@ -2114,30 +2123,34 @@ class T2DeviceSession:
         now = time.monotonic()
         sure, right_now = self._over_listener.feed(pcm16)
         db = pcm16_dbfs(pcm16)
+        self._over_db.append(db)
         if self._duck_at:
             waited = now - self._duck_at
             if waited < OVER_SETTLE_S:
                 return
-            quietest = max(OVER_MIN_DB, (self._user_db or -96.0) - OVER_USER_DB, self._before_duck_db - OVER_DROP_DB)
+            quietest = max(OVER_MIN_DB, self._room_db + OVER_ROOM_DB, (self._user_db or -96.0) - OVER_USER_DB, self._before_duck_db - OVER_DROP_DB)
             if right_now >= OVER_STILL_SURE and db > quietest:
                 self._duck_talk_s += len(pcm16) / 32000
             if self._duck_talk_s >= OVER_TALK_S:
                 log.info("Someone is talking over T2; stopping it")
+                self._over_false = 0
                 log.info("TIMING interrupt_to_silence=%d ms (heard, volume %d%%)",
-                         (waited + 0.16) * 1000, self.volume_pct)
+                         (waited + 0.256) * 1000, self.volume_pct)
                 await self._talked_over(waited + 1.2)
                 await self.set_state("listening")
             elif waited > (OVER_CHECK_S if self._duck_talk_s else OVER_SILENT_S):
                 log.info("Thought someone was talking over T2; nobody was")
                 self._duck_at = 0.0
-                self._over_rest_until = now + OVER_REST_S
+                self._over_rest_until = now + OVER_REST_S * 3 ** min(self._over_false, 4)
+                self._over_false += 1
                 await self.send_json({"type": "duck", "on": False})
         elif (sure >= OVER_SURE and now - self._play_started > OVER_START_S and now > self._over_rest_until
-                and self._play_end - now > 0.3):
+                and self._talked_s - (self._play_end - now) > OVER_AFTER_S
+                and self._play_end - now > 0.3
+                and sorted(self._over_db)[len(self._over_db) // 2] > self._room_db + OVER_ROOM_DB):
             self._duck_at, self._duck_talk_s = now, 0.0
             self._before_duck_db = sorted(self._over_db)[len(self._over_db) // 2] if self._over_db else db
             await self.send_json({"type": "duck", "on": True})
-        self._over_db.append(db)
 
     async def run(self) -> None:
         self.skills.start()

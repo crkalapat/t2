@@ -329,6 +329,7 @@ async def talking_t2(monkeypatch, sure):
     provider = Provider()
     session = await start(provider)
     session._over_listener = Listener(sure)
+    session._talked_s = 60.0
     await session._handle_duplex_event(provider, DuplexEvent(kind="audio", audio_pcm16=b"\x01\x02" * 80000), [False])
     provider.audio.clear()
     return provider, session
@@ -429,4 +430,38 @@ async def test_the_next_conversation_knows_what_the_user_said():
         await session._handle_duplex_event(provider, DuplexEvent(kind="transcript", role=role, text=text), [False])
     await session._close_duplex("done", enter_standby=False)
     assert session.memory.turns == [("user", "What's the tallest mountain?"), ("assistant", "Everest.")]
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_background_talk_in_a_noisy_room_doesnt_make_it_dip(monkeypatch):
+    provider, session = await talking_t2(monkeypatch, 0.97)
+    await session.handle_json({"type": "timing", "what": "talk_over", "room_db": -40})      # LOUD is -36
+    await hear(session, LOUD, 14)
+    assert ducks(session) == []
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_after_a_false_alarm_it_waits_longer_before_the_next(monkeypatch):
+    monkeypatch.setattr(server, "OVER_REST_S", 0.05)
+    provider, session = await talking_t2(monkeypatch, 0.97)
+    rests = []
+    for _ in range(3):
+        session._over_rest_until, session._over_listener.sure = 0.0, 0.97
+        await hear(session, LOUD, 1)
+        session._over_listener.sure = 0.1
+        await hear(session, LOUD, 12)
+        rests.append(session._over_rest_until - time.monotonic())
+    assert ducks(session) == [True, False] * 3
+    assert rests[2] > rests[1] > rests[0]
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_core_waits_for_t2_to_learn_its_echo_after_a_restart(monkeypatch):
+    provider, session = await talking_t2(monkeypatch, 0.97)
+    session._talked_s = session._play_end - time.monotonic()        # only this reply, just begun
+    await hear(session, LOUD, 6)
+    assert ducks(session) == []
     await dispose(session)

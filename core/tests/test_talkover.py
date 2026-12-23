@@ -149,12 +149,13 @@ def test_a_noisy_room_doesnt_stop_it_but_a_louder_person_does(lib):
     assert cut_off <= 1 and heard >= 28, (cut_off, heard)
 
 
-def test_a_quiet_room_lets_a_distant_voice_in(lib):
+def test_a_quiet_room_lets_a_voice_from_a_few_feet_in(lib):
+    """Softer ones than this are for Core to hear."""
     heard = 0
     for seed in range(40):
         t2 = T2(lib, seed, leak=-45.0)
         for _ in range(int(60 * 1000 / FRAME_MS)):
             lib.t2_talkover_room(t2.t, -73 + t2.rng.gauss(0, 1.5), FRAME_MS)
         assert t2.play(8) is None
-        heard += t2.play(1.8, voice=-56) is not None
+        heard += t2.play(1.8, voice=-54) is not None
     assert heard >= 36, heard

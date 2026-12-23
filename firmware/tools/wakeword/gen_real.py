@@ -153,10 +153,11 @@ def make(job):
     w = x if at is None else x[max(0, at - RATE // 2):at]
     sig = np.sqrt(np.mean(w ** 2)) + 1e-9
     r = rng.random()
-    if r < 0.25 and SPEECH:      # someone else, or T2 itself, talking at the same time
-        x = x + someone_talking(rng, len(x)) * sig * 10 ** (rng.uniform(-14, 2) / 20)
-    elif r < 0.75:
-        x = x + gen.background(rng, len(x), gen.TRAIN_SPEAKERS) * sig * 10 ** (-rng.uniform(5, 30) / 20)
+    # Noisy rooms are where it misses: up to as loud as the word itself, sometimes both at once
+    if r < 0.45 and SPEECH:      # someone else, or T2 itself, talking at the same time
+        x = x + someone_talking(rng, len(x)) * sig * 10 ** (rng.uniform(-18, 2) / 20)
+    if 0.35 < r < 0.85:
+        x = x + gen.background(rng, len(x), gen.TRAIN_SPEAKERS) * sig * 10 ** (-rng.uniform(-2, 28) / 20)
     m = gen.frames(x, rng)
     return kind, m, labels(len(m), at) if at is not None else gen._neg_labels(len(m))
 

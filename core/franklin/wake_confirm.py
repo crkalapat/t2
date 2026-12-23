@@ -302,12 +302,12 @@ class SpeechOverReply:
     T2 cancels most of its own voice, and what's left is about as loud as someone 5 ft away, so loudness
     can't tell them apart. Silero can, because that leftover hardly sounds like speech. But its memory goes
     numb after a few seconds of it and then misses people too, so two copies take turns starting over.
-    Boosted 30 dB, this caught 16 of 17 voices recorded over T2 at 60% volume, with about 3 false alarms
+    Boosted 30 dB, this caught 15 of 17 voices recorded over T2 at 60% volume, with about 1 false alarm
     a minute.
     """
 
     BOOST = 10 ** (30 / 20)
-    WINDOW = 5                  # chunks of 32 ms: how long someone has to sound like they're talking
+    WINDOW = 8                  # chunks of 32 ms: how long someone has to sound like they're talking
     LIFE = 62                   # chunks until a copy starts over; it's trusted for the second half
 
     def __init__(self, confirmer: WakeConfirmer):
@@ -324,7 +324,7 @@ class SpeechOverReply:
                 "ctx": np.zeros((1, 64), dtype=np.float32), "recent": collections.deque(maxlen=self.WINDOW)}
 
     def feed(self, pcm16: bytes) -> tuple[float, float]:
-        """How sure it is that someone is talking: over the last 160 ms, and right now."""
+        """How sure it is that someone is talking: over the last 256 ms, and right now."""
         np = self._c._np
         data = self._left + pcm16
         usable = len(data) // 1024 * 1024
