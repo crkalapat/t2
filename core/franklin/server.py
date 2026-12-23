@@ -29,6 +29,7 @@ from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_p
 from .skills import LocalSkills, SkillResult
 from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
 from .junto import JuntoClient, JuntoError, CODING_KINDS
+from .remember import goal_changes, goal_request, may_forget, may_save
 from .wake_confirm import WakeConfirmer
 
 log = logging.getLogger("franklin.server")
@@ -242,6 +243,7 @@ class T2DeviceSession:
         self._talk_over_buf = bytearray()
         self._needing_shown: set[str] = set()
         self._turn = None                       # follows the user's turn, when the model lets Core end it
+        self._goal_change: tuple | None = None  # a check-in's change to the user's goals, not saved yet
         self.decider = Decider()                # what the user has said about their agents' requests
         self._turn_began = 0.0                  # when the user started what they're saying
         self._turn_clean = True                 # False: T2's own voice may be mixed into it
@@ -623,6 +625,73 @@ class T2DeviceSession:
         text = await self.junto.last_reply(agent)
         return f"{agent.get('name')}'s last message: \"{text[:3000]}\"" if text else f"{agent.get('name')} hasn't written anything yet."
 
+    # ── Memory ───────────────────────────────────────────────────────────────
+
+    async def _users_words(self, ready: Callable[[], bool]) -> bool:
+        """The transcript of what the user just said can land a moment after the model acts on it."""
+        deadline = time.monotonic() + 1.0
+        while not ready() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return ready()
+
+    async def _remember(self, args: dict) -> str:
+        text, file = " ".join(str(args.get("text") or "").split()), str(args.get("file") or "about-me")
+        if not text:
+            return "Ask the user what to remember."
+        if not await self._users_words(lambda: may_save(self.decider, text)):
+            log.info("Not remembered: the user didn't ask for it in those words")
+            return "Nothing was saved. Only save what the user asks you to remember, in their own words. If they did, ask them to say it again."
+        await self.junto.remember(file, text)
+        return f"Saved for all their agents: \"{text}\""
+
+    async def _forget(self, args: dict) -> str:
+        if not await self._users_words(lambda: may_forget(self.decider)):
+            return "Nothing was removed: the user didn't ask to forget anything."
+        about = str(args.get("about") or "").strip()
+        facts = await self.junto.recall(about) if about else []
+        if not facts:
+            return "There's nothing like that in memory."
+        if len(facts) > 1:
+            exact = [f for f in facts if f["text"].lower().rstrip(".") == about.lower().rstrip(".")]
+            if len(exact) != 1:
+                return "Nothing was removed yet. Ask the user which one: " + "; ".join(f"\"{f['text']}\"" for f in facts[:5])
+            facts = exact
+        await self.junto.forget(facts[0]["file"], facts[0]["text"])
+        return f"Forgotten: \"{facts[0]['text']}\". It can be undone in Junto."
+
+    async def _recall(self, args: dict) -> str:
+        facts = await self.junto.recall(str(args.get("about") or ""))
+        return "In memory: " + "; ".join(f"\"{f['text']}\"" for f in facts[:15]) if facts else "Nothing in memory about that."
+
+    async def _propose_goals(self, args: dict) -> str:
+        add, remove, why_not = goal_changes(await self.junto.goals(), args.get("add"), args.get("remove"), self.decider)
+        if why_not:
+            return why_not
+        if self._goal_change is not None:       # not saved yet: this comes on top
+            _, more, gone = self._goal_change
+            add = [line for line in more if line not in add and line not in remove] + add
+            remove = [line for line in gone if line not in remove] + remove
+        request = goal_request(add, remove)
+        self._goal_change = (request, add, remove)
+        self.decider.describe([request])
+        return f"Not saved yet. Read the user all of this and ask if it's right: {request.what}"
+
+    async def _save_goals(self, _args: dict) -> str:
+        if self._goal_change is None:
+            return "There's no change to save. Call propose_goals first."
+        request, add, remove = self._goal_change
+        await self._users_words(lambda: not self.decider.waiting_for_words([request]))
+        decision, _ = self.decider.decide(request, "approve", True)
+        if decision is None:
+            return "Nothing was saved: the user hasn't clearly said yes to the change. Read it to them and ask."
+        for line in remove:
+            await self.junto.forget("goals", line)
+        for line in add:
+            await self.junto.remember("goals", line)
+        self._goal_change = None
+        self.decider.settled(request)
+        return "Saved to their goals."
+
     async def _show_agent(self, key: str) -> None:
         """Bring one agent's lights up to date: its own side, or the whole ring if it has none."""
         slot = self._strip_slot(key)
@@ -921,8 +990,10 @@ class T2DeviceSession:
             coding_agent=(self.junto.default_coding_agent() or {}).get("name") or self.junto.team_coder(),
             team_room=self.junto.team_room(),
             can_decide=self.junto.enabled,
+            memory=JuntoClient.memory if self.junto.enabled else "",
         )
         self.decider = Decider()
+        self._goal_change = None
         self._turn_began, self._turn_clean = 0.0, True
         provider: DuplexProvider | None = None
         try:
@@ -1461,6 +1532,7 @@ class T2DeviceSession:
                 if show_ring:
                     await show_working_ring()
                 try:
+                    self.agent.about_user = JuntoClient.agent_memory
                     result = await self.agent.ask(request, recent_turns=self.memory.turns, on_progress=on_progress)
                 except BaseException:
                     if strip_started is not None:
@@ -1603,6 +1675,7 @@ class T2DeviceSession:
                 await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
 
         try:
+            self.agent.about_user = JuntoClient.agent_memory
             reply = await self.agent.ask(text, recent_turns=self.memory.turns, on_progress=on_progress)
             self.memory.add("assistant", reply)
             if strip_started is not None:
@@ -2118,6 +2191,11 @@ REQUEST_TOOLS = {
     "whats_everyone_doing": T2DeviceSession._whats_everyone_doing,
     "post_to_room": T2DeviceSession._post_to_room,
     "last_reply": T2DeviceSession._last_reply,
+    "remember": T2DeviceSession._remember,
+    "forget": T2DeviceSession._forget,
+    "recall": T2DeviceSession._recall,
+    "propose_goals": T2DeviceSession._propose_goals,
+    "save_goals": T2DeviceSession._save_goals,
 }
 
 
@@ -2235,6 +2313,7 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
         }
 
     JuntoClient.status_provider = _t2_status
+    JuntoClient.own_agent = cfg.agent.name
 
     async def _settings_changed() -> None:
         """Junto's T2 settings changed (e.g. light-strip assignments): refresh every live T2."""

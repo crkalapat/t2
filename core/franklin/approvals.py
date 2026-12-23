@@ -156,6 +156,9 @@ class Decider:
             self._words.append(Said(text, began, clean))
             del self._words[:-20]
 
+    def heard_lately(self, turns: int) -> list[Said]:
+        return self._words[-turns:]
+
     def words_since(self, at: float) -> Said | None:
         """The latest thing the user started saying after that moment."""
         return next((said for said in reversed(self._words) if said.began > at and said.text.strip()), None)

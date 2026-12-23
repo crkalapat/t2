@@ -56,6 +56,10 @@ class JuntoClient:
     _report_tasks: set = set()
     # Everything Junto's agents are waiting on the user for, or None while Junto can't say
     _waiting: "list[Request] | None" = None
+    # The short version of the user's shared memory: for Franklin, and for the agent it asks itself
+    memory: str = ""
+    agent_memory: str = ""
+    own_agent: str = ""                 # that agent's name; set by run_server
     # Set by run_server: called when that changes
     on_waiting: Callable[[], Awaitable[None]] | None = None
 
@@ -100,6 +104,7 @@ class JuntoClient:
         while True:
             try:
                 await self._refresh_settings_once()
+                await self.refresh_memory()
                 await self.report()
             except Exception as e:  # noqa: BLE001 - Junto may be closed; keep the last answer
                 log.debug("Junto T2 settings check failed: %s", e)
@@ -234,6 +239,42 @@ class JuntoClient:
     @classmethod
     def knows(cls, source: str) -> bool:
         return cls._find_known(source) is not None
+
+    # ── The memory the user shares with their agents ─────────────────────────
+
+    async def refresh_memory(self) -> None:
+        async with self._client() as http:
+            for name, reader in (("memory", "t2"), ("agent_memory", self.own_agent.lower())):
+                if reader:
+                    r = await http.get("/memory/brief", params={"for": reader})
+                    setattr(JuntoClient, name, str(r.json().get("text") or "") if r.status_code == 200 else "")
+
+    async def _memory(self, method: str, path: str, **kwargs) -> dict:
+        async with self._client() as http:
+            r = await http.request(method, f"/memory{path}", **kwargs)
+        if r.status_code == 404 and "error" not in r.text:
+            raise JuntoError("Junto is running an older version; restart the Junto app to use memory")
+        if r.status_code == 404 and r.json().get("error") == "Not found":
+            raise JuntoError("Junto is running an older version; restart the Junto app to use memory")
+        if r.status_code in (404, 409, 422):
+            raise JuntoError(str(r.json().get("error") or "Junto couldn't save that"))
+        r.raise_for_status()
+        return r.json()
+
+    async def recall(self, about: str) -> list[dict]:
+        return list((await self._memory("GET", "/search", params={"q": about})).get("facts") or [])
+
+    async def remember(self, file: str, text: str) -> None:
+        await self._memory("POST", "/lines", json={"file": file, "text": text, "via": "voice"})
+        await self.refresh_memory()
+
+    async def forget(self, file: str, text: str) -> None:
+        await self._memory("POST", "/lines/remove", json={"file": file, "text": text, "via": "voice"})
+        await self.refresh_memory()
+
+    async def goals(self) -> list[str]:
+        files = (await self._memory("GET", "")).get("files") or []
+        return [line["text"] for f in files if f.get("name") == "goals.md" for line in f.get("lines") or []]
 
     # ── Requests waiting for the user ────────────────────────────────────────
 

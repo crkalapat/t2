@@ -49,6 +49,18 @@ def _request_tools() -> list[dict]:
              ("room", "message"), room="The room they named", message="What to say there, in the user's words"),
         tool("last_reply", "The last thing an agent wrote, for \"what did Codex say?\". If it's long, give the short version.",
              ("agent",), agent="The agent they named"),
+        {"name": "remember", "description": "Save one fact to the memory the user shares with all their agents, when they ask you to.",
+         "parameters": {"type": "OBJECT", "properties": {
+             "text": {"type": "STRING", "description": "One short fact, in the user's words"},
+             "file": {"type": "STRING", "enum": ["about-me", "preferences", "goals", "projects", "people"]}},
+             "required": ["text", "file"]}},
+        tool("forget", "Take something out of that memory, when the user asks you to.", ("about",), about="What to forget"),
+        tool("recall", "Look something up in that memory, for \"what do you know about...?\"", about="What about; empty for everything"),
+        {"name": "propose_goals", "description": "End of a check-in: prepare a change to the user's goals. Read them what it returns.",
+         "parameters": {"type": "OBJECT", "properties": {
+             "add": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "New goals, in their words"},
+             "remove": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Goals to take out, as written"}}}},
+        tool("save_goals", "The user just said yes to the change propose_goals described."),
     ]
 
 
