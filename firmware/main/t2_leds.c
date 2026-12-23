@@ -669,6 +669,14 @@ void t2_leds_clear_strip_states(void)
     t2_leds_notify_change();
 }
 
+bool t2_leds_strip_finished(void)
+{
+    for (int slot = 0; slot < 4; slot++) {
+        if (s_strips[slot].assigned && s_strips[slot].state >= T2_STRIP_DONE) return true;
+    }
+    return false;
+}
+
 void t2_leds_trigger_wake_instant(void)
 {
     s_wake_flash_us = esp_timer_get_time();

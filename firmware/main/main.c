@@ -694,8 +694,9 @@ static void conductor_task(void *arg)
                     t2_link_send_stop(false);
                     t2_status_set_state(T2_STATE_IDLE);
                     t2_leds_notify_change();
-                } else if (st.task_state == T2_TASK_READY) {
-                    /* Quiet mode: tap Action to read out waiting agent result */
+                } else if (st.task_state == T2_TASK_READY ||
+                           (st.state == T2_STATE_IDLE && t2_leds_strip_finished())) {
+                    /* Tap Action to hear waiting agent updates and clear the glow */
                     t2_link_send_read_held();
                 } else if (st.state == T2_STATE_LISTENING) {
                     s_quiet_wake_us = 0;

@@ -46,6 +46,8 @@ typedef enum {
 void t2_leds_set_strip(int slot, bool assigned, uint8_t r, uint8_t g, uint8_t b);
 void t2_leds_set_strip_state(int slot, t2_strip_state_t state);
 void t2_leds_clear_strip_states(void);
+/* True while a side shows a finished (done or failed) agent the user hasn't acknowledged. */
+bool t2_leds_strip_finished(void);
 /* Idle glow, as 0-255 LED channel values; fractions dither across the ring. Not saved. */
 void t2_leds_set_glow(float r, float g, float b);
 void t2_leds_get_glow(float out[3]);
