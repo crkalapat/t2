@@ -81,6 +81,39 @@ If T2 is offline, Core holds the note until it reconnects.
 
 4. Test without an AI: `./t2-notify-mcp --test "hello from my agent"`.
 
-The agent sees one tool, `notify_t2(message, status="done"|"failed", source)`. It runs on the
-machine where the AI runs, so web-only assistants (ChatGPT, claude.ai) can't use it yet; they
+The agent sees two tools: `notify_t2(message, status="done"|"failed", source)` for a message you
+hear, and `update_t2_status(status="started"|"done"|"failed"|"idle", source)`, which only changes
+the lights. The server runs on the machine where the AI runs, so web-only assistants (ChatGPT, claude.ai) can't use it yet; they
 need a remote MCP URL.
+
+## Agent status on the lights
+
+T2 shows when your agents start and finish work, even if you gave them the work in their own app.
+An agent with a side of the ring (Junto → T2 → light strips) uses that side; the rest share the
+whole ring.
+
+| Light | Meaning |
+|---|---|
+| Moving in the agent's color | Working |
+| Green | Finished. Tap Action, or ask "what happened?", to hear it and clear it. A task under 10 seconds clears itself after 6. |
+| Red | Failed |
+
+These reports never make a sound. T2 chimes for work you asked for through it, and for `notify_t2`.
+The reports come from:
+
+- **Junto**, for any agent working there. Nothing to set up; `live_status = false` under `[junto]`
+  turns it off.
+- **Hooks**, for Claude Code and Codex in their own apps. The app reports every task itself, so
+  the agent can't forget. Print the settings, then merge them into the file shown:
+
+  ```bash
+  ./t2-notify-mcp --print-config claude-hooks   # ~/.claude/settings.json (needs Claude Code 2.1.335+)
+  ./t2-notify-mcp --print-config codex-hooks    # ~/.codex/hooks.json, then approve them with /hooks in Codex
+  ```
+
+  They send the event, session id and project folder name, never your prompt or the reply.
+- **The `update_t2_status` MCP tool**, for other agents. It depends on the agent remembering to call it.
+- **Any script:** `./t2-notify-mcp --status started --source "Backup"`, then `--status done`.
+
+Several sessions of one agent count together: it shows as working until the last one ends. A task
+that never reports an end clears after 2 hours (30 minutes over MCP, 20 for a voice request).

@@ -8,6 +8,7 @@ answers. A ChatGPT Dot is woken by Junto's event push, but each turn still takes
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 import httpx
+from websockets.asyncio.client import connect
 
 from .config import JuntoCfg
 
@@ -29,6 +31,12 @@ log = logging.getLogger("franklin.junto")
 # Agents that work for minutes: T2 hands them the task and they ping it (notify_t2) when done
 CODING_KINDS = {"claude-code", "codex", "fx"}
 RECENT_LIMIT = 40
+STATUS_SETTLE_S = 1.5     # an agent that starts its next run this soon never looked finished
+JUNTO_GONE_S = 90.0       # Junto unreachable this long: stop showing its agents as working
+
+
+def _plain(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
 class JuntoClient:
@@ -182,6 +190,109 @@ class JuntoClient:
             if any(want.startswith(k) or k.startswith(want) for k in keys):
                 partial.append(int(strip["slot"]))
         return partial[0] if len(partial) == 1 else None
+
+    @classmethod
+    def _find_known(cls, source: str) -> dict | None:
+        """The Junto agent a report is from, by handle, name, or (when only one fits) kind."""
+        want = _plain(source)
+        agents = [a for a in cls._t2.get("agents") or [] if isinstance(a, dict) and a.get("handle")]
+        agents += [s for s in cls._t2.get("light_strips") or [] if isinstance(s, dict) and s.get("handle")]
+        if not want:
+            return None
+        for a in agents:
+            if want in (_plain(a["handle"]), _plain(a.get("name", ""))):
+                return a
+        for fits in (lambda a: want == _plain(a.get("kind", "")),
+                     lambda a: any(len(k) > 1 and (want.startswith(k) or (len(want) > 2 and k.startswith(want)))
+                                   for k in (_plain(a["handle"]), _plain(a.get("name", ""))))):
+            found = {str(a["handle"]).lower(): a for a in reversed(agents) if fits(a)}
+            if len(found) == 1:
+                return next(iter(found.values()))
+        return None
+
+    @classmethod
+    def identify(cls, source: str) -> tuple[str, str]:
+        """(key, spoken name) for an agent. Reports about one agent share a key, however it names
+        itself: "Claude Code" from its hooks and "claude" from Junto."""
+        agent = cls._find_known(source)
+        if agent is None:
+            return source.strip().lower() or "agent", source.strip() or "Your agent"
+        handle = str(agent["handle"]).strip().lstrip("@").lower()
+        return handle, str(agent.get("name") or handle)
+
+    @classmethod
+    def allows(cls, key: str) -> bool:
+        """Whether T2 shows this Junto agent: the user lets T2 use it, or gave it a side."""
+        handles = {str(a.get("handle", "")).lower() for a in cls._allowed_agents() + (cls._t2.get("light_strips") or [])}
+        return key in handles
+
+    @classmethod
+    def knows(cls, source: str) -> bool:
+        return cls._find_known(source) is not None
+
+    async def watch_agents(self, on_status: Callable[[dict, str], Awaitable[None]],
+                           on_gone: Callable[[], Awaitable[None]]) -> None:
+        """Follow Junto's live events and report when its agents start and finish work:
+        on_status(agent, "started" | "done" | "failed" | "idle")."""
+        url = re.sub(r"^http", "ws", self.cfg.url.rstrip("/")) + "/api/v1/ws"
+        headers = {"Authorization": f"Bearer {self.cfg.token}"}
+        lost_at: float | None = None
+        wait = 5.0
+        while True:
+            settling: dict[str, asyncio.Task] = {}
+            try:
+                async with connect(url, additional_headers=headers, open_timeout=10, max_size=None) as ws:
+                    log.info("Following Junto's agents")
+                    lost_at, wait = None, 5.0
+                    async for raw in ws:
+                        await self._follow_status(raw, settling, on_status)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - Junto may be closed; keep trying
+                log.debug("Junto live events unavailable: %s", e)
+            finally:
+                for task in settling.values():
+                    task.cancel()
+            now = time.monotonic()
+            lost_at = lost_at if lost_at is not None else now
+            if now - lost_at >= JUNTO_GONE_S:
+                await on_gone()
+            await asyncio.sleep(wait)
+            wait = min(30.0, wait * 1.5)
+
+    async def _follow_status(self, raw: str | bytes, settling: dict[str, asyncio.Task],
+                             on_status: Callable[[dict, str], Awaitable[None]]) -> None:
+        event = json.loads(raw)
+        if not isinstance(event, dict) or event.get("t") != "agent.status":
+            return
+        agent_id, status = str(event.get("agentId") or ""), event.get("status")
+
+        def find() -> dict | None:
+            return next((a for a in JuntoClient._t2.get("agents") or [] if a.get("id") == agent_id), None)
+
+        agent = find()
+        if agent is None and status == "working":
+            await self._refresh_settings_once()         # added since the last 30 s check
+            agent = find()
+        if agent is None:
+            return
+        pending = settling.pop(agent_id, None)
+        if pending is not None:
+            pending.cancel()
+        if status == "working":
+            await on_status(agent, "started")
+        elif status in ("online", "error", "offline"):
+            # "blocked" (it needs the user) is neither: the task is still open
+            result = {"error": "failed", "offline": "idle"}.get(status, "done")
+            if status == "online" and event.get("detail") == "Stopped":
+                result = "idle"                         # the user cancelled it
+
+            async def settle() -> None:
+                await asyncio.sleep(STATUS_SETTLE_S)
+                settling.pop(agent_id, None)
+                await on_status(agent, result)
+
+            settling[agent_id] = asyncio.create_task(settle())
 
     @staticmethod
     def strip_rgb(color: str) -> tuple[int, int, int]:

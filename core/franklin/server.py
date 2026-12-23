@@ -19,6 +19,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from .agent import AgentClient
+from .board import AgentBoard, Change, Finished, HeldUpdates
 from .classic import ClassicSpeech
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
@@ -36,6 +37,7 @@ FIRST_ASK_S = 8.0
 WORKING_MAX_S = 20 * 60      # stop T2's working animation if a coding agent never pings
 MIN_SPIN_S = 2.0             # show the working animation at least this long before "done"
 STRIP_CHIME_AFTER_S = 10.0   # only chime when an agent's light-strip task took longer than this
+QUICK_DONE_S = 6.0           # a quick task nobody asked to hear about glows green only this long
 TASK_FAILED_PULSE_S = 2.0    # how long T2 shows a failed task before returning to idle glow
 ANSWER_START_S = 3.0         # the voice model must start reading an agent's answer within this
 WAKE_RECORD_SECONDS = 30.0
@@ -91,6 +93,9 @@ class ConversationMemory:
 
 class T2DeviceSession:
     """Handles one connected T2 ESP32-S3 unit over Franklin Link."""
+
+    # Set by run_server: agents working right now, shared by every T2 and kept across reconnects
+    board: AgentBoard | None = None
 
     def __init__(
         self,
@@ -156,7 +161,12 @@ class T2DeviceSession:
         self._ring_jobs: set[str] = set()        # delegated jobs using the whole-ring fallback
         self._strip_jobs: dict[str, str] = {}    # delegated jobs using an assigned strip
         self._held_results: list[str] = []      # Quiet mode waiting announcements
-        self._agents_working: dict[str, float] = {}   # coding agents on a task -> when they started
+        self._agents_working: dict[str, float] = {}   # agents on a task -> when they started
+        self._voice_targets: dict[str, str] = {}      # delegated jobs waiting on a Junto agent's reply
+        self._finished: dict[str, Finished] = {}      # agents whose green/red glow is still showing
+        self._auto_notes: dict[str, str] = {}         # each agent's latest automatic note in _held_results
+        self._ring_ready = False                      # something else waits behind the whole-ring glow
+        self._light_tasks: set[asyncio.Task] = set()
         self._cancelled_calls: set[str] = set()  # tool calls the voice model dropped mid-run
         self._model_audio_at = 0.0               # last time it sent real (not silent) audio
         self._session_closed_at = 0.0           # the working animation only shows once a session closes
@@ -222,10 +232,10 @@ class T2DeviceSession:
     # ── Franklin Link framing ────────────────────────────────────────────────
 
     async def send_json(self, obj: dict) -> bool:
-        if (obj.get("type") == "task" and obj.get("state") == "none"
-                and any(self._strip_slot(agent) is None for agent in self._agents_working)):
-            # Only unassigned background agents need the whole-ring waiting animation.
-            obj = {"type": "task", "state": "waiting", "progress": 0.0}
+        if obj.get("type") == "task" and obj.get("state") == "ready":
+            self._ring_ready = True         # a result is held (quiet mode)
+        elif obj.get("type") == "task" and obj.get("state") == "none":
+            obj = self._resting_task()
         if obj.get("type") == "task":
             self._task_last = str(obj.get("state", "none"))
         try:
@@ -427,9 +437,74 @@ class T2DeviceSession:
             r, g, b = JuntoClient.strip_rgb(strip.get("color", ""))
             slots.append({"slot": int(strip["slot"]), "r": r, "g": g, "b": b})
         await self.send_json({"type": "strips", "slots": slots})
+        # T2 rests a side whose owner or color changed, so show again what its agent is doing
+        for key in set(self._agents_working) | set(self._finished):
+            if self._strip_slot(key) is not None:
+                await self._show_agent(key)
 
     async def _set_strip_state(self, slot: int, state: str) -> None:
         await self.send_json({"type": "strip_state", "slot": slot, "state": state})
+
+    def _resting_task(self) -> dict:
+        """What the whole ring shows between conversations: an agent without its own side is
+        working, something finished, or nothing."""
+        if any(self._strip_slot(agent) is None for agent in self._agents_working):
+            return {"type": "task", "state": "waiting", "progress": 0.0}
+        if self._ring_ready or any(self._strip_slot(agent) is None for agent in self._finished):
+            return {"type": "task", "state": "ready", "progress": 1.0}
+        return {"type": "task", "state": "none", "progress": 0.0}
+
+    async def _show_agent(self, key: str) -> None:
+        """Bring one agent's lights up to date: its own side, or the whole ring if it has none."""
+        slot = self._strip_slot(key)
+        if slot is not None:
+            done = self._finished.get(key)
+            await self._set_strip_state(
+                slot, "working" if key in self._agents_working else done.status if done else "idle")
+        elif not self._ring_jobs:       # a request in progress owns the ring; it rests afterwards
+            await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+
+    def _hold_note(self, note: str, key: str, auto: bool) -> None:
+        """Keep a note for "what happened?". Only the latest automatic one per agent matters."""
+        self._drop_auto_note(key)
+        self._held_results.append(note)
+        if auto:
+            self._auto_notes[key] = note
+
+    def _drop_auto_note(self, key: str) -> None:
+        old = self._auto_notes.pop(key, None)
+        if old in self._held_results:
+            self._held_results.remove(old)
+
+    async def _take_updates(self) -> list[str]:
+        """The user is hearing the waiting updates: return them and clear their lights."""
+        notes, self._held_results = self._held_results, []
+        self._auto_notes.clear()
+        self._finished.clear()
+        self._ring_ready = False
+        await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+        await self._clear_strips()
+        return notes
+
+    def _restore_from_board(self) -> list[str]:
+        """Take over from the last connection: agents still working, and updates never heard."""
+        if self.board is None:
+            return []
+        for key, _label in self.board.working():
+            self._agents_working.setdefault(key, time.monotonic())
+        held, self.board.held = self.board.held, None
+        if held is not None:
+            self._held_results = held.notes + self._held_results
+            self._auto_notes.update(held.auto_notes)
+            self._finished.update(held.finished)
+            self._ring_ready = self._ring_ready or held.ring_ready
+        return list(set(self._agents_working) | set(self._finished))
+
+    def _leave_on_board(self) -> None:
+        finished = {key: done for key, done in self._finished.items()
+                    if done.sticky or key in self._auto_notes}
+        if self.board is not None and (self._held_results or finished):
+            self.board.held = HeldUpdates(self._held_results, self._auto_notes, finished, self._ring_ready)
 
     async def _clear_strips(self) -> None:
         await self.send_json({"type": "strips_clear"})
@@ -463,6 +538,11 @@ class T2DeviceSession:
         if slot is None:
             return
         await self._set_strip_state(slot, status)
+        if status != "idle" and not self.quiet_mode:
+            # Its answer is about to be read aloud, so the glow has nothing left to announce
+            key = source.strip().lower()
+            shown = self._finished[key] = Finished(status, sticky=False)
+            self._run_light_task(self._fade_quick_done(key, shown))
         if status != "idle" and time.monotonic() - started > STRIP_CHIME_AFTER_S:
             await self.send_json({"type": "sound", "id": "error" if status == "failed" else "done"})
 
@@ -473,6 +553,8 @@ class T2DeviceSession:
         key = name.strip().lower() or "agent"
         started = time.monotonic()
         self._agents_working[key] = started
+        if self.board is not None:
+            self.board.start(key, JuntoClient.identify(name)[1], "voice")
         slot = self._strip_slot(name)
         if slot is not None:
             await self._start_strip(name, job_key)
@@ -481,6 +563,8 @@ class T2DeviceSession:
 
         async def expire() -> None:
             await asyncio.sleep(WORKING_MAX_S)
+            if self.board is not None:
+                return                  # the board ends it, unless the agent reports otherwise
             if self._agents_working.get(key) == started:
                 del self._agents_working[key]
                 log.info("%s never pinged T2; clearing its working animation", name)
@@ -492,6 +576,12 @@ class T2DeviceSession:
         asyncio.create_task(expire())
         return started
 
+    def _forget_working(self, key: str) -> None:
+        """A voice handoff failed before the agent got it."""
+        self._agents_working.pop(key, None)
+        if self.board is not None:
+            self.board.stop(key, key, "voice")
+
     def _working_key(self, source: str) -> str | None:
         key = source.strip().lower()
         if key in self._agents_working:
@@ -499,11 +589,12 @@ class T2DeviceSession:
         slot = self._strip_slot(source)
         if slot is not None:
             return next((agent for agent in self._agents_working if self._strip_slot(agent) == slot), None)
-        if len(self._agents_working) == 1:
+        if len(self._agents_working) == 1 and not JuntoClient.knows(source):
             return next(iter(self._agents_working))   # it named itself differently ("Claude Code")
         return None
 
-    async def _finish_after_spin(self, key: str, status: str, source: str | None = None) -> None:
+    async def _finish_after_spin(self, key: str, status: str, source: str | None = None,
+                                 auto: bool = False, elapsed: float | None = None) -> None:
         """Let the working animation show for MIN_SPIN_S before "done": a quick agent otherwise
         finished while the session was still closing, and the spin never showed."""
         started = self._agents_working.get(key, time.monotonic())
@@ -517,45 +608,87 @@ class T2DeviceSession:
             return
         self._agents_working.pop(key, None)
         await self._announce_finish(status, key if self._strip_slot(key) is not None else source or key,
-                                    elapsed=time.monotonic() - started)
+                                    elapsed=time.monotonic() - started if elapsed is None else elapsed,
+                                    auto=auto)
 
-    async def _announce_finish(self, status: str, source: str | None = None, elapsed: float | None = None) -> None:
+    async def _announce_finish(self, status: str, source: str | None = None, elapsed: float | None = None,
+                               auto: bool = False) -> None:
         slot = self._strip_slot(source)
+        key = (source or "agent").strip().lower()
+        failed = status == "failed"
+        self._agents_working.pop(key, None)
         # For strip-assigned agents, only chime if the task ran long (or we don't know how long).
-        chime = slot is None or elapsed is None or elapsed > STRIP_CHIME_AFTER_S
-        if status == "failed":
-            if chime:
-                await self.send_json({"type": "sound", "id": "error"})
-            if slot is None and self._provider is None and self._state == "idle":
-                await self.set_state("error")
-                await asyncio.sleep(1.6)
-                if self._state == "error":
-                    await self.set_state("idle")
-        elif chime:
-            await self.send_json({"type": "sound", "id": "done"})
-        if slot is not None:
-            # This agent owns a side of the ring: only that side glows green/red.
-            await self._set_strip_state(slot, "failed" if status == "failed" else "done")
-        else:
-            await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+        # Work the user didn't ask T2 to follow only changes the lights: no surprise beeps.
+        if not auto and (slot is None or elapsed is None or elapsed > STRIP_CHIME_AFTER_S):
+            await self.send_json({"type": "sound", "id": "error" if failed else "done"})
+        if failed and slot is None and self._provider is None and self._state == "idle":
+            await self.set_state("error")
+            await asyncio.sleep(1.6)
+            if self._state == "error":
+                await self.set_state("idle")
+        if key in self._agents_working:
+            return                      # already on its next task
+        shown = Finished("failed" if failed else "done", sticky=not auto)
+        self._finished[key] = shown
+        await self._show_agent(key)
+        if auto and not failed and elapsed is not None and elapsed <= STRIP_CHIME_AFTER_S:
+            # Quick and unasked for: a short green, not a glow someone has to dismiss
+            self._drop_auto_note(key)
+            self._run_light_task(self._fade_quick_done(key, shown))
+
+    def _run_light_task(self, work) -> None:
+        task = asyncio.create_task(work)
+        self._light_tasks.add(task)
+        task.add_done_callback(self._light_tasks.discard)
+
+    async def _fade_quick_done(self, key: str, shown: Finished) -> None:
+        await asyncio.sleep(QUICK_DONE_S)
+        if self._finished.get(key) is shown:
+            del self._finished[key]
+            await self._show_agent(key)
 
     async def notify_agent(self, status: str, source: str, message: str) -> None:
         """An outside agent (through the T2 MCP tool) says it finished. T2 chimes and the ring
         breathes green until the user taps Action, which reads the note aloud. A failure flashes
         red first. Nothing is spoken unasked, so it never talks over a conversation."""
-        if status == "failed":
-            note = f"{source} ran into a problem" + (f": {message}" if message else ".")
+        await self._agent_finished(Change(status, JuntoClient.identify(source)[0], source, message, auto=False))
+
+    async def show_agent_change(self, change: Change) -> None:
+        """Show an agent starting or finishing work, whoever gave it the work."""
+        if change.status == "started":
+            self._agents_working[change.key] = time.monotonic()
+            finished = self._finished.get(change.key)
+            if finished is not None and not finished.sticky:
+                del self._finished[change.key]
+            self._drop_auto_note(change.key)
+            await self._show_agent(change.key)
+        elif change.status == "idle":
+            if self._agents_working.pop(change.key, None) is not None:
+                await self._show_agent(change.key)
         else:
-            note = f"{source} is done" + (f": {message}" if message else ".")
+            await self._agent_finished(change)
+
+    async def _agent_finished(self, change: Change) -> None:
+        failed = change.status == "failed"
+        note = f"{change.label} " + ("ran into a problem" if failed else "is done")
+        if change.where:
+            note += f" in {change.where}"
+        if change.message:
+            note += f": {change.message}"
         if not note.endswith((".", "!", "?")):
             note += "."
-        self._held_results.append(note)
-        key = self._working_key(source)
+        self._hold_note(note, change.key, change.auto)
+        if change.still_working:                # another task of his is still running
+            await self.send_json({"type": "sound", "id": "error" if failed else "done"})
+            self._finished[change.key] = Finished("failed" if failed else "done", sticky=True)
+            await self._show_agent(change.key)
+            return
+        key = self._working_key(change.key)
         if key is not None:
             # Return now (the agent's tool call is waiting); chime once the spin has shown
-            asyncio.create_task(self._finish_after_spin(key, status, source))
+            self._run_light_task(self._finish_after_spin(key, change.status, change.key, change.auto, change.elapsed))
             return
-        await self._announce_finish(status, source)
+        await self._announce_finish(change.status, change.key, change.elapsed, change.auto)
 
     async def _speak_classic(self, text: str, tint: str = "none") -> bool:
         if not text.strip():
@@ -884,13 +1017,15 @@ class T2DeviceSession:
                 log.info("Asking the team in Junto (code=%s, dot=%s)", bool(coding), bool(dot_req))
                 coder_started = await self._agent_started(coder, key) if coder_strip else None
                 dot_started = await self._start_strip(dot, key) if dot_strip else None
+                if dot_req:
+                    self._voice_targets[key] = JuntoClient.identify(dot)[0]
                 try:
                     result = await self.junto.ask_team(coding, dot_req, on_progress=team_progress)
                 except BaseException:
                     if dot_started is not None:
                         await self._finish_strip(dot, dot_started, "failed")
                     if not dot_req and coder_started is not None and self._agents_working.get(coder) == coder_started:
-                        self._agents_working.pop(coder, None)
+                        self._forget_working(coder)
                         await self._finish_strip(coder, coder_started, "failed")
                     raise
                 self._last_activity = time.monotonic()
@@ -938,11 +1073,11 @@ class T2DeviceSession:
 
             # 0. "What happened?" / "status report": read waiting agent notes and clear T2's glow
             if tool_name == "get_agent_updates":
-                notes, self._held_results = self._held_results, []
-                if notes:
-                    await self.send_json({"type": "task", "state": "none", "progress": 0.0})
-                await self._clear_strips()
+                notes = await self._take_updates()
                 log.info("Agent updates read in conversation (%d)", len(notes))
+                busy = sorted(JuntoClient.identify(key)[1] for key in self._agents_working)
+                if busy:
+                    notes.append(f"Still working: {', '.join(busy)}.")
                 await provider.send_tool_result(
                     call_id, tool_name, " ".join(notes) if notes else "No new updates from the user's agents.")
                 return
@@ -1007,6 +1142,8 @@ class T2DeviceSession:
                 agent_ref = str(default.get("handle") or target)
                 coding = default.get("kind") in CODING_KINDS
                 log.info("Asking T2's default agent %s in Junto", target)
+                if not coding:
+                    self._voice_targets[key] = JuntoClient.identify(agent_ref)[0]
                 if self._strip_slot(agent_ref) is not None:
                     # Strip-assigned: only its side cycles while it works.
                     show_ring = False
@@ -1026,13 +1163,13 @@ class T2DeviceSession:
                         agent_key = agent_ref.strip().lower()
                         if not coding or self._agents_working.get(agent_key) == strip_started:
                             if coding:
-                                self._agents_working.pop(agent_key, None)
+                                self._forget_working(agent_key)
                             await self._finish_strip(strip_agent, strip_started, "failed")
                     raise
                 if coding:
                     handed_off = True
                     if show_ring:
-                        await self._agent_started(target)
+                        await self._agent_started(agent_ref)
                     # Nothing left to talk about: close right after "fx is on it", so the
                     # working animation shows instead of T2 listening
                     self._command_turn, self._conversational = True, False
@@ -1051,6 +1188,7 @@ class T2DeviceSession:
             elif to_junto:
                 log.info("Asking %s in Junto", self.cfg.junto.agent_name)
                 agent_ref = self.cfg.junto.agent_handle
+                self._voice_targets[key] = JuntoClient.identify(agent_ref)[0]
                 if self._strip_slot(agent_ref) is not None:
                     show_ring = False
                     strip_agent = agent_ref
@@ -1128,6 +1266,7 @@ class T2DeviceSession:
         finally:
             self._ring_jobs.discard(key)
             self._strip_jobs.pop(key, None)
+            self._voice_targets.pop(key, None)
             self._active_jobs.pop(key, None)
 
     async def _exec_named_skill(self, name: str, args: dict) -> SkillResult:
@@ -1347,8 +1486,11 @@ class T2DeviceSession:
             await self.set_state("idle")
             # A fresh connection starts with no task state; clear any failed/ready animation left
             # in T2 from a session that dropped before it could be cleared.
+            returning = self._restore_from_board()
             await self.send_json({"type": "task", "state": "none", "progress": 0.0})
             await self.send_strip_config()
+            if returning:
+                log.info("Showing T2 what its agents are doing: %s", ", ".join(sorted(returning)))
 
         elif t == "wake":
             source = str(msg.get("source", "voice"))
@@ -1433,6 +1575,7 @@ class T2DeviceSession:
                 for task in list(self._active_jobs.values()):
                     task.cancel()
                 self._active_jobs.clear()
+                self._ring_ready = False
                 self.memory.reset()
                 self.agent.reset_session()
                 await self._close_duplex("user_cancel_all", enter_standby=False)
@@ -1448,9 +1591,7 @@ class T2DeviceSession:
                 await self._close_duplex("hw_muted", enter_standby=False)
 
         elif t == "read_held":
-            texts, self._held_results = self._held_results, []
-            await self.send_json({"type": "task", "state": "none", "progress": 0.0})
-            await self._clear_strips()
+            texts = await self._take_updates()
             if texts:
                 await self._speak_classic(" ".join(texts), tint="done")
 
@@ -1523,7 +1664,10 @@ class T2DeviceSession:
         finally:
             if self._owns_skills:
                 self.skills.stop()
-            owned_tasks = list(self._active_jobs.values())
+            self._leave_on_board()
+            owned_tasks = list(self._active_jobs.values()) + list(self._light_tasks)
+            for task in list(self._light_tasks):
+                task.cancel()
             for attr in (
                 "_pending_wake_timer", "_pending_wake_finalize_task",
                 "_classic_silence_task", "_classic_turn_task",
@@ -1563,22 +1707,70 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
 
     pending_notes: list[tuple[str, str, str]] = []   # Notifications that arrived with no T2 online
 
+    board = T2DeviceSession.board = AgentBoard()
+
+    async def show(change: Change | None) -> int:
+        """Show a change in an agent's work on every connected T2; returns how many."""
+        if change is None:
+            return 0
+        live = list(sessions)
+        for result in await asyncio.gather(*(s.show_agent_change(change) for s in live), return_exceptions=True):
+            if isinstance(result, Exception):
+                log.warning("Couldn't show %s on T2: %s", change.label, result)
+        return len(live)
+
+    async def handle_status(msg: dict, source: str, message: str) -> int:
+        """An agent's own start/finish report (its hooks, or the update_t2_status tool)."""
+        key, _name = JuntoClient.identify(source)
+        task = str(msg.get("task") or "").strip()[:120]
+        task = task if task.startswith(("hook:", "mcp:")) else f"hook:{task or 'default'}"
+        status = str(msg.get("status", "")).lower()
+        try:
+            at = float(msg.get("at") or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        if status == "started":
+            change = board.start(key, source, task, at)
+        elif status in ("done", "failed"):
+            where = " ".join(str(msg.get("where") or "").split())[:60]
+            change = board.finish(key, source, task, status, message, where, at=at)
+        else:
+            change = board.stop(key, source, task, at)
+        log.info("%s reports %s (%s)", source, status, change.status if change else "no change to show")
+        return await show(change)
+
     async def handle_notifier(ws: ServerConnection) -> None:
-        """One agent notification: {"type":"notify","status":"done|failed","source":..,"message":..}"""
+        """One report from an agent. A message for the user:
+        {"type":"notify","status":"done|failed","source":..,"message":..,"task":..}
+        or its automatic status, which only changes the lights:
+        {"type":"agent_status","status":"started|done|failed|idle","source":..,"task":..,"at":ms}"""
         try:
             msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-            if not isinstance(msg, dict) or msg.get("type") != "notify":
+            if not isinstance(msg, dict) or msg.get("type") not in ("notify", "agent_status"):
                 raise ValueError("not a notify message")
+            if msg["type"] == "agent_status" and msg.get("status") not in ("started", "done", "failed", "idle"):
+                raise ValueError("unknown status")
         except (asyncio.TimeoutError, ValueError, TypeError, ConnectionClosed):
             await ws.close(4400, "Expected one notify message")
             return
-        status = "failed" if str(msg.get("status", "")).lower() == "failed" else "done"
         source = " ".join(str(msg.get("source") or "Your agent").split())[:60] or "Your agent"
         message = " ".join(str(msg.get("message") or "").split())[:500]
+        if msg["type"] == "agent_status":
+            await handle_status(msg, source, message)
+            try:
+                await ws.send(json.dumps({"ok": True, "delivered": len(sessions), "queued": False}))
+                await ws.close()
+            except ConnectionClosed:
+                pass
+            return
+        status = "failed" if str(msg.get("status", "")).lower() == "failed" else "done"
         live = list(sessions)
+        key, _name = JuntoClient.identify(source)
+        if not JuntoClient.knows(source):
+            key = board.only_voice_task() or key        # it named itself differently ("Claude Code")
+        change = board.finish(key, source, str(msg.get("task") or "")[:120], status, message, auto=False)
         if live:
-            await asyncio.gather(*(s.notify_agent(status, source, message) for s in live),
-                                 return_exceptions=True)
+            await show(change)
         elif msg.get("queue") is False:
             # The sender tries another Core next (T2 may be on Wi-Fi there): don't hold a copy here
             log.info("Agent notification from %s: no T2 here, not queued", source)
@@ -1622,6 +1814,37 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
 
     JuntoClient.on_settings = _settings_changed
 
+    async def junto_status(agent: dict, status: str) -> None:
+        """An agent's status in Junto changed, whoever gave it the work there."""
+        key, label = JuntoClient.identify(str(agent.get("handle") or agent.get("name") or ""))
+        task = f"junto:{agent.get('id')}"
+        if status == "started":
+            # A question asked through T2 already shows, and its answer is about to be read out
+            if board.is_open(key, task) or any(key in s._voice_targets.values() for s in list(sessions)):
+                return
+            if not JuntoClient.allows(key):
+                return
+            await show(board.start(key, label, task))
+        elif status in ("done", "failed"):
+            await show(board.finish(key, label, task, status))
+        else:
+            await show(board.stop(key, label, task))
+
+    async def junto_gone() -> None:
+        for change in board.drop_junto():
+            await show(change)
+
+    async def end_stale_tasks() -> None:
+        while True:
+            await asyncio.sleep(30.0)
+            for change in board.expire():
+                log.info("%s never said it finished; clearing its lights", change.label)
+                await show(change)
+
+    background = [asyncio.create_task(end_stale_tasks())]
+    if cfg.junto.live_status and cfg.junto.url and cfg.junto.token:
+        background.append(asyncio.create_task(JuntoClient(cfg.junto).watch_agents(junto_status, junto_gone)))
+
     async def deliver_reminder(text: str) -> None:
         if not sessions:
             raise RuntimeError("No T2 is connected; reminder will be retried")
@@ -1656,6 +1879,9 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
         async with serve(handler, cfg.host, cfg.port, max_size=None, ping_interval=20, ping_timeout=15):
             await asyncio.Future()
     finally:
+        for task in background:
+            task.cancel()
+        T2DeviceSession.board = None
         reminder_task = skills._reminder_task
         skills.stop()
         if reminder_task:

@@ -71,6 +71,7 @@ url = "http://127.0.0.1:8794"
 agent_handle = "dot"
 agent_name = "Dot"
 timeout_s = 120
+live_status = true                   # T2's lights follow every agent working in Junto, not only T2's requests
 
 [wake]
 stage2_enabled = true

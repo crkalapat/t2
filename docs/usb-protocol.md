@@ -79,7 +79,7 @@ Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
 - **T2 to Core:** `hello`, `wake`, `barge_in`, `vad`, `stop`, `mute`, `volume`,
   `read_held`, `wifi_scan_result`, `config_saved`
 - **Core to T2:** `state`, `live`, `task`, `audio_stop`, `wake_reject`, `sound`,
-  `set_volume`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `stream_ctrl`,
+  `wake_accept`, `set_volume`, `set_brightness`, `set_lights`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `stream_ctrl`,
   `record_ctrl`, `wifi_scan`, `config_update`, `strips`, `strip_state`, `strips_clear`
 
 `record_ctrl` (`{"recording": true, "seconds": 30}`) is accepted only in USB Link mode. While
@@ -89,7 +89,8 @@ if the USB link drops or the window expires.
 
 `strips` assigns agents to sides of the ring (`slots`: `{slot, r, g, b}` for slot 0=top,
 1=right, 2=bottom, 3=left; missing sides clear). `strip_state` sets one side's state
-(`working`, `done`, `failed`, `idle`) and `strips_clear` returns every side to idle. A `done`
+(`working`, `done`, `failed`, `idle`) and `strips_clear` returns every side to idle. Changing a
+side's owner or color also returns it to idle, so Core sends its state again. A `done`
 side glows green until cleared; the others keep the normal ring scene.
 
 `wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
@@ -146,3 +147,19 @@ because Core then owns the serial port; otherwise Junto talks to T2 directly wit
 | `POST /api/provider` | Switches the voice provider (`openai_live` or `gemini_live`) |
 | `GET /api/device/scan` | Wi-Fi scan from the plugged-in T2 (503 if none is attached) |
 | `POST /api/device/config` | Sends `wifi_ssid`, `wifi_pass`, `core_url`, `core_token` and `mode` to T2 (503 if none is attached) |
+
+## Agent reports to Core
+
+Agents don't talk to T2 directly. `core/t2-notify-mcp` opens a WebSocket to Core's `/notify` path
+(same address and bearer token as T2), sends one JSON message, reads one reply and closes. Core
+turns it into the `task`, `strip_state` and `sound` messages above.
+
+- A message for the user: `{"type":"notify","status":"done|failed","source":"Codex","message":"...","task":"...","queue":true}`.
+  With `queue` true, Core keeps it until T2 connects.
+- An automatic status, lights only:
+  `{"type":"agent_status","status":"started|done|failed|idle","source":"Codex","task":"hook:<session>","where":"t2","at":<ms>}`.
+  `task` tells an agent's sessions apart, `where` is the project folder's name, and `at` is the
+  sender's clock, so a late `started` can't undo a `done`.
+
+The reply is `{"ok":true,"delivered":<T2s reached>,"queued":false}`. An invalid message closes the
+connection with code 4400.

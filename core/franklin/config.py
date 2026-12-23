@@ -145,6 +145,7 @@ class JuntoCfg:
     agent_handle: str = "dot"
     agent_name: str = "Dot"               # how Franklin refers to it out loud
     timeout_s: float = 120.0
+    live_status: bool = True              # T2's lights follow every agent working in Junto
 
     @property
     def token(self) -> str:
@@ -261,5 +262,6 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
             agent_handle=jn.get("agent_handle", "dot"),
             agent_name=jn.get("agent_name", "Dot"),
             timeout_s=float(jn.get("timeout_s", 120.0)),
+            live_status=bool(jn.get("live_status", True)),
         ),
     )
