@@ -719,7 +719,8 @@ static void conductor_task(void *arg)
                 uint32_t dips, stops;
                 int stop_ms;
                 t2_audio_get_talkover(&leak_db, &dips, &stops, &stop_ms);
-                t2_link_send_talkover(leak_db, dips, stops);
+                t2_talk_heard_t heard = t2_audio_get_talk_heard();
+                t2_link_send_talkover(leak_db, dips, stops, &heard);
                 break;
             }
 

@@ -25,6 +25,15 @@ typedef enum {
 
 #define T2_TALK_REF_FRAMES  10
 
+/* What was heard during one reply, to tell why someone talking over it didn't stop it */
+typedef struct {
+    float ref_db;               /* T2 at its loudest */
+    int loud_ms;                /* mic loud enough to be a person */
+    int voice_ms;               /* ...and the voice detector agreed */
+    int over_ms;                /* ...and louder than T2's own echo explains */
+    int dip_talk_ms;            /* talking heard in the last turn-down that didn't become a stop */
+} t2_talk_heard_t;
+
 typedef struct {
     float leak_db;              /* cleaned mic minus speaker reference: learned, near its loudest */
     bool  learned;
@@ -38,6 +47,7 @@ typedef struct {
     int   rest_ms;              /* don't try again for this long after a false alarm */
     int64_t suspect_since_ms;
     uint32_t dips, stops;
+    t2_talk_heard_t heard;
 } t2_talkover_t;
 
 void t2_talkover_init(t2_talkover_t *t);

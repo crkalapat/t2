@@ -351,11 +351,13 @@ esp_err_t t2_link_send_timing(const char *what, const char *how, int ms)
     return t2_link_send_json(buf);
 }
 
-esp_err_t t2_link_send_talkover(float leak_db, uint32_t dips, uint32_t stops)
+esp_err_t t2_link_send_talkover(float leak_db, uint32_t dips, uint32_t stops, const t2_talk_heard_t *heard)
 {
-    char buf[112];
-    snprintf(buf, sizeof(buf), "{\"type\":\"timing\",\"what\":\"talk_over\",\"leak_db\":%.1f,\"dips\":%lu,\"stops\":%lu}",
-             leak_db, (unsigned long)dips, (unsigned long)stops);
+    char buf[224];
+    snprintf(buf, sizeof(buf), "{\"type\":\"timing\",\"what\":\"talk_over\",\"leak_db\":%.1f,\"dips\":%lu,\"stops\":%lu,"
+             "\"ref_db\":%.0f,\"loud_ms\":%d,\"voice_ms\":%d,\"over_ms\":%d,\"dip_talk_ms\":%d}",
+             leak_db, (unsigned long)dips, (unsigned long)stops,
+             heard->ref_db, heard->loud_ms, heard->voice_ms, heard->over_ms, heard->dip_talk_ms);
     return t2_link_send_json(buf);
 }
 

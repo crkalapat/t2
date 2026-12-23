@@ -745,6 +745,11 @@ void t2_audio_get_talkover(float *leak_db, uint32_t *dips, uint32_t *stops, int 
     *stop_ms = s_talkover_ms;
 }
 
+t2_talk_heard_t t2_audio_get_talk_heard(void)
+{
+    return s_talkover.heard;
+}
+
 void t2_audio_playback_duck(bool ducked)
 {
     s_wake_dip = ducked;

@@ -29,6 +29,7 @@ void t2_talkover_reset(t2_talkover_t *t)
 {
     t->over_ms = t->dip_ms = t->talk_ms = t->rest_ms = 0;
     t->dipped = false;
+    t->heard = (t2_talk_heard_t){ .ref_db = QUIET_DB };
     for (int i = 0; i < T2_TALK_REF_FRAMES; i++) t->ref[i] = QUIET_DB;
 }
 
@@ -59,6 +60,13 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
     float expected = ref + t->leak_db;
     bool over = was_learned && vad_speech && mic_db > MIN_TALK_DB && mic_db > expected + OVER_LEAK_DB;
 
+    if (ref_db > t->heard.ref_db) t->heard.ref_db = ref_db;
+    if (mic_db > MIN_TALK_DB) {
+        t->heard.loud_ms += frame_ms;
+        if (vad_speech) t->heard.voice_ms += frame_ms;
+    }
+    if (over) t->heard.over_ms += frame_ms;
+
     if (t->dipped) {
         t->dip_ms += frame_ms;
         if (t->dip_ms > SETTLE_MS && over) t->talk_ms += frame_ms;
@@ -78,6 +86,7 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
             t->over_ms = 0;
             t->rest_ms = REST_MS;
             t->leak_db += FALSE_ALARM_DB;
+            t->heard.dip_talk_ms = t->talk_ms;
             return T2_TALK_RESUME;
         }
         return T2_TALK_NONE;

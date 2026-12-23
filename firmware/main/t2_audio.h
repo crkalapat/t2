@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "t2_talkover.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -65,6 +66,7 @@ void t2_audio_get_meters(t2_audio_meters_t *out);
 /* Talk-over checks since boot, how much of T2's own voice leaks into the mic (dB, negative), and how
  * long the last person had been talking when T2 stopped */
 void t2_audio_get_talkover(float *leak_db, uint32_t *dips, uint32_t *stops, int *stop_ms);
+t2_talk_heard_t t2_audio_get_talk_heard(void);
 /* Playback gaps since boot: times voice ran dry mid-reply, their total and longest length */
 void t2_audio_get_gap_stats(uint32_t *count, uint32_t *total_ms, uint32_t *max_ms);
 

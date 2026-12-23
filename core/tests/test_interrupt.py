@@ -293,3 +293,13 @@ async def test_a_tv_doesnt_keep_it_open_for_minutes(monkeypatch):
     await session._handle_duplex_event(provider, DuplexEvent(kind="user_activity", text="start"), [False])
     assert not await stays_open(session, 3.0)
     await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_a_missed_interruption_leaves_its_reasons_in_the_log(caplog):
+    session = make_session()
+    with caplog.at_level("INFO", logger="franklin.server"):
+        await session.handle_json({"type": "timing", "what": "talk_over", "leak_db": -8.0, "dips": 1, "stops": 0,
+                                   "ref_db": -55, "loud_ms": 640, "voice_ms": 96, "over_ms": 64, "dip_talk_ms": 32})
+    assert "loud 640 ms, voice 96 ms, over the echo 64 ms, last dip heard 32 ms" in caplog.text
+    await dispose(session)
