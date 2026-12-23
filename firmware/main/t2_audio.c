@@ -105,6 +105,8 @@ static t2_playback_dsp_t s_dsp;
 /* T2 turns itself down for a wake being checked (main task) or a possible talk-over (audio task) */
 static volatile bool s_wake_dip = false;
 static volatile bool s_talk_dip = false;
+static volatile int64_t s_core_dip_until_us = 0;    /* Core heard someone and is checking ("duck") */
+#define CORE_DIP_MAX_US 1500000LL
 static volatile int64_t s_cut_until_us = 0;
 static t2_talkover_t s_talkover;
 #define TALK_OVER_VAD_DB    -68.0f
@@ -130,7 +132,7 @@ static bool voice_is_playing(void)
 
 static void apply_dip(void)
 {
-    t2_dsp_set_duck(&s_dsp, s_wake_dip || s_talk_dip);
+    t2_dsp_set_duck(&s_dsp, s_wake_dip || s_talk_dip || s_core_dip_until_us != 0);
 }
 
 static void preroll_push(const int16_t *pcm, size_t n)
@@ -346,6 +348,10 @@ static void audio_fetch_task(void *arg)
             }
         }
 
+        if (s_core_dip_until_us != 0 && now_us > s_core_dip_until_us) {
+            t2_audio_core_dip(false);       /* Core never answered */
+        }
+
         /* 2. Someone talking over T2 (see t2_talkover.h). Only a conversation stops for that: chatter
          * mustn't cut off a reminder, so there it only turns down and listens for its name. */
         if (!recording && voice_playing && !st.muted) {
@@ -356,6 +362,7 @@ static void audio_fetch_task(void *arg)
                 s_afe->set_vad_energy_threshold(s_afe_data, TALK_OVER_VAD_DB);
             }
             t2_talk_action_t act = !s_barge_in_voice ? T2_TALK_NONE
+                : s_core_dip_until_us != 0 ? T2_TALK_NONE    /* Core is on it */
                 : t2_talkover_step(&s_talkover, s_meters.clean_dbfs, s_meters.echo_ref_dbfs,
                                    res->vad_state == VAD_SPEECH, (int)(samples * 1000 / T2_AUDIO_SAMPLE_RATE),
                                    st.live_active, now_us / 1000);
@@ -729,6 +736,7 @@ void t2_audio_playback_stop(bool fade_out)
     }
     xSemaphoreGive(s_play_lock);
     s_wake_dip = s_talk_dip = false;
+    s_core_dip_until_us = 0;
     apply_dip();
 }
 
@@ -756,6 +764,12 @@ t2_talk_heard_t t2_audio_get_talk_heard(void)
     t2_talk_heard_t heard = s_talkover.heard;
     heard.room_db = s_talkover.room_db;
     return heard;
+}
+
+void t2_audio_core_dip(bool on)
+{
+    s_core_dip_until_us = on ? esp_timer_get_time() + CORE_DIP_MAX_US : 0;
+    apply_dip();
 }
 
 void t2_audio_playback_duck(bool ducked)

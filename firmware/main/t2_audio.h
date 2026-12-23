@@ -53,6 +53,8 @@ void t2_audio_playback_stop(bool fade_out);
 void t2_audio_playback_cut(void);
 void t2_audio_playback_cut_done(void);
 void t2_audio_playback_duck(bool ducked);
+/* Core heard someone over T2 and wants to listen for a moment: turn down until it says so, 1.5 s at most */
+void t2_audio_core_dip(bool on);
 bool t2_audio_is_playing(void);     /* Core voice playback only (earcons / tones excluded) */
 void t2_audio_set_volume(uint8_t vol_pct);
 

@@ -27,7 +27,7 @@ typedef struct {
     /* Smooth gain / ducking envelope */
     float current_gain;
     float target_gain;
-    float duck_gain;        /* 1.0 normal, ~0.12 (-18 dB) while ducked */
+    float duck_gain;        /* 1.0 normal, 0.12 (-18 dB) or less while ducked */
     float current_duck;
 
     /* Soft limiter gain reduction state */

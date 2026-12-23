@@ -303,3 +303,130 @@ async def test_a_missed_interruption_leaves_its_reasons_in_the_log(caplog):
                                    "ref_db": -55, "loud_ms": 640, "voice_ms": 96, "over_ms": 64, "dip_talk_ms": 32})
     assert "loud 640 ms, voice 96 ms, over the echo 64 ms, last dip heard 32 ms" in caplog.text
     await dispose(session)
+
+
+class Listener:
+    """Says what it was told to about each mic frame T2 sends while it talks."""
+
+    def __init__(self, sure):
+        self.sure, self.resets = sure, 0
+
+    def reset(self):
+        self.resets += 1
+
+    def feed(self, pcm):
+        return self.sure, self.sure
+
+
+LOUD = b"\x00\x02\x00\xfe" * 256        # -36 dBFS, 32 ms
+
+
+async def talking_t2(monkeypatch, sure):
+    monkeypatch.setattr(server, "OVER_START_S", 0.0)
+    monkeypatch.setattr(server, "OVER_SETTLE_S", 0.05)
+    monkeypatch.setattr(server, "OVER_CHECK_S", 0.2)
+    monkeypatch.setattr(server, "OVER_SILENT_S", 0.15)
+    provider = Provider()
+    session = await start(provider)
+    session._over_listener = Listener(sure)
+    await session._handle_duplex_event(provider, DuplexEvent(kind="audio", audio_pcm16=b"\x01\x02" * 80000), [False])
+    provider.audio.clear()
+    return provider, session
+
+
+def ducks(session):
+    import json
+    return [m["on"] for m in map(json.loads, (m for m in session.ws.sent if isinstance(m, str))) if m["type"] == "duck"]
+
+
+async def hear(session, pcm, frames, gap=0.02):
+    for _ in range(frames):
+        await session.handle_audio(pcm)
+        await asyncio.sleep(gap)
+
+
+@pytest.mark.asyncio
+async def test_core_hears_someone_t2_didnt_and_stops_it(monkeypatch):
+    provider, session = await talking_t2(monkeypatch, 0.97)
+    await hear(session, LOUD, 12)
+    assert ducks(session) == [True]
+    assert "audio_stop" in types(session) and session._play_end == 0.0
+    assert any(chunk.strip(b"\x00") for chunk in provider.audio)        # and the model got their words
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_its_own_echo_only_turns_it_down_for_a_moment(monkeypatch):
+    provider, session = await talking_t2(monkeypatch, 0.97)
+    await hear(session, LOUD, 1)
+    session._over_listener.sure = 0.1                   # gone once T2 is quieter
+    await hear(session, LOUD, 14)
+    assert ducks(session) == [True, False] and "audio_stop" not in types(session)
+    assert not any(chunk.strip(b"\x00") for chunk in provider.audio)
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_someone_much_quieter_than_the_user_doesnt_stop_it(monkeypatch):
+    provider, session = await talking_t2(monkeypatch, 0.97)
+    session._user_db = -20.0
+    await hear(session, LOUD, 14)
+    assert ducks(session)[:2] == [True, False] and "audio_stop" not in types(session)
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_duck", [True, False])
+async def test_only_a_t2_that_can_turn_down_is_listened_to(can_duck):
+    confirmer = ImmediateConfirmer()
+    confirmer.speech_over_reply = lambda: Listener(0.0)
+    session = make_session(mode="duplex", wake_confirmer=confirmer)
+    await session.handle_json({"type": "hello", "mode": "duplex", **({"duck": True} if can_duck else {})})
+    assert (session._over_listener is not None) is can_duck
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_cut_off_while_its_being_sent_stops_there():
+    session = make_session()
+    send = session.ws.send
+
+    async def send_then_cut(item):
+        await send(item)
+        session._cut_reply()
+
+    session.ws.send = send_then_cut
+    await session.send_audio(bytes(2048 * 5))
+    assert sum(isinstance(m, bytes) for m in session.ws.sent) == 1
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_a_sound_that_fades_along_with_t2_is_its_own_echo(monkeypatch):
+    """Just after a restart the echo is so loud that even turned down it sounds like someone talking."""
+    provider, session = await talking_t2(monkeypatch, 0.97)
+    await hear(session, LOUD, 1)
+    assert ducks(session) == [True]
+    await hear(session, b"\x60\x00\xa0\xff" * 256, 14)                # 14.5 dB quieter: -51 dBFS
+    assert ducks(session)[:2] == [True, False] and "audio_stop" not in types(session)
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_core_leaves_loud_playback_to_t2(monkeypatch):
+    provider, session = await talking_t2(monkeypatch, 0.97)
+    session.volume_pct = 85
+    await hear(session, LOUD, 6)
+    assert ducks(session) == []
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_the_next_conversation_knows_what_the_user_said():
+    provider = Provider()
+    session = await start(provider)
+    for role, text in (("user", "What's the tallest"), ("user", " mountain?"), ("assistant", "Everest.")):
+        await session._handle_duplex_event(provider, DuplexEvent(kind="transcript", role=role, text=text), [False])
+    await session._close_duplex("done", enter_standby=False)
+    assert session.memory.turns == [("user", "What's the tallest mountain?"), ("assistant", "Everest.")]
+    await dispose(session)

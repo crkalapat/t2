@@ -496,6 +496,8 @@ static void handle_core_json(const char *json_str)
     } else if (strcmp(type, "audio_stop") == 0) {
         t2_audio_playback_stop(true);
         t2_audio_playback_cut_done();
+    } else if (strcmp(type, "duck") == 0) {
+        t2_audio_core_dip(cJSON_IsTrue(cJSON_GetObjectItem(root, "on")));
     } else if (strcmp(type, "wake_accept") == 0) {
         t2_audio_playback_cut_done();
         confirm_quiet_turn();

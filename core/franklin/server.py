@@ -5,6 +5,7 @@ models (GPT-Live / Gemini Live), local skills, and direct Agent routing.
 from __future__ import annotations
 
 import asyncio
+import collections
 import os
 import datetime as dt
 import hmac
@@ -60,6 +61,21 @@ COMMAND_SILENT_S = 4.0       # if the model never answers the command, close thi
 MIC_SPEECH_MIN_DB = -60.0
 MIC_SPEECH_OVER_FLOOR_DB = 10.0
 TALK_OVER_KEEP_S = 0.7       # real mic audio kept while T2 talks, for the words that interrupted it
+TALK_OVER_BUF_S = 3.0        # ...and how much is held in case Core takes longer to notice
+# Core listens for people while T2 talks. When it may have heard one, it has T2 turn down 18 dB for a
+# moment ("duck"): T2's own echo all but goes away, and a person doesn't.
+OVER_START_S = 0.7           # nobody interrupts sooner, and a reply's first sound gets past the canceller
+OVER_SURE = 0.9
+OVER_SETTLE_S = 0.3          # until the turned-down sound comes back through the mic
+OVER_CHECK_S = 0.9
+OVER_SILENT_S = 0.65         # give up this soon if there is no voice at all
+OVER_STILL_SURE = 0.5
+OVER_TALK_S = 0.128         # this much speech while turned down is a person
+OVER_REST_S = 1.5
+OVER_MAX_VOLUME = 65         # louder than this, T2's echo passes for a voice too often; T2 still listens itself
+OVER_MIN_DB = -67.0
+OVER_DROP_DB = 12.0          # a sound that got this much quieter along with T2 was its own echo
+OVER_USER_DB = 14.0          # much quieter than the user in this conversation is someone else, further away
 CUT_UNHEARD_S = 2.0          # the model hears an interruption within this, or carries on with its reply
 # After a reply, someone talking keeps the session open, pauses for thought included, but only this
 # long without the model making out any words: a TV or a fan must not hold it for minutes.
@@ -222,6 +238,15 @@ class T2DeviceSession:
         self._opening_buf = bytearray()
         # Interrupting: the real mic audio behind T2's own voice, and dropping the rest of a reply
         self._talk_over_buf = bytearray()
+        self._over_listener = None              # hears people while T2 talks, once T2 says it can "duck"
+        self._play_started = 0.0
+        self._duck_at = 0.0                     # >0: T2 turned down then, while Core checks for a person
+        self._duck_talk_s = 0.0
+        self._before_duck_db = -96.0            # how loud the mic was as T2 turned down
+        self._over_db: collections.deque[float] = collections.deque(maxlen=8)
+        self._over_rest_until = 0.0
+        self._user_db: float | None = None      # how loud the user is in this conversation
+        self._audio_gen = 0                     # goes up when a reply is cut off, to stop sending it
         self._reply_open = False                # the model is still sending the current reply
         self._cut_at = 0.0                      # >0: T2 was talked over then; hold back the old reply
         self._cut_noticed = False               # the model heard whoever talked over it
@@ -397,7 +422,10 @@ class T2DeviceSession:
             return True
         try:
             # Chunk into <= 2048 bytes (~64 ms) to match ESP32 WS RX buffer cleanly
+            gen = self._audio_gen
             for i in range(0, len(pcm16_16k), 2048):
+                if gen != self._audio_gen:
+                    return True                 # cut off while sending
                 await self.ws.send(pcm16_16k[i : i + 2048])
             return True
         except (ConnectionClosed, ConnectionError):
@@ -820,6 +848,8 @@ class T2DeviceSession:
         self._reply_open = False
         self._cut_over()
         self._speech_at = 0.0
+        self._user_db = None
+        self._duck_at = self._over_rest_until = 0.0
         self._talk_over_buf.clear()
         await self.send_json({"type": "live", "active": True, "standby": False})
         if not wake_is_current():
@@ -953,6 +983,10 @@ class T2DeviceSession:
                 self._cut_over()
             self._reply_open = getattr(provider, "marks_reply_end", False)
             starting = now >= self._play_end
+            if starting:
+                self._play_started = now
+                if self._over_listener is not None:
+                    self._over_listener.reset()
             self._play_end = max(self._play_end, now) + len(pcm) / 2 / 16000
             if pcm.strip(b"\x00"):
                 if starting and self._speech_at:
@@ -969,8 +1003,8 @@ class T2DeviceSession:
             self._last_activity = time.monotonic()
             self._activity_src = f"transcript {ev.role}: {ev.text[:40]!r}"
             if ev.role == "user":
-                # Streamed in word-sized pieces: a sign they're talking, not a memory entry
                 if ev.text.strip():
+                    self.memory.add("user", ev.text)
                     self._heard_words_at = self._last_activity
                     self._cut_over()
             else:
@@ -1525,6 +1559,8 @@ class T2DeviceSession:
         """T2 stopped playing: let the mic through again, and hold back what's left of this reply (the
         model sends a reply faster than it plays, so more of it may still be on its way)."""
         self._play_end = 0.0
+        self._audio_gen += 1
+        self._duck_at = 0.0
         if self._reply_open:
             self._cut_at = time.monotonic()
             self._cut_noticed = False
@@ -1616,6 +1652,9 @@ class T2DeviceSession:
             self.volume_pct = int(msg.get("volume", 60))
             self.quiet_mode = bool(msg.get("quiet", False))
             self.muted = bool(msg.get("muted", False))
+            self._over_listener = None
+            if msg.get("duck") and self.wake_confirmer and self.wake_confirmer.ready:
+                self._over_listener = self.wake_confirmer.speech_over_reply()
             log.info("T2 hello: mode=%s vol=%d%% muted=%s quiet=%s stage2=%s",
                      self.mode, self.volume_pct, self.muted, self.quiet_mode,
                      bool(self.wake_confirmer and self.wake_confirmer.ready))
@@ -1675,18 +1714,8 @@ class T2DeviceSession:
 
         elif t == "barge_in":
             log.info("T2 barge-in (%s): it stopped playback", msg.get("source", "?"))
-            self._last_activity = time.monotonic()
-            self._cut_reply()
-            # T2 ignores reply audio still on its way until this comes back
-            await self.send_json({"type": "audio_stop"})
-            if self._provider is not None:
-                await self._provider.interrupt()
-                # The words that interrupted were held back as possible echo: the model needs them
-                said = bytes(self._talk_over_buf)
-                self._talk_over_buf.clear()
-                if said:
-                    await self._provider.send_audio(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
-            elif self._classic_turn_task and not self._classic_turn_task.done():
+            await self._talked_over(TALK_OVER_KEEP_S)
+            if self._provider is None and self._classic_turn_task and not self._classic_turn_task.done():
                 self._classic_turn_task.cancel()
                 self._classic_buf.clear()
                 self._classic_listening = True
@@ -1768,6 +1797,7 @@ class T2DeviceSession:
             self._speech_at = now
             if self._user_speaking:
                 self._voice_at = now            # loud, and T2 or the model says it's a voice
+                self._user_db = db if self._user_db is None else self._user_db + 0.1 * (db - self._user_db)
         if self._model_replied:
             return                              # after a reply the watchdog goes by _voice_at
         if loud:
@@ -1821,12 +1851,62 @@ class T2DeviceSession:
                 # the stream's timing). T2 itself notices someone talking over it, stops, and says
                 # so ("barge_in"); the last moments are kept so the model gets those words too.
                 self._talk_over_buf.extend(pcm16)
-                del self._talk_over_buf[: -int(TALK_OVER_KEEP_S * 32000)]
+                del self._talk_over_buf[: -int(TALK_OVER_BUF_S * 32000)]
+                await self._listen_over_reply(pcm16)
+                if self._play_end == 0.0:
+                    return                      # they stopped it: the model has just been sent this
                 pcm16 = bytes(len(pcm16))
             else:
                 self._talk_over_buf.clear()
+                self._duck_at = 0.0
                 pcm16 = apply_gain_pcm16(pcm16, self.cfg.duplex.mic_gain_db)
             await self._provider.send_audio(pcm16)
+
+    async def _talked_over(self, seconds: float) -> None:
+        """Someone stopped T2's reply by talking: give the model their words, and wait for the rest."""
+        self._last_activity = time.monotonic()
+        self._cut_reply()
+        # T2 ignores reply audio still on its way until this comes back
+        await self.send_json({"type": "audio_stop"})
+        if self._provider is not None:
+            await self._provider.interrupt()
+            # The words that interrupted were held back as possible echo: the model needs them
+            said = bytes(self._talk_over_buf[-int(seconds * 16000) * 2:])
+            self._talk_over_buf.clear()
+            if said:
+                await self._provider.send_audio(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
+
+    async def _listen_over_reply(self, pcm16: bytes) -> None:
+        """Hear someone talking over T2 who isn't loud enough for T2 to notice by itself."""
+        if self._over_listener is None or self.volume_pct > OVER_MAX_VOLUME:
+            return
+        now = time.monotonic()
+        sure, right_now = self._over_listener.feed(pcm16)
+        db = pcm16_dbfs(pcm16)
+        if self._duck_at:
+            waited = now - self._duck_at
+            if waited < OVER_SETTLE_S:
+                return
+            quietest = max(OVER_MIN_DB, (self._user_db or -96.0) - OVER_USER_DB, self._before_duck_db - OVER_DROP_DB)
+            if right_now >= OVER_STILL_SURE and db > quietest:
+                self._duck_talk_s += len(pcm16) / 32000
+            if self._duck_talk_s >= OVER_TALK_S:
+                log.info("Someone is talking over T2; stopping it")
+                log.info("TIMING interrupt_to_silence=%d ms (heard, volume %d%%)",
+                         (waited + 0.16) * 1000, self.volume_pct)
+                await self._talked_over(waited + 1.2)
+                await self.set_state("listening")
+            elif waited > (OVER_CHECK_S if self._duck_talk_s else OVER_SILENT_S):
+                log.info("Thought someone was talking over T2; nobody was")
+                self._duck_at = 0.0
+                self._over_rest_until = now + OVER_REST_S
+                await self.send_json({"type": "duck", "on": False})
+        elif (sure >= OVER_SURE and now - self._play_started > OVER_START_S and now > self._over_rest_until
+                and self._play_end - now > 0.3):
+            self._duck_at, self._duck_talk_s = now, 0.0
+            self._before_duck_db = sorted(self._over_db)[len(self._over_db) // 2] if self._over_db else db
+            await self.send_json({"type": "duck", "on": True})
+        self._over_db.append(db)
 
     async def run(self) -> None:
         self.skills.start()

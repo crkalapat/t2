@@ -56,9 +56,18 @@ void t2_dsp_set_volume_pct(t2_playback_dsp_t *dsp, uint8_t vol_pct)
     dsp->target_gain = powf(10.0f, db / 20.0f);
 }
 
+#define DUCKED_MAX_GAIN 0.0229f     /* 60% volume (-14.4 dB) less 18.4 dB */
+
 void t2_dsp_set_duck(t2_playback_dsp_t *dsp, bool ducked)
 {
-    dsp->duck_gain = ducked ? 0.12f : 1.0f; /* -18.4 dB instant duck */
+    if (!ducked) {
+        dsp->duck_gain = 1.0f;
+        return;
+    }
+    /* 18 dB down, and further at high volume: always as quiet as 60% ducked. At 85%, what an 18 dB duck left
+     * of T2's voice in the mic still sounded like someone talking. */
+    dsp->duck_gain = 0.12f;
+    if (dsp->target_gain * dsp->duck_gain > DUCKED_MAX_GAIN) dsp->duck_gain = DUCKED_MAX_GAIN / dsp->target_gain;
 }
 
 float t2_dsp_process_pcm16(t2_playback_dsp_t *dsp, int16_t *samples, size_t count)

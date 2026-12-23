@@ -97,6 +97,11 @@ stops if someone is still talking. It then ignores reply audio until Core answer
 at most), which marks the end of the old reply. `wake` with `barge_in: true` means T2 heard its name while
 talking: a voice one is only turned down until Core sends `wake_accept` (stop) or `wake_reject` (carry on).
 
+Core listens too, with a speech model, for people too quiet for T2 to notice over its own echo. When it may
+have heard one it sends `duck` with `on: true`, and T2 turns itself down 18 dB until `on: false`, `audio_stop`
+or 1.5 s later. If the voice is still there, Core sends `audio_stop`. T2 says it can do this with `duck: true`
+in `hello`.
+
 `timing` reports what only T2 can see, for `core/t2_bench.py --timings`: `wake_to_light` (`how`: `instant` or
 `checked`) and `interrupt_to_silence` (`how`: `talking` or `name`), both with `ms`; and after each reply
 `talk_over`, with `leak_db` (its own voice in the mic, next to the speaker signal) and the number of `dips` and
