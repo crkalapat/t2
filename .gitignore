@@ -24,8 +24,20 @@ PCB_FABRICATION_REVIEW.md
 PCB_REVIEW_HANDOFF.md
 PCB_REVIEW_ROUND_2.md
 
-# Tools that Claude used (the top-level folder only: firmware/tools/ is part of the firmware)
-/tools/
+# Keep the board checks and generators used for ongoing revisions.
+/tools/*
+!/tools/check_nets.py
+!/tools/test_check_nets.py
+!/tools/baseline_nets.json
+!/tools/pcb/
+/tools/pcb/*
+!/tools/pcb/apply.py
+!/tools/pcb/dcdrop.py
+!/tools/pcb/fixroute.py
+!/tools/pcb/fpgeom.py
+!/tools/pcb/gen_jlc.py
+!/tools/pcb/netreport.py
+!/tools/pcb/route_import.py
 
 # Wake-word training: the Mac build of the C detector, and Python caches
 firmware/tools/wakeword/host/harness

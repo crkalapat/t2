@@ -1,0 +1,529 @@
+{
+ "+3.3VA": [
+  "C12.2",
+  "C13.1",
+  "C31.2",
+  "C32.2",
+  "C33.1",
+  "C42.1",
+  "C45.2",
+  "C8.1",
+  "Q1.2",
+  "R13.1",
+  "R14.2",
+  "R16.2",
+  "U10.7",
+  "U10.8",
+  "U4.5",
+  "U7.22",
+  "U7.23",
+  "U7.6",
+  "U7.7",
+  "U9.5"
+ ],
+ "+3V3": [
+  "C10.2",
+  "C5.1",
+  "C6.2",
+  "C9.2",
+  "L1.1",
+  "R10.2",
+  "R11.2",
+  "R4.1",
+  "R6.1",
+  "R7.2",
+  "U5.2"
+ ],
+ "+5V": [
+  "C2.1",
+  "C3.1",
+  "C4.1",
+  "C7.1",
+  "U2.1",
+  "U3.1",
+  "U3.4",
+  "U4.1",
+  "U4.3"
+ ],
+ "/Audio_In/MUTE_CLK": [
+  "U10.1",
+  "U9.4"
+ ],
+ "/Audio_In/MUTE_PWR": [
+  "Q1.1",
+  "R16.1",
+  "R18.1",
+  "U10.5"
+ ],
+ "/Audio_In/MUTE_SW": [
+  "C41.2",
+  "D1.2",
+  "R13.2",
+  "SW2.2",
+  "U9.2"
+ ],
+ "AMP_EN": [
+  "U5.16"
+ ],
+ "BTN2": [
+  "U5.31"
+ ],
+ "BTN3": [
+  "U5.32"
+ ],
+ "CC1_SENSE": [
+  "R1.1",
+  "U5.4",
+  "USBC1.A5"
+ ],
+ "CC2_SENSE": [
+  "R2.1",
+  "U5.5",
+  "USBC1.B5"
+ ],
+ "ECHO_REF_N": [
+  "C21.2"
+ ],
+ "ECHO_REF_P": [
+  "C22.2"
+ ],
+ "GND": [
+  "C1.1",
+  "C10.1",
+  "C11.2",
+  "C12.1",
+  "C13.2",
+  "C14.2",
+  "C15.2",
+  "C16.1",
+  "C17.1",
+  "C18.2",
+  "C19.2",
+  "C2.2",
+  "C20.2",
+  "C23.2",
+  "C24.2",
+  "C25.2",
+  "C27.1",
+  "C29.1",
+  "C3.2",
+  "C30.1",
+  "C31.1",
+  "C32.1",
+  "C33.2",
+  "C34.2",
+  "C35.2",
+  "C36.2",
+  "C37.2",
+  "C38.1",
+  "C39.2",
+  "C4.2",
+  "C40.2",
+  "C41.1",
+  "C42.2",
+  "C43.2",
+  "C44.2",
+  "C45.1",
+  "C5.2",
+  "C6.1",
+  "C7.2",
+  "C8.2",
+  "C9.1",
+  "D1.1",
+  "LED1.1",
+  "R1.2",
+  "R17.2",
+  "R2.2",
+  "R3.2",
+  "R5.1",
+  "R8.2",
+  "R9.2",
+  "SW1.1",
+  "SW2.1",
+  "U1.2",
+  "U10.4",
+  "U2.2",
+  "U3.2",
+  "U4.2",
+  "U5.1",
+  "U5.40",
+  "U5.41",
+  "U6.2",
+  "U6.3",
+  "U7.21",
+  "U7.33",
+  "U7.8",
+  "U8.2",
+  "U8.3",
+  "U9.3",
+  "USBC1.1",
+  "USBC1.2",
+  "USBC1.3",
+  "USBC1.4",
+  "USBC1.A1B12",
+  "USBC1.B1A12"
+ ],
+ "I2C_SCL": [
+  "C35.1",
+  "R11.1",
+  "U5.11",
+  "U7.4"
+ ],
+ "I2C_SDA": [
+  "C34.1",
+  "R10.1",
+  "U5.12",
+  "U7.3"
+ ],
+ "I2S_BCLK": [
+  "C38.2",
+  "U5.10",
+  "U7.9"
+ ],
+ "I2S_DIN": [
+  "R12.2",
+  "U5.9"
+ ],
+ "I2S_DOUT": [
+  "U5.8"
+ ],
+ "I2S_LRCK": [
+  "C37.1",
+  "U5.26",
+  "U7.10"
+ ],
+ "I2S_MCLK": [
+  "C36.1",
+  "U5.38",
+  "U7.5"
+ ],
+ "LED_DATA": [
+  "U5.34"
+ ],
+ "MIC_VDD": [
+  "C23.1",
+  "C24.1",
+  "Q1.3",
+  "R17.1",
+  "U6.1",
+  "U8.1"
+ ],
+ "MUTE_SENSE": [
+  "R19.1",
+  "U5.33"
+ ],
+ "Net-(LED1-A)": [
+  "LED1.2",
+  "R18.2"
+ ],
+ "Net-(U10-D)": [
+  "C43.1",
+  "R15.2",
+  "U10.2"
+ ],
+ "Net-(U10-R#D)": [
+  "C44.1",
+  "R14.1",
+  "U10.6"
+ ],
+ "Net-(U10-~{Q})": [
+  "R15.1",
+  "R19.2",
+  "U10.3"
+ ],
+ "Net-(U2-ISET)": [
+  "R3.1",
+  "U2.3"
+ ],
+ "Net-(U3-FB)": [
+  "R4.2",
+  "R5.2",
+  "U3.5"
+ ],
+ "Net-(U3-LX)": [
+  "L1.2",
+  "U3.3"
+ ],
+ "Net-(U5-EN)": [
+  "C11.1",
+  "R6.2",
+  "TP1.1",
+  "U5.3"
+ ],
+ "Net-(U5-IO0)": [
+  "R7.1",
+  "SW1.2",
+  "U5.27"
+ ],
+ "Net-(U6-OUT)": [
+  "C26.2",
+  "C39.1",
+  "U6.4"
+ ],
+ "Net-(U7-AD0)": [
+  "R8.1",
+  "U7.1"
+ ],
+ "Net-(U7-AD1)": [
+  "R9.1",
+  "U7.2"
+ ],
+ "Net-(U7-MIC1N)": [
+  "C25.1",
+  "U7.15"
+ ],
+ "Net-(U7-MIC1P)": [
+  "C26.1",
+  "U7.16"
+ ],
+ "Net-(U7-MIC2N)": [
+  "C27.2",
+  "U7.20"
+ ],
+ "Net-(U7-MIC2P)": [
+  "C28.1",
+  "U7.19"
+ ],
+ "Net-(U7-MIC3N)": [
+  "C21.1",
+  "U7.32"
+ ],
+ "Net-(U7-MIC3P)": [
+  "C22.1",
+  "U7.31"
+ ],
+ "Net-(U7-MIC4N)": [
+  "C19.1",
+  "U7.27"
+ ],
+ "Net-(U7-MIC4P)": [
+  "C18.1",
+  "U7.28"
+ ],
+ "Net-(U7-MICBIAS12)": [
+  "C16.2",
+  "U7.24"
+ ],
+ "Net-(U7-MICBIAS34)": [
+  "C20.1",
+  "U7.26"
+ ],
+ "Net-(U7-REFP12)": [
+  "C14.1",
+  "U7.17"
+ ],
+ "Net-(U7-REFP34)": [
+  "C30.2",
+  "U7.29"
+ ],
+ "Net-(U7-REFQ12)": [
+  "C15.1",
+  "U7.18"
+ ],
+ "Net-(U7-REFQ34)": [
+  "C29.2",
+  "U7.30"
+ ],
+ "Net-(U7-REFQM)": [
+  "C17.2",
+  "U7.25"
+ ],
+ "Net-(U7-SDOUT1/TDMOUT)": [
+  "R12.1",
+  "U7.11"
+ ],
+ "Net-(U8-OUT)": [
+  "C28.2",
+  "C40.1",
+  "U8.4"
+ ],
+ "UART_RX": [
+  "TP3.1",
+  "U5.36"
+ ],
+ "UART_TX": [
+  "TP2.1",
+  "U5.37"
+ ],
+ "USB_DN": [
+  "U1.1",
+  "U1.6",
+  "U5.13",
+  "USBC1.A7",
+  "USBC1.B7"
+ ],
+ "USB_DP": [
+  "U1.3",
+  "U1.4",
+  "U5.14",
+  "USBC1.A6",
+  "USBC1.B6"
+ ],
+ "VBUS": [
+  "C1.2",
+  "U1.5",
+  "U2.4",
+  "U2.5",
+  "USBC1.A4B9",
+  "USBC1.B4A9"
+ ],
+ "unconnected-(U11-ADCVREF-Pad15)": [
+  "U11.15"
+ ],
+ "unconnected-(U11-AGND-Pad10)": [
+  "U11.10"
+ ],
+ "unconnected-(U11-ASDOUT-Pad7)": [
+  "U11.7"
+ ],
+ "unconnected-(U11-AVDD-Pad11)": [
+  "U11.11"
+ ],
+ "unconnected-(U11-CCLK-Pad1)": [
+  "U11.1"
+ ],
+ "unconnected-(U11-CDATA-Pad19)": [
+  "U11.19"
+ ],
+ "unconnected-(U11-CE-Pad20)": [
+  "U11.20"
+ ],
+ "unconnected-(U11-DACVREF-Pad14)": [
+  "U11.14"
+ ],
+ "unconnected-(U11-DGND-Pad5)": [
+  "U11.5"
+ ],
+ "unconnected-(U11-DSDIN-Pad9)": [
+  "U11.9"
+ ],
+ "unconnected-(U11-DVDD-Pad4)": [
+  "U11.4"
+ ],
+ "unconnected-(U11-EP-Pad21)": [
+  "U11.21"
+ ],
+ "unconnected-(U11-LRCK-Pad8)": [
+  "U11.8"
+ ],
+ "unconnected-(U11-MCLK-Pad2)": [
+  "U11.2"
+ ],
+ "unconnected-(U11-MIC1N-Pad17)": [
+  "U11.17"
+ ],
+ "unconnected-(U11-MIC1P/DMIC_SDA-Pad18)": [
+  "U11.18"
+ ],
+ "unconnected-(U11-OUTN-Pad13)": [
+  "U11.13"
+ ],
+ "unconnected-(U11-OUTP-Pad12)": [
+  "U11.12"
+ ],
+ "unconnected-(U11-PVDD-Pad3)": [
+  "U11.3"
+ ],
+ "unconnected-(U11-SCLK/DMIC_SCL-Pad6)": [
+  "U11.6"
+ ],
+ "unconnected-(U11-VMID-Pad16)": [
+  "U11.16"
+ ],
+ "unconnected-(U12-Bypass-Pad2)": [
+  "U12.2"
+ ],
+ "unconnected-(U12-CTRL-Pad1)": [
+  "U12.1"
+ ],
+ "unconnected-(U12-GND-Pad7)": [
+  "U12.7"
+ ],
+ "unconnected-(U12-INN-Pad4)": [
+  "U12.4"
+ ],
+ "unconnected-(U12-INP-Pad3)": [
+  "U12.3"
+ ],
+ "unconnected-(U12-VCC-Pad6)": [
+  "U12.6"
+ ],
+ "unconnected-(U12-VON-Pad5)": [
+  "U12.5"
+ ],
+ "unconnected-(U12-VoP-Pad8)": [
+  "U12.8"
+ ],
+ "unconnected-(U4-NC-Pad4)": [
+  "U4.4"
+ ],
+ "unconnected-(U5-IO1-Pad39)": [
+  "U5.39"
+ ],
+ "unconnected-(U5-IO10-Pad18)": [
+  "U5.18"
+ ],
+ "unconnected-(U5-IO11-Pad19)": [
+  "U5.19"
+ ],
+ "unconnected-(U5-IO12-Pad20)": [
+  "U5.20"
+ ],
+ "unconnected-(U5-IO13-Pad21)": [
+  "U5.21"
+ ],
+ "unconnected-(U5-IO14-Pad22)": [
+  "U5.22"
+ ],
+ "unconnected-(U5-IO21-Pad23)": [
+  "U5.23"
+ ],
+ "unconnected-(U5-IO3-Pad15)": [
+  "U5.15"
+ ],
+ "unconnected-(U5-IO35-Pad28)": [
+  "U5.28"
+ ],
+ "unconnected-(U5-IO36-Pad29)": [
+  "U5.29"
+ ],
+ "unconnected-(U5-IO37-Pad30)": [
+  "U5.30"
+ ],
+ "unconnected-(U5-IO42-Pad35)": [
+  "U5.35"
+ ],
+ "unconnected-(U5-IO47-Pad24)": [
+  "U5.24"
+ ],
+ "unconnected-(U5-IO48-Pad25)": [
+  "U5.25"
+ ],
+ "unconnected-(U5-IO6-Pad6)": [
+  "U5.6"
+ ],
+ "unconnected-(U5-IO7-Pad7)": [
+  "U5.7"
+ ],
+ "unconnected-(U5-IO9-Pad17)": [
+  "U5.17"
+ ],
+ "unconnected-(U7-DMIC_CLK-Pad14)": [
+  "U7.14"
+ ],
+ "unconnected-(U7-INT-Pad13)": [
+  "U7.13"
+ ],
+ "unconnected-(U7-SDOUT2/TDMIN-Pad12)": [
+  "U7.12"
+ ],
+ "unconnected-(U9-NC-Pad1)": [
+  "U9.1"
+ ],
+ "unconnected-(USBC1-SBU1-PadA8)": [
+  "USBC1.A8"
+ ],
+ "unconnected-(USBC1-SBU2-PadB8)": [
+  "USBC1.B8"
+ ]
+}
