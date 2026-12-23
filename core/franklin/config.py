@@ -69,6 +69,7 @@ class GeminiLiveCfg:
     api_key_env: str = "GEMINI_API_KEY"
     model: str = "gemini-4-live"
     voice: str = "en-us-cruz"
+    end_silence_ms: int = 1500          # how long the user may pause before it counts as done talking
 
     @property
     def api_key(self) -> str:
@@ -220,6 +221,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
                 api_key_env=gm.get("api_key_env", "GEMINI_API_KEY"),
                 model=gm.get("model", "gemini-4-live"),
                 voice=gm.get("voice", "en-us-cruz"),
+                end_silence_ms=int(gm.get("end_silence_ms", 1500)),
             ),
         ),
         agent=AgentCfg(

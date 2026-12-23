@@ -61,7 +61,10 @@ MIC_SPEECH_MIN_DB = -60.0
 MIC_SPEECH_OVER_FLOOR_DB = 10.0
 TALK_OVER_KEEP_S = 0.7       # real mic audio kept while T2 talks, for the words that interrupted it
 CUT_UNHEARD_S = 2.0          # the model hears an interruption within this, or carries on with its reply
-WORDS_HOLD_S = 2.5            # after a reply, user speech holds the session this long past their last word
+# After a reply, someone talking keeps the session open, pauses for thought included, but only this
+# long without the model making out any words: a TV or a fan must not hold it for minutes.
+FOLLOW_UP_MAX_S = 20.0
+FOLLOW_UP_PAUSE_S = 5.0      # they've said something and the model hasn't answered: wait this long
 
 
 def plain_failure(e: Exception) -> str:
@@ -166,6 +169,8 @@ class T2DeviceSession:
         self._last_activity = 0.0
         self._activity_src = ""                 # what last reset the idle timer (for the log)
         self._state = "idle"                    # last state sent to T2
+        self._model_hears_user = False          # the model says someone is talking right now
+        self._voice_at = 0.0                    # when someone was last heard talking to T2
         self._model_replied = False             # has the model said anything yet this session?
         self._command_turn = False              # only one-shot commands so far: close right after
         self._conversational = False            # a question or agent request: normal linger
@@ -806,6 +811,8 @@ class T2DeviceSession:
         self._provider = provider
         self._last_activity = time.monotonic()
         self._play_end = 0.0
+        self._model_hears_user = False
+        self._voice_at = 0.0
         self._model_replied = False
         self._heard_words_at = 0.0
         self._command_turn = self._conversational = False
@@ -876,11 +883,17 @@ class T2DeviceSession:
                 quiet_since = max(self._last_activity, self._play_end)
                 # A lost "speech ended" message must not hold the session open forever
                 speaking = self._user_speaking and (now - self._vad_at) < 20.0
+                limit = max(self.cfg.duplex.linger_s, FIRST_ASK_S)
                 if self._model_replied:
-                    # After a reply, room noise (a fan, a TV, someone across the room) trips T2's
-                    # VAD and kept sessions open for minutes. Only words the model transcribed
-                    # count as the user still talking.
-                    speaking = speaking and (now - self._heard_words_at) < WORDS_HOLD_S
+                    # The model only sends the user's words once they stop, so their voice has to
+                    # count too. T2's VAD alone doesn't: room noise trips it.
+                    limit = self.cfg.duplex.linger_s
+                    since = max(self._play_end, self._heard_words_at)
+                    speaking = False
+                    if self._voice_at > self._play_end and now - since < FOLLOW_UP_MAX_S:
+                        quiet_since = max(quiet_since, self._voice_at)
+                        speaking = self._model_hears_user
+                        limit = max(limit, FOLLOW_UP_PAUSE_S)
                 # Until the model has answered, the user may still be finding their words
                 # ("Franklin... uh... what's..."), so allow a thinking pause; once it has replied,
                 # close the configured linger after its reply ends.
@@ -893,7 +906,6 @@ class T2DeviceSession:
                                 and now - self._last_activity >= COMMAND_LINGER_S)):
                         await self._close_duplex("command_done", enter_standby=False)
                         return
-                limit = self.cfg.duplex.linger_s if self._model_replied else max(self.cfg.duplex.linger_s, FIRST_ASK_S)
                 if (not self._active_jobs and not speaking
                         and (now - started) >= FIRST_ASK_S
                         and (now - quiet_since) >= limit):
@@ -967,7 +979,8 @@ class T2DeviceSession:
         elif ev.kind == "user_activity":
             # The model heard the user start or stop talking. T2 only reports speech edges, so
             # speech that began before the wake (one breath: "Franklin, ask...") never shows there.
-            self._user_speaking = ev.text == "start"
+            self._user_speaking = self._model_hears_user = ev.text == "start"
+            self._voice_at = time.monotonic()
             self._cut_noticed = True
             if not self._user_speaking:
                 self._cut_over()
@@ -1753,8 +1766,10 @@ class T2DeviceSession:
         loud = db > max(MIC_SPEECH_MIN_DB, floor + MIC_SPEECH_OVER_FLOOR_DB)
         if loud:
             self._speech_at = now
+            if self._user_speaking:
+                self._voice_at = now            # loud, and T2 or the model says it's a voice
         if self._model_replied:
-            return                              # after a reply only transcribed words count
+            return                              # after a reply the watchdog goes by _voice_at
         if loud:
             self._last_activity = now
             self._activity_src = f"mic speech ({db:.0f} dBFS)"

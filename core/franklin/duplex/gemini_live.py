@@ -259,9 +259,16 @@ class GeminiLiveProvider(DuplexProvider):
                     },
                     "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents,
                                                 ctx.coding_agent, ctx.team_room),
-                    # Transcribe the user: words, unlike mic level or T2's VAD, mean they are
-                    # really talking (Core holds the session open on them)
+                    # Transcribe the user: words, unlike mic level or T2's VAD, mean they were
+                    # really talking. They only arrive once the user stops.
                     "inputAudioTranscription": {},
+                    # Its default gives up on "the story of the, uh..." after about a second
+                    "realtimeInputConfig": {
+                        "automaticActivityDetection": {
+                            "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                            "silenceDurationMs": self.cfg.end_silence_ms,
+                        }
+                    },
                 }
             }
             await self._send(setup_msg)

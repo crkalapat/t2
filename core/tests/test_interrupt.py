@@ -222,3 +222,63 @@ def test_timings_are_summarized():
     assert "wake_to_ready" in table and "400 ms" in table
     assert "interrupt_to_silence (talking, 60%)" in table
     assert "No TIMING" in t2_bench.timings([])
+
+
+async def after_a_reply(monkeypatch):
+    """A conversation where Franklin has answered once and finished talking, on a fast clock."""
+    monkeypatch.setattr(server, "FIRST_ASK_S", 0.0)
+    monkeypatch.setattr(server, "FOLLOW_UP_PAUSE_S", 1.2)
+    monkeypatch.setattr(server, "ECHO_TAIL_S", 0.0)
+    provider = Provider()
+    session = await start(provider)
+    session.cfg.duplex.linger_s = 0.4
+    await session._handle_duplex_event(provider, DuplexEvent(kind="audio", audio_pcm16=b"\x01\x02" * 160), [False])
+    await asyncio.sleep(0.05)
+    return provider, session
+
+
+async def stays_open(session, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and session._provider is not None:
+        await asyncio.sleep(0.05)
+    return session._provider is not None
+
+
+@pytest.mark.asyncio
+async def test_a_long_follow_up_isnt_cut_off(monkeypatch):
+    """The model sends no words until the user stops, so its "someone is talking" has to be enough."""
+    provider, session = await after_a_reply(monkeypatch)
+    await session._handle_duplex_event(provider, DuplexEvent(kind="user_activity", text="start"), [False])
+    await session.handle_json({"type": "vad", "speech": True})
+    await session.handle_json({"type": "vad", "speech": False})         # "the story of the, uh..."
+    assert await stays_open(session, 2.0)
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_a_loud_voice_the_model_hasnt_noticed_keeps_it_open(monkeypatch):
+    provider, session = await after_a_reply(monkeypatch)
+    await session.handle_json({"type": "vad", "speech": True})
+    for _ in range(30):
+        await session.handle_audio(b"\x00\x08\x00\xf8" * 256)
+        await asyncio.sleep(0.05)
+    assert session._provider is not None
+    assert not await stays_open(session, 3.0)                           # and closes once they stop
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_room_noise_doesnt_keep_it_open(monkeypatch):
+    provider, session = await after_a_reply(monkeypatch)
+    await session.handle_json({"type": "vad", "speech": True})          # stuck on, but the mic is quiet
+    assert not await stays_open(session, 2.0)
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_a_tv_doesnt_keep_it_open_for_minutes(monkeypatch):
+    monkeypatch.setattr(server, "FOLLOW_UP_MAX_S", 0.8)
+    provider, session = await after_a_reply(monkeypatch)
+    await session._handle_duplex_event(provider, DuplexEvent(kind="user_activity", text="start"), [False])
+    assert not await stays_open(session, 3.0)
+    await dispose(session)
