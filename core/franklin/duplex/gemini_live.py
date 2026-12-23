@@ -388,6 +388,10 @@ class GeminiLiveProvider(DuplexProvider):
                             tool_args=fc.get("args") or {},
                         )
 
+                # Speech during a pending tool call makes Gemini drop it and ignore the late result
+                for cid in (ev.get("toolCallCancellation") or {}).get("ids") or []:
+                    yield DuplexEvent(kind="tool_cancelled", call_id=str(cid))
+
         except ConnectionClosed as e:
             if not self._closing:
                 yield DuplexEvent(kind="closed", reason=f"connection_closed:{e.code}")

@@ -37,6 +37,7 @@ WORKING_MAX_S = 20 * 60      # stop T2's working animation if a coding agent nev
 MIN_SPIN_S = 2.0             # show the working animation at least this long before "done"
 STRIP_CHIME_AFTER_S = 10.0   # only chime when an agent's light-strip task took longer than this
 TASK_FAILED_PULSE_S = 2.0    # how long T2 shows a failed task before returning to idle glow
+ANSWER_START_S = 3.0         # the voice model must start reading an agent's answer within this
 WAKE_RECORD_SECONDS = 30.0
 # Voice requests for a 30-second wake-word recording saved on the laptop (USB Link only).
 WAKE_RECORD_RE = re.compile(
@@ -156,6 +157,8 @@ class T2DeviceSession:
         self._strip_jobs: dict[str, str] = {}    # delegated jobs using an assigned strip
         self._held_results: list[str] = []      # Quiet mode waiting announcements
         self._agents_working: dict[str, float] = {}   # coding agents on a task -> when they started
+        self._cancelled_calls: set[str] = set()  # tool calls the voice model dropped mid-run
+        self._model_audio_at = 0.0               # last time it sent real (not silent) audio
         self._session_closed_at = 0.0           # the working animation only shows once a session closes
 
         # Classic turn state
@@ -750,7 +753,7 @@ class T2DeviceSession:
             now = time.monotonic()
             self._play_end = max(self._play_end, now) + len(ev.audio_pcm16) / 2 / 16000
             if ev.audio_pcm16.strip(b"\x00"):
-                self._last_activity = now
+                self._last_activity = self._model_audio_at = now
                 self._activity_src = "model audio"
                 self._model_replied = True
                 if self._state != "speaking":
@@ -804,11 +807,44 @@ class T2DeviceSession:
             task = asyncio.create_task(self._run_delegated_job(provider, ev.call_id, ev.tool_name, ev.tool_args, key))
             self._active_jobs[key] = task
 
+        elif ev.kind == "tool_cancelled":
+            # It heard speech while the agent worked and dropped the request: it will ignore the
+            # answer, so Core reads it out instead (see _answer_spoken)
+            log.info("Voice model dropped request %s; its answer will be read by Core", ev.call_id)
+            self._cancelled_calls.add(ev.call_id)
+
         elif ev.kind == "error":
             log.warning("Duplex error: %s", ev.text)
             if ev.fatal:
                 await self.send_json({"type": "sound", "id": "error"})
                 await self.set_state("error")
+
+    async def _answer_spoken(self, provider: DuplexProvider, call_id: str, sent_at: float) -> bool:
+        """Whether the voice model starts reading out an answer it was just given."""
+        if call_id and call_id in self._cancelled_calls:
+            self._cancelled_calls.discard(call_id)
+            return False
+        while time.monotonic() - sent_at < ANSWER_START_S:
+            if self._model_audio_at > sent_at:
+                return True
+            if self._provider is not provider:
+                return False
+            await asyncio.sleep(0.1)
+        return False
+
+    async def _deliver_answer(self, provider: DuplexProvider, call_id: str, tool_name: str,
+                              result: str) -> bool:
+        """Give the voice model an agent's answer to read. If it dropped the request or stays
+        silent, Core reads the answer itself, so it is always heard once. True if the model read it."""
+        sent_at = time.monotonic()
+        await provider.send_tool_result(call_id, tool_name, result)
+        if await self._answer_spoken(provider, call_id, sent_at):
+            return True
+        if self._provider is provider:           # still open: the user didn't stop it
+            log.info("The voice model didn't read the answer; Core reads it instead")
+            await self._close_duplex("answer_unspoken", enter_standby=False)
+            await self._speak_classic(result, tint="done")
+        return False
 
     async def _run_delegated_job(
         self, provider: DuplexProvider, call_id: str, tool_name: str, tool_args: dict, key: str
@@ -865,7 +901,9 @@ class T2DeviceSession:
                 if coding and not coder_strip:
                     await self._agent_started(coder)
                 await self.send_json({"type": "task", "state": "none", "progress": 0.0})
-                if self._provider is provider:
+                if self._provider is provider and dot_req:
+                    await self._deliver_answer(provider, call_id, tool_name, result)
+                elif self._provider is provider:
                     await provider.send_tool_result(call_id, tool_name, result)
                 else:                            # The conversation ended while Dot worked
                     if not dot_strip:
@@ -1066,9 +1104,10 @@ class T2DeviceSession:
                         await self.send_json({"type": "task", "state": "none", "progress": 0.0})
                     else:
                         await self.send_json({"type": "task", "state": "done", "progress": 1.0})
-                await provider.send_tool_result(call_id, tool_name or "ask_agent", result)
+                spoken = await self._deliver_answer(provider, call_id, tool_name or "ask_agent", result)
                 if not strip_handled and not inline_junto_reply:
-                    await asyncio.sleep(4.0)
+                    if spoken:
+                        await asyncio.sleep(4.0)
                     await self.send_json({"type": "task", "state": "none", "progress": 0.0})
             else:
                 # Session closed while agent worked -> announce via classic TTS!

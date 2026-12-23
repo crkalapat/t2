@@ -30,7 +30,7 @@ class SessionContext:
 @dataclass
 class DuplexEvent:
     """Uniform event emitted by any DuplexProvider -> Franklin Core."""
-    kind: str                       # ready | audio | transcript | delegate | tool_call | interrupted | usage | error | closed
+    kind: str                       # ready | audio | transcript | delegate | tool_call | tool_cancelled | interrupted | usage | error | closed
     audio_pcm16: bytes = b""        # Always 16 kHz mono signed 16-bit PCM
     role: str = ""                  # "user" | "assistant"
     text: str = ""

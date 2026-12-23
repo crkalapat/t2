@@ -28,11 +28,15 @@ def _synth_macos_pcm16(phrase: str, voice: str = "Samantha") -> bytes:
     """Synthesize a real spoken 16 kHz mono PCM16 clip directly using macOS `say`."""
     with tempfile.TemporaryDirectory() as td:
         wav = Path(td) / "clip.wav"
-        subprocess.run(
-            ["say", "-v", voice, "--file-format=WAVE", "--data-format=LEI16@16000", "-o", str(wav), phrase],
-            check=True,
-            timeout=10,
-        )
+        cmd = ["say", "-v", voice, "--file-format=WAVE", "--data-format=LEI16@16000", "-o", str(wav), phrase]
+        # `say` normally takes under a second but now and then hangs for good: start it again
+        for attempt in range(4):
+            try:
+                subprocess.run(cmd, check=True, timeout=6)
+                break
+            except subprocess.TimeoutExpired:
+                if attempt == 3:
+                    raise
         with wave.open(str(wav), "rb") as wf:
             return wf.readframes(wf.getnframes())
 
