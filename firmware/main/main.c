@@ -277,6 +277,26 @@ static void expire_quiet_turn(void)
     end_quiet_turn();
 }
 
+/* T2 shows "listening" as soon as it hears its name and Core opens the conversation within a second
+ * or so. If Core never does (a lost message), don't stay blue with the mic on. */
+#define LISTENING_ALONE_US      15000000LL
+static void expire_lone_listening(void)
+{
+    t2_status_t st;
+    t2_status_get(&st);
+    if (st.state != T2_STATE_LISTENING || st.live_active || s_recording) return;
+    if (esp_timer_get_time() - st.state_since_us < LISTENING_ALONE_US) return;
+    t2_config_t cfg;
+    t2_config_get(&cfg);
+    if (cfg.voice_mode != T2_VOICE_DUPLEX) return;      /* classic turns never go live */
+    ESP_LOGW(TAG, "Listening, but Core never opened a conversation; going idle");
+    s_quiet_wake_us = 0;
+    t2_audio_set_streaming(false, false, 0);
+    t2_link_send_stop(false);
+    t2_status_set_state(T2_STATE_IDLE);
+    t2_leds_notify_change();
+}
+
 /* Core confirmed a quiet wake: now show it like any other */
 static void confirm_quiet_turn(void)
 {
@@ -657,6 +677,7 @@ static void conductor_task(void *arg)
     while (true) {
         bool got = xQueueReceive(s_ev_q, &ev, pdMS_TO_TICKS(250)) == pdTRUE;
         expire_quiet_turn();
+        expire_lone_listening();
         check_wifi_failure_announcement();
         if (s_recording && esp_timer_get_time() >= s_recording_until_us) {
             set_recording_mode(false, 0);
