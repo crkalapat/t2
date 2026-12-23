@@ -92,6 +92,8 @@ class DuplexProvider(ABC):
     name: str = "base"
 
     marks_reply_end = False         # sends "reply_end" when it has sent all of a reply
+    can_end_turn = False            # has end_turn()
+    patient = False                 # set before connect(): Core decides when the user is done, so wait for it
 
     @abstractmethod
     async def connect(self, ctx: SessionContext) -> None:
@@ -100,6 +102,9 @@ class DuplexProvider(ABC):
     @abstractmethod
     async def send_audio(self, pcm16_16k: bytes) -> None:
         """Stream 16 kHz mono PCM16 microphone audio upstream."""
+
+    async def end_turn(self) -> None:
+        """The user is done talking: answer now instead of waiting out the usual pause."""
 
     @abstractmethod
     async def interrupt(self) -> None:

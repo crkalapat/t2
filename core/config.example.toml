@@ -39,7 +39,7 @@ ack_delay_ms = 400
 api_key_env = "GEMINI_API_KEY"
 model = "gemini-4-live"             # free tier (free-tier audio may be used to improve Google's products)
 voice = "en-us-cruz"                 # any id from GET /v1beta/voices?type=prebuilt (2,000+), e.g. en-us-cruz, kore, puck
-end_silence_ms = 1500                # pause allowed mid-sentence; lower answers sooner but cuts off "uh..."
+end_silence_ms = 1500                # pause before answering, when Core can't tell whether you're done (see README)
 
 # Direct agent backend: practically everything outside small instant skills
 # (weather, timers, alarms, reminders, volume, time) routes straight here.

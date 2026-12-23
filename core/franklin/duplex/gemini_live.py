@@ -204,9 +204,13 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
     }]
 
 
+PATIENT_MS = 2800        # longer than Core ever waits (franklin/turn.py), so Core decides
+
+
 class GeminiLiveProvider(DuplexProvider):
     name = "gemini_live"
     marks_reply_end = True
+    can_end_turn = True
 
     def __init__(self, cfg: GeminiLiveCfg, ws_connect=None):
         self.cfg = cfg
@@ -266,7 +270,7 @@ class GeminiLiveProvider(DuplexProvider):
                     "realtimeInputConfig": {
                         "automaticActivityDetection": {
                             "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-                            "silenceDurationMs": self.cfg.end_silence_ms,
+                            "silenceDurationMs": max(self.cfg.end_silence_ms, PATIENT_MS if self.patient else 0),
                         }
                     },
                 }
@@ -309,6 +313,10 @@ class GeminiLiveProvider(DuplexProvider):
                 }
             }
         })
+
+    async def end_turn(self) -> None:
+        if self._ready and not self._closing:
+            await self._send({"realtimeInput": {"audioStreamEnd": True}})     # audio may simply follow again
 
     async def interrupt(self) -> None:
         # Gemini Live detects barge-in automatically on incoming user audio frames.

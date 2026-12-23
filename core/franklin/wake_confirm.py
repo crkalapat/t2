@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .audio_util import apply_gain_pcm16, pcm16_to_wav
 from .config import WakeCfg
+from .turn import TurnEnd, TurnWatcher
 
 log = logging.getLogger("franklin.wake_confirm")
 
@@ -59,6 +60,7 @@ class WakeConfirmer:
         self._ww_in = ""
         self._n_feats = 16
         self._silero = None
+        self._turn_end = None
         self._kws = None
         self._warm = None               # WakeStream's starting state, filled in on first use
 
@@ -194,6 +196,22 @@ class WakeConfirmer:
             if float(p[0, 0]) >= 0.45:
                 speech_chunks += 1
         return speech_chunks * 32
+
+    def turn_watcher(self, pause_s: float) -> TurnWatcher | None:
+        """Tells when the user is done talking, if its model is here."""
+        if self._silero is None or self._np is None:
+            return None
+        if self._turn_end is None:
+            self._turn_end = TurnEnd(self.cfg.models_dir)
+        return TurnWatcher(self._speech_prob, self._turn_end, pause_s) if self._turn_end.ready else None
+
+    def _speech_prob(self, chunk: bytes, state):
+        np = self._np
+        ctx, hidden = state or (np.zeros((1, 64), dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32))
+        audio = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+        x = np.concatenate((ctx, audio[None]), axis=1)
+        p, hidden = self._silero.run(None, {"input": x, "state": hidden, "sr": np.array(RATE, dtype=np.int64)})
+        return float(p[0, 0]), (x[:, -64:], hidden)
 
     def speech_over_reply(self) -> SpeechOverReply | None:
         return SpeechOverReply(self) if self._silero is not None and self._np is not None else None

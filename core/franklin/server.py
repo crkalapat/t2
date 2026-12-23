@@ -238,6 +238,7 @@ class T2DeviceSession:
         self._opening_buf = bytearray()
         # Interrupting: the real mic audio behind T2's own voice, and dropping the rest of a reply
         self._talk_over_buf = bytearray()
+        self._turn = None                       # follows the user's turn, when the model lets Core end it
         self._over_listener = None              # hears people while T2 talks, once T2 says it can "duck"
         self._play_started = 0.0
         self._duck_at = 0.0                     # >0: T2 turned down then, while Core checks for a person
@@ -820,6 +821,8 @@ class T2DeviceSession:
         provider: DuplexProvider | None = None
         try:
             provider = self._duplex_factory()
+            turn = self._new_turn_watcher() if getattr(provider, "can_end_turn", False) else None
+            provider.patient = turn is not None
             await provider.connect(ctx)
         except asyncio.CancelledError:
             if provider is not None:
@@ -837,6 +840,7 @@ class T2DeviceSession:
             return False
 
         self._provider = provider
+        self._turn = turn
         self._last_activity = time.monotonic()
         self._play_end = 0.0
         self._model_hears_user = False
@@ -1530,12 +1534,15 @@ class T2DeviceSession:
             return
         if ok and self._provider is not None:
             if preroll:
-                await self._provider.send_audio(apply_gain_pcm16(preroll, self.cfg.duplex.mic_gain_db))
+                preroll = apply_gain_pcm16(preroll, self.cfg.duplex.mic_gain_db)
+                await self._provider.send_audio(preroll)
+                if self._turn is not None:
+                    self._turn.before(preroll)
             # Then what the user said since, in order: more can arrive while this is being sent
             while self._opening_buf and self._provider is not None:
                 said = bytes(self._opening_buf)
                 self._opening_buf.clear()
-                await self._provider.send_audio(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
+                await self._tell_model(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
             self._opening = False
             return
         # Classic mode (or automatic duplex fallback)
@@ -1855,12 +1862,33 @@ class T2DeviceSession:
                 await self._listen_over_reply(pcm16)
                 if self._play_end == 0.0:
                     return                      # they stopped it: the model has just been sent this
-                pcm16 = bytes(len(pcm16))
+                await self._provider.send_audio(bytes(len(pcm16)))
+                if self._turn is not None:
+                    self._turn.reset()
             else:
                 self._talk_over_buf.clear()
                 self._duck_at = 0.0
                 pcm16 = apply_gain_pcm16(pcm16, self.cfg.duplex.mic_gain_db)
-            await self._provider.send_audio(pcm16)
+                await self._tell_model(pcm16)
+
+    def _new_turn_watcher(self):
+        make = getattr(self.wake_confirmer, "turn_watcher", None)
+        return make(self.cfg.duplex.gemini_live.end_silence_ms / 1000) if make else None
+
+    async def _tell_model(self, pcm16: bytes) -> None:
+        """What the user says goes to the model, and once they're done, so does that."""
+        provider, turn = self._provider, self._turn
+        if provider is None:
+            return
+        await provider.send_audio(pcm16)
+        if turn is None:
+            return
+        what = turn.hear(pcm16)
+        sure = what == "look" and await asyncio.get_running_loop().run_in_executor(None, turn.look)
+        if (sure or what == "over") and provider is self._provider:
+            log.info("The user is done: %.1f s of quiet, sounded %.0f%% finished", turn.quiet_s, turn.score * 100)
+            turn.reset()
+            await provider.end_turn()
 
     async def _talked_over(self, seconds: float) -> None:
         """Someone stopped T2's reply by talking: give the model their words, and wait for the rest."""
@@ -1874,7 +1902,7 @@ class T2DeviceSession:
             said = bytes(self._talk_over_buf[-int(seconds * 16000) * 2:])
             self._talk_over_buf.clear()
             if said:
-                await self._provider.send_audio(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
+                await self._tell_model(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
 
     async def _listen_over_reply(self, pcm16: bytes) -> None:
         """Hear someone talking over T2 who isn't loud enough for T2 to notice by itself."""
