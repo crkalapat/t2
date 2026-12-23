@@ -39,6 +39,9 @@ esp_err_t t2_link_send_json(const char *json);
 esp_err_t t2_link_send_hello(void);
 esp_err_t t2_link_send_wake(const char *source, bool follow_up, bool is_barge_in, int preroll_ms);
 esp_err_t t2_link_send_barge_in(const char *source);
+/* How long something took that only T2 can see: "wake_to_light", "interrupt_to_silence" */
+esp_err_t t2_link_send_timing(const char *what, const char *how, int ms);
+esp_err_t t2_link_send_talkover(float leak_db, uint32_t dips, uint32_t stops);
 esp_err_t t2_link_send_vad(bool speech);
 esp_err_t t2_link_send_stop(bool cancel_all);
 esp_err_t t2_link_send_mute(bool muted);

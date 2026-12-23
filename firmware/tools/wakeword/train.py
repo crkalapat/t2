@@ -25,9 +25,9 @@ import torch.nn as nn
 from features import EVAL_STRIDE, N_FRAMES, N_MELS
 
 from gen import GROUPS  # noqa: E402
-TRAIN = ["pos_train", "neg_tts", "neg_noise", "neg_esc", "neg_speech", "pos_mac", "neg_mac"]
+TRAIN = ["pos_train", "neg_tts", "neg_noise", "neg_esc", "neg_speech", "pos_mac", "neg_mac", "pos_real", "neg_real"]
 STREAMS = ["neg_noise_eval", "neg_esc_eval", "neg_speech_eval"]       # false wakes an hour
-POS_EVAL = ["pos_eval", "pos_mac_eval"]                              # unheard Piper speakers, unheard Mac voices
+POS_EVAL = ["pos_eval", "pos_mac_eval", "pos_real_eval"]             # unheard Piper speakers, Mac voices, days
 REFRACTORY = 50          # network runs (1 s) after a wake before it can wake again, as on T2
 DW_K = 5
 N_BLOCKS = 4
@@ -135,11 +135,12 @@ def q_scores(ql, win):
     return 1 / (1 + np.exp(-(x.reshape(len(x), -1) @ hw + hb)))
 
 
-def export_t2mw(ql, path, ch, threshold, hold):
+def export_t2mw(ql, path, ch, threshold, hold, quiet=0.0):
+    """quiet: a lower score that only asks Core to check, with no lights until it agrees (0 = never)."""
     if not 8 <= ch <= 128:
         raise ValueError("T2 accepts between 8 and 128 hidden channels")
     with open(path, "wb") as f:
-        f.write(struct.pack("<4sIIIIfII", b"T2MW", 2, N_MELS, N_FRAMES, ch, threshold, hold, 0))
+        f.write(struct.pack("<4sIIIIfII", b"T2MW", 2, N_MELS, N_FRAMES, ch, threshold, hold, round(quiet * 10000)))
         f.write(ql["mu"].astype("<f4").tobytes())
         f.write(ql["inv_sd"].astype("<f4").tobytes())
         for k in ["stem"] + [f"{t}{b}" for b in range(N_BLOCKS) for t in ("dw", "pw")]:
@@ -213,6 +214,10 @@ def main():
     ap.add_argument("--rounds", type=int, default=8)
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--batch", type=int, default=512)
+    ap.add_argument("--init", default="", help="keep training this OUT.bin.pt instead of starting over")
+    ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--real-share", type=float, default=0.35, help="part of each batch's wakes from gen_real.py")
+    ap.add_argument("--eval-only", action="store_true", help="only measure --init")
     ap.add_argument("--qat-rounds", type=int, default=2, help="last rounds trained through int8 rounding")
     args = ap.parse_args()
     if not 8 <= args.hidden <= 128:
@@ -231,32 +236,28 @@ def main():
     samp = mel[rng.choice(np.flatnonzero(in_train), 200000)].astype(np.float32)
     net = Net(args.hidden, samp.mean(0).astype(np.float32), (samp.std(0) + 1e-3).astype(np.float32))
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if args.init:
+        net.load_state_dict(torch.load(args.init, map_location="cpu"))
+    if args.eval_only:
+        net.eval()
+        return evaluate(quantized_layers(net), mel, lab, grp, clip, "", args.hidden)
     net.to(dev)
     mu_cpu = net.mu.detach().cpu()
-    opt = torch.optim.AdamW(net.parameters(), lr=3e-3, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=3e-3, total_steps=args.rounds * args.steps)
+    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.rounds * args.steps)
     neg_w = np.ones(len(neg_idx))
     n_pos = args.batch // 4
+    real = grp[pos_idx] == gid["pos_real"]
+    n_real = round(n_pos * args.real_share) if real.any() else 0
+    pos_real, pos_made = pos_idx[real], pos_idx[~real]
+    neg_w[grp[neg_idx] == gid["neg_real"]] = 4.0        # few, and exactly what woke T2 by mistake
     y = torch.from_numpy(np.r_[np.ones(n_pos), np.zeros(args.batch - n_pos)].astype(np.float32)).to(dev)
     # all the wake windows together weigh a quarter of the rest
     w = torch.from_numpy(np.r_[np.full(n_pos, 0.25 * (args.batch - n_pos) / n_pos),
                                np.ones(args.batch - n_pos)].astype(np.float32)).to(dev)
 
-    for rnd in range(args.rounds):
-        net.qat = rnd >= args.rounds - args.qat_rounds
-        p = neg_w / neg_w.sum()
-        t0, tot = time.time(), 0.0
-        net.train()
-        for _ in range(args.steps):
-            bi = np.concatenate((rng.choice(pos_idx, n_pos), rng.choice(neg_idx, args.batch - n_pos, p=p)))
-            x = spec_augment(torch.from_numpy(windows(mel, bi)), mu_cpu, rng_t).to(dev)
-            loss = (nn.functional.binary_cross_entropy_with_logits(net(x), y, reduction="none") * w).mean()
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
-            sched.step()
-            tot += loss.item()
-        # mine: every 4th training negative, and double the weight of the ones it still likes
+    def mine():
+        """Every 4th training negative: double the weight of the ones it still likes."""
         net.eval()
         sub = neg_idx[::4]
         with torch.no_grad():
@@ -264,8 +265,28 @@ def main():
                                  .cpu().numpy() for i in range(0, len(sub), 8192)])
         hard = sc > 0.15
         neg_w[::4][hard] *= 2.0
+        return hard.mean() * 100
+
+    if args.init:
+        print(f"before training: {mine():.3f}% of negatives over 0.15", flush=True)
+    for rnd in range(args.rounds):
+        net.qat = rnd >= args.rounds - args.qat_rounds
+        p = neg_w / neg_w.sum()
+        t0, tot = time.time(), 0.0
+        net.train()
+        for _ in range(args.steps):
+            bi = np.concatenate((rng.choice(pos_made, n_pos - n_real), rng.choice(pos_real, n_real) if n_real else
+                                 pos_idx[:0], rng.choice(neg_idx, args.batch - n_pos, p=p)))
+            x = spec_augment(torch.from_numpy(windows(mel, bi)), mu_cpu, rng_t).to(dev)
+            loss = (nn.functional.binary_cross_entropy_with_logits(net(x), y, reduction="none") * w).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            sched.step()
+            tot += loss.item()
+        still = mine()
         print(f"round {rnd + 1}/{args.rounds}{' (int8)' if net.qat else ''}: loss {tot / args.steps:.4f}, "
-              f"{hard.mean() * 100:.3f}% of negatives over 0.15 ({time.time() - t0:.0f} s)", flush=True)
+              f"{still:.3f}% of negatives over 0.15 ({time.time() - t0:.0f} s)", flush=True)
 
     net.cpu().eval()
     net.qat = False
@@ -314,26 +335,29 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
         return len(got) / n_clips * 100, lat
 
     print("\nheld out: " + ", ".join(f"{g} {h:.1f} h" for g, h in hours.items()))
-    print("thr  hold | caught: Piper  Mac  | median after word end | false wakes/h: noise  ESC  speech | "
+    print("thr  hold | caught: Piper  Mac  real | median after word end | false wakes/h: noise  ESC  speech | "
           "Mac sound-alikes that woke it")
     best = None
     for hold in (2, 3, 4):
-        for thr in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
+        for thr in (0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
             cp, lat_p = caught("pos_eval", thr, hold)
             cm, lat_m = caught("pos_mac_eval", thr, hold)
+            cr, lat_r = caught("pos_real_eval", thr, hold)
             fw = {g: (len(triggers(res[g][1], res[g][0], clip, thr, hold)) / hours[g] if g in res else float("nan")) for g in STREAMS}
             sa = ""
             if "neg_mac_eval" in res:
                 pts, sc = res["neg_mac_eval"]
                 woke = len(np.unique(clip[triggers(sc, pts, clip, thr, hold)]))
                 sa = f"{woke / len(np.unique(clip[pts])) * 100:5.1f}%"
-            lat = lat_p + lat_m
-            print(f"{thr:.2f}  {hold}    |        {cp:5.1f}%  {cm:5.1f}% | {np.median(lat) if lat else float('nan'):5.0f} ms"
+            lat = lat_p + lat_m + lat_r
+            print(f"{thr:.2f}  {hold}    |        {cp:5.1f}%  {cm:5.1f}% {cr:5.1f}% | {np.median(lat) if lat else float('nan'):5.0f} ms"
                   f"              | {fw['neg_noise_eval']:6.1f} {fw['neg_esc_eval']:5.1f} {fw['neg_speech_eval']:6.1f}  | {sa}",
                   flush=True)
-            score = np.nansum([cp, cm])
+            score = np.nansum([cp, cm, cr])
             if sum(fw[g] for g in STREAMS if g in res) <= 3.0 and (best is None or score > best[0]):
                 best = (score, thr, hold)
+    if not out:
+        return
     if best is None:
         best = (0, 0.9, 4)
         print("nothing stays under 3 false wakes/h; exporting the strictest setting")

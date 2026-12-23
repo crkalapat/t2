@@ -1,0 +1,106 @@
+"""T2 notices someone talking over it (firmware/main/t2_talkover.c), built and run on this computer.
+
+The levels come from T2's own clips: voices at -49 to -30 dBFS, its leaked voice mostly at -70 to -50."""
+import ctypes as C
+import random
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+MAIN = Path(__file__).resolve().parents[2] / "firmware" / "main"
+NONE, DIP, RESUME, STOP = range(4)
+FRAME_MS = 32
+pytestmark = pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
+
+
+@pytest.fixture(scope="module")
+def lib(tmp_path_factory):
+    so = tmp_path_factory.mktemp("talkover") / "talkover.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-o", str(so), str(MAIN / "t2_talkover.c")],
+                   check=True)
+    lib = C.CDLL(str(so))
+    lib.t2_talkover_step.argtypes = [C.c_void_p, C.c_float, C.c_float, C.c_bool, C.c_int, C.c_bool, C.c_int64]
+    lib.t2_talkover_init.argtypes = lib.t2_talkover_reset.argtypes = [C.c_void_p]
+    return lib
+
+
+def add(*dbs):
+    return 10 * __import__("math").log10(sum(10 ** (d / 10) for d in dbs))
+
+
+class T2:
+    """T2 playing speech, its echo getting into the mic, and someone talking or not."""
+
+    def __init__(self, lib, seed=0, leak=-38.0, volume_db=0.0, can_stop=True):
+        self.lib, self.rng = lib, random.Random(seed)
+        self.leak, self.volume_db, self.can_stop = leak, volume_db, can_stop
+        self.t = C.create_string_buffer(256)
+        lib.t2_talkover_init(self.t)
+        self.ms, self.ducked, self.level, self.last_ref = 0, False, -20.0, -96.0
+        self.dips = self.resumes = 0
+
+    def play(self, seconds, voice=None):
+        """Returns how long after the start it stopped, or None."""
+        start = self.ms
+        for _ in range(int(seconds * 1000 / FRAME_MS)):
+            self.ms += FRAME_MS
+            # speech wanders by syllable and pauses now and then
+            self.level += (self.rng.choice((-16, -18, -20, -24, -45)) - self.level) * 0.5
+            ref = self.level + self.volume_db - (18 if self.ducked else 0)
+            echo = self.last_ref + self.leak + self.rng.gauss(0, 2.5)
+            self.last_ref = ref
+            parts = [echo, -72 + self.rng.gauss(0, 1)]
+            if voice is not None:
+                parts.append(voice + self.rng.gauss(0, 4))
+            a = self.lib.t2_talkover_step(self.t, add(*parts), ref, True, FRAME_MS, self.can_stop, self.ms)
+            if a == DIP:
+                self.ducked, self.dips = True, self.dips + 1
+            elif a == RESUME:
+                self.ducked, self.resumes = False, self.resumes + 1
+            elif a == STOP:
+                self.ducked = False
+                return self.ms - start
+        return None
+
+
+def test_it_never_stops_itself(lib):
+    for seed in range(20):
+        t2 = T2(lib, seed)
+        assert t2.play(60) is None
+        assert t2.dips <= 2                     # and hardly ever turns itself down for nothing
+
+
+def test_talking_over_it_stops_it_quickly(lib):
+    times = []
+    for seed in range(40):
+        t2 = T2(lib, seed)
+        assert t2.play(3) is None
+        times.append(t2.play(1.5, voice=-42))
+    assert all(times), times
+    assert sorted(times)[len(times) // 2] <= 450
+
+
+def test_louder_playback_after_quiet_playback_doesnt_stop_it(lib):
+    """At high volume the speaker distorts, so much more leaks than the canceller expects."""
+    for seed in range(20):
+        t2 = T2(lib, seed, leak=-45.0, volume_db=-12.0)
+        assert t2.play(10) is None
+        t2.leak, t2.volume_db = -30.0, 0.0
+        assert t2.play(60) is None
+        assert t2.dips <= 8
+
+
+def test_first_words_after_power_on_dont_stop_it(lib):
+    for seed in range(20):
+        assert T2(lib, seed, leak=-28.0).play(5) is None
+
+
+def test_an_announcement_only_dips(lib):
+    """People chatting mustn't cut off a reminder, but T2 stays down so it can hear its name."""
+    t2 = T2(lib, 1, can_stop=False)
+    assert t2.play(3) is None
+    assert t2.play(3, voice=-42) is None
+    assert t2.dips == 1 and t2.ducked
+    assert t2.play(2) is None and not t2.ducked

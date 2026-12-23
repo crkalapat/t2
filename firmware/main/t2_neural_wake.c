@@ -17,7 +17,7 @@
  * Model file `/storage/franklin_mww.bin` ("T2MW" version 2, little-endian), from
  * `firmware/tools/wakeword/train.py`:
  *   header (32 bytes): "T2MW", version 2, n_mels 40, n_frames 64, channels C, threshold (float),
- *                      runs in a row to wake, reserved
+ *                      runs in a row to wake, "maybe" threshold x 10000 (0 = none)
  *   float mu[40], inv_sd[40]                      input normalization
  *   stem pointwise:  int8 w[C][40], float scale[C], float bias[C]
  *   4 x { depthwise: int8 w[C][5], scale[C], bias[C];  pointwise: int8 w[C][C], scale[C], bias[C] }
@@ -52,6 +52,8 @@ static const char *TAG = "t2_mww";
 #define N_BLOCKS        4
 #define T_OUT           (N_FRAMES >> (N_BLOCKS - 1))   /* 8 frames after three /2 pools */
 #define EVAL_STRIDE     2       /* Run the network every 20 ms (2 mel frames) */
+#define MAYBE_HOLD      3       /* Runs in a row over the lower "maybe" threshold */
+#define MAYBE_WAIT_RUNS 8       /* Give a maybe this long (160 ms) to become a sure one */
 #define REFRACTORY_RUNS 50      /* After a wake, ignore the next 1 s: one "Franklin" is one wake */
 
 typedef struct __attribute__((packed)) {
@@ -62,7 +64,7 @@ typedef struct __attribute__((packed)) {
     uint32_t hidden_ch;
     float    threshold;
     uint32_t hold_frames;
-    uint32_t reserved;
+    uint32_t maybe_x10000;
 } mww_header_t;
 
 typedef struct {
@@ -75,6 +77,7 @@ typedef struct {
     uint32_t ch;
     float threshold;
     uint32_t hold_frames;
+    float maybe_threshold;  /* 0 = never */
 
     float mu[N_MELS];
     float inv_sd[N_MELS];
@@ -99,6 +102,8 @@ typedef struct {
     int frames_seen;
     int hop_counter;
     uint32_t consec_hits;
+    uint32_t maybe_runs;
+    uint32_t maybe_wait;
     uint32_t cooldown;
     float last_score;
 
@@ -328,12 +333,12 @@ static void free_q_layer(q_layer_t *L)
     free(L->w); free(L->scale); free(L->bias);
 }
 
-static bool mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
+static int mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
 {
     mww_ctx_t *m = (mww_ctx_t *)ctx;
-    if (!m || !pcm16) return false;
+    if (!m || !pcm16) return 0;
 
-    bool hit = false;
+    int hit = 0;
     for (size_t i = 0; i < samples; i++) {
         m->pcm_win[WIN_SAMPLES - HOP_SAMPLES + m->hop_fill] = (float)pcm16[i] / 32768.0f;
         m->hop_fill++;
@@ -363,10 +368,26 @@ static bool mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
                     if (m->consec_hits >= m->hold_frames) {
                         m->consec_hits = 0;
                         m->cooldown = REFRACTORY_RUNS;
-                        hit = true;
+                        hit = 1;
                     }
                 } else {
                     m->consec_hits = 0;
+                }
+                /* Less sure: wait a moment for a sure hit, which lights up at once, before asking Core */
+                if (m->cooldown > 0) {
+                    m->maybe_runs = m->maybe_wait = 0;
+                } else if (m->maybe_threshold > 0.0f) {
+                    m->maybe_runs = score >= m->maybe_threshold ? m->maybe_runs + 1 : 0;
+                    if (m->maybe_wait > 0) {
+                        if (--m->maybe_wait == 0) {
+                            m->maybe_runs = 0;
+                            m->consec_hits = 0;
+                            m->cooldown = REFRACTORY_RUNS;
+                            if (!hit) hit = 2;
+                        }
+                    } else if (m->maybe_runs >= MAYBE_HOLD) {
+                        m->maybe_wait = MAYBE_WAIT_RUNS;
+                    }
                 }
             }
         }
@@ -379,6 +400,7 @@ static void mww_reset_cb(void *ctx)
     mww_ctx_t *m = (mww_ctx_t *)ctx;
     if (!m) return;
     m->consec_hits = 0;
+    m->maybe_runs = m->maybe_wait = 0;
     m->hop_counter = 0;
 }
 
@@ -428,6 +450,7 @@ esp_err_t t2_neural_wake_try_init(void)
     m->ch = hdr.hidden_ch;
     m->threshold = hdr.threshold;
     m->hold_frames = (hdr.hold_frames > 0) ? hdr.hold_frames : 3;
+    m->maybe_threshold = (float)hdr.maybe_x10000 / 10000.0f;
     const size_t C = m->ch;
 
     bool ok = fread(m->mu, sizeof(float), N_MELS, f) == N_MELS
@@ -468,8 +491,8 @@ esp_err_t t2_neural_wake_try_init(void)
         .ctx   = m,
     };
     t2_wake_register_custom_backend(&backend);
-    ESP_LOGI(TAG, "Loaded on-device neural 'Franklin' model (%lu ch, thr=%.2f x %lu, %lld us per run)",
-             (unsigned long)m->ch, m->threshold, (unsigned long)m->hold_frames, (long long)per_run_us);
+    ESP_LOGI(TAG, "Loaded on-device neural 'Franklin' model (%lu ch, thr=%.2f x %lu, maybe=%.2f, %lld us per run)",
+             (unsigned long)m->ch, m->threshold, (unsigned long)m->hold_frames, m->maybe_threshold, (long long)per_run_us);
     return ESP_OK;
 }
 

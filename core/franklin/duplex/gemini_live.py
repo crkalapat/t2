@@ -186,7 +186,8 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
                 "name": "ask_agent",
                 "description": (
                     f"Route any personal, web-search, calendar, email, notes, to-do, smart-home, "
-                    f"coding, or multi-step task straight to {agent_name}."
+                    f"coding, or multi-step task to the user's agent. Say \"I'll check\" or \"I'm on it\" "
+                    f"first, without naming who does it unless the user did."
                     + (f" If the user names one of their agents ({named}), put that name in agent; "
                        f"otherwise leave agent empty." if named else "")
                 ),
@@ -205,6 +206,7 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
 
 class GeminiLiveProvider(DuplexProvider):
     name = "gemini_live"
+    marks_reply_end = True
 
     def __init__(self, cfg: GeminiLiveCfg, ws_connect=None):
         self.cfg = cfg
@@ -377,6 +379,9 @@ class GeminiLiveProvider(DuplexProvider):
                                     yield DuplexEvent(kind="audio", audio_pcm16=pcm16)
                         elif part.get("text"):
                             yield DuplexEvent(kind="transcript", role="assistant", text=part["text"])
+
+                    if sc.get("generationComplete") or sc.get("turnComplete"):
+                        yield DuplexEvent(kind="reply_end")
 
                 tc = ev.get("toolCall")
                 if tc:

@@ -1,4 +1,14 @@
-"""T2 coding-agent benchmark.
+"""T2 benchmarks: how fast it answers and stops, and how fast a coding agent works.
+
+How fast T2 itself is, from Core's log (use it with T2 for a while first):
+
+    .venv/bin/python t2_bench.py --timings /private/tmp/t2-core.log
+    ssh franklin 'journalctl --user -u franklin-core --since today' | .venv/bin/python t2_bench.py --timings -
+
+    wake_to_light         T2's detector heard "Franklin" -> lights ("instant" ones don't wait for Core)
+    wake_to_ready         Core got the wake -> the voice model is listening
+    speech_to_reply       you stopped talking -> Core sends the first sound of the answer
+    interrupt_to_silence  you started talking over T2 (or it heard its name) -> it stopped
 
 Hands one small coding task to an agent in Junto, the same way "Franklin, ask fx ..." does, and
 times how long the agent takes to ping T2 with notify_t2. Run it from core/ with Core and Junto up:
@@ -16,6 +26,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import re
+import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -28,7 +40,28 @@ SLUGIFY_TASK = (
     "hyphens, punctuation dropped. Add t2_bench/test_slug.py with 5 tests and run them "
     "(python3 -m pytest if it's installed, else plain asserts). Keep it minimal and fast."
 )
+TIMING = re.compile(r"TIMING (\w+)=(\d+) ms(?: \((\w+), volume (\d+)%\))?")
 PING = re.compile(r"Agent notification from (.+?) \((done|failed)\)")
+
+
+def timings(lines) -> str:
+    """A table of every "TIMING" line, split by how it happened and, for interrupting, by volume."""
+    found: dict[str, list[int]] = {}
+    for line in lines:
+        if m := TIMING.search(line):
+            what, ms, how, volume = m.groups()
+            name = what + (f" ({how})" if how else "")
+            if what == "interrupt_to_silence":
+                name = f"{what} ({how}, {volume}%)"
+            found.setdefault(name, []).append(int(ms))
+    if not found:
+        return "No TIMING lines yet: talk to T2 for a bit, then run this again."
+    rows = [f"{'':44s}{'count':>6s}{'median':>9s}{'slowest 10%':>13s}{'worst':>8s}"]
+    for name, ms in sorted(found.items()):
+        ms.sort()
+        p90 = ms[min(len(ms) - 1, int(len(ms) * 0.9))]
+        rows.append(f"{name:44s}{len(ms):6d}{statistics.median(ms):6.0f} ms{p90:10d} ms{ms[-1]:5d} ms")
+    return "\n".join(rows)
 
 
 async def run(agent_handle: str, task: str, log: Path | None, config: str, timeout_s: float) -> int:
@@ -69,7 +102,13 @@ def main() -> None:
     p.add_argument("--log", type=Path, help="Core's log file, to time the agent's ping")
     p.add_argument("-c", "--config", default="config.toml", help="Core's config.toml")
     p.add_argument("--timeout", type=float, default=600.0, help="Seconds to wait for the ping")
+    p.add_argument("--timings", default="", help="summarize T2's own timings from this Core log (- for stdin)")
     args = p.parse_args()
+    if args.timings == "-":
+        return print(timings(sys.stdin))
+    if args.timings:
+        with Path(args.timings).open(errors="replace") as f:
+            return print(timings(f))
     raise SystemExit(asyncio.run(run(args.agent, args.task, args.log, args.config, args.timeout)))
 
 

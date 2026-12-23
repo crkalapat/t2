@@ -344,6 +344,21 @@ esp_err_t t2_link_send_barge_in(const char *source)
     return t2_link_send_json(buf);
 }
 
+esp_err_t t2_link_send_timing(const char *what, const char *how, int ms)
+{
+    char buf[112];
+    snprintf(buf, sizeof(buf), "{\"type\":\"timing\",\"what\":\"%s\",\"how\":\"%s\",\"ms\":%d}", what, how, ms);
+    return t2_link_send_json(buf);
+}
+
+esp_err_t t2_link_send_talkover(float leak_db, uint32_t dips, uint32_t stops)
+{
+    char buf[112];
+    snprintf(buf, sizeof(buf), "{\"type\":\"timing\",\"what\":\"talk_over\",\"leak_db\":%.1f,\"dips\":%lu,\"stops\":%lu}",
+             leak_db, (unsigned long)dips, (unsigned long)stops);
+    return t2_link_send_json(buf);
+}
+
 esp_err_t t2_link_send_vad(bool speech)
 {
     return t2_link_send_json(speech ? "{\"type\":\"vad\",\"speech\":true}"

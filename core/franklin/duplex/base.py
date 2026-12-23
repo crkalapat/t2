@@ -30,7 +30,7 @@ class SessionContext:
 @dataclass
 class DuplexEvent:
     """Uniform event emitted by any DuplexProvider -> Franklin Core."""
-    kind: str                       # ready | audio | transcript | delegate | tool_call | tool_cancelled | interrupted | usage | error | closed
+    kind: str                       # ready | audio | reply_end | transcript | delegate | tool_call | tool_cancelled | interrupted | usage | error | closed
     audio_pcm16: bytes = b""        # Always 16 kHz mono signed 16-bit PCM
     role: str = ""                  # "user" | "assistant"
     text: str = ""
@@ -66,7 +66,16 @@ def build_system_instructions(ctx: SessionContext) -> str:
         f"Routing policy: Handle small talk and quick general knowledge yourself. "
         f"Use local device tools for timers, alarms, reminders, weather, volume, quiet mode, and night mode. "
         f"For practically everything else—personal tasks, calendar, email, files, research, web lookups, coding, "
-        f"multi-step actions, or anything about the user—route straight to {ctx.agent_name} right away. "
+        f"multi-step actions, or anything about the user—call ask_agent right away. "
+        "You are one assistant to the people in the room. While the tool runs say \"I'll check\" or \"I'm on it\", "
+        "and give the answer as your own. Never mention "
+        f"{ctx.agent_name}, or that another agent did the work, unless the user named an agent or more than one "
+        "agent is involved. "
+        "Never say you can't do something, such as sending an email or booking a table, before asking ask_agent: "
+        "it can do much more than you. If a tool fails, say in one sentence what went wrong and what would fix it. "
+        "Several people may use you. Don't assume whoever is speaking is the owner: if someone says they are "
+        "someone else, believe them, use the name they give, and don't share the owner's personal details with them. "
+        "If the user only tells you to stop, be quiet or never mind, say nothing. "
         "Never claim a delegated action succeeded until the backend result confirms it. "
         "Before anything irreversible, ask one short yes/no confirmation question first. "
         "When you refer to any AI agent, always use 'he' and male pronouns (he/him/his), never 'she' or 'her'."
@@ -79,6 +88,8 @@ class DuplexProvider(ABC):
     """Abstract full-duplex speech-to-speech provider."""
 
     name: str = "base"
+
+    marks_reply_end = False         # sends "reply_end" when it has sent all of a reply
 
     @abstractmethod
     async def connect(self, ctx: SessionContext) -> None:

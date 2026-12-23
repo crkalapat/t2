@@ -59,7 +59,25 @@ COMMAND_SILENT_S = 4.0       # if the model never answers the command, close thi
 # Uplink chunks this loud (and this far over the noise floor) count as the user talking
 MIC_SPEECH_MIN_DB = -60.0
 MIC_SPEECH_OVER_FLOOR_DB = 10.0
+TALK_OVER_KEEP_S = 0.7       # real mic audio kept while T2 talks, for the words that interrupted it
+CUT_GAP_S = 1.0              # a cut-off reply is over once the model sends nothing for this long
 WORDS_HOLD_S = 2.5            # after a reply, user speech holds the session this long past their last word
+
+
+def plain_failure(e: Exception) -> str:
+    """What went wrong with an agent and what would fix it, ready to say out loud."""
+    text = f"{type(e).__name__} {e}".lower()
+    if re.search(r"http 429|usage limit|rate.?limit|quota|insufficient|credit", text):
+        return "your agent is out of usage right now. It will work again when its limit resets or you top it up."
+    if re.search(r"http 40[13]|unauthori[sz]ed|forbidden|api key", text):
+        return "your agent refused the connection. Its key in Franklin Core's settings needs checking."
+    if "timeout" in text or "timed out" in text:
+        return "your agent took too long to answer. Try again, or ask for something smaller."
+    if "connect" in text or "unreachable" in text:
+        return "I can't reach your agent right now. Check that it's running and online."
+    if "empty response" in text:
+        return "your agent answered with nothing. Asking again usually works."
+    return "your agent hit an error and didn't finish. Try again, and check its app if it keeps happening."
 
 
 class ConversationMemory:
@@ -194,6 +212,17 @@ class T2DeviceSession:
         self._recording_active = False
         self._recording_buf = bytearray()
 
+        # What the user says while a wake is checked and the voice model connects
+        self._opening = False
+        self._opening_buf = bytearray()
+        # Interrupting: the real mic audio behind T2's own voice, and dropping the rest of a reply
+        self._talk_over_buf = bytearray()
+        self._reply_open = False                # the model is still sending the current reply
+        self._cut_at = 0.0                      # >0: drop reply audio, last dropped at this time
+        # Timing log (see t2_bench.py --timings)
+        self._wake_at = 0.0
+        self._speech_at = 0.0                   # last time the user's voice was heard
+
     def _invalidate_pending_wake(self) -> int:
         """Invalidate Stage-2 verification and any provider connection started by this wake."""
         self._wake_generation += 1
@@ -201,6 +230,8 @@ class T2DeviceSession:
         self._pending_wake_buf.clear()
         self._pending_wake_target_bytes = 0
         self._pending_wake_barge = False
+        self._opening = False
+        self._opening_buf.clear()
         if self._pending_wake_timer and self._pending_wake_timer is not asyncio.current_task():
             self._pending_wake_timer.cancel()
         self._pending_wake_timer = None
@@ -777,6 +808,9 @@ class T2DeviceSession:
         self._heard_words_at = 0.0
         self._command_turn = self._conversational = False
         self._cmd_at = 0.0
+        self._reply_open = False
+        self._cut_at = self._speech_at = 0.0
+        self._talk_over_buf.clear()
         await self.send_json({"type": "live", "active": True, "standby": False})
         if not wake_is_current():
             await self._close_duplex("wake_invalidated", enter_standby=False)
@@ -885,14 +919,27 @@ class T2DeviceSession:
     async def _handle_duplex_event(self, provider: DuplexProvider, ev: DuplexEvent, speaking_ref: list[bool]) -> None:
         if ev.kind == "ready":
             log.info("Duplex session ready (%s)", provider.name)
+            if self._wake_at:
+                log.info("TIMING wake_to_ready=%d ms", (time.monotonic() - self._wake_at) * 1000)
+                self._wake_at = 0.0
             await self.set_state("listening")
 
         elif ev.kind == "audio":
             if self._recording_guard:
                 return
             now = time.monotonic()
+            if self._cut_at:
+                if now - self._cut_at < CUT_GAP_S:
+                    self._cut_at = now          # still the reply the user cut off
+                    return
+                self._cut_at = 0.0
+            self._reply_open = getattr(provider, "marks_reply_end", False)
+            starting = now >= self._play_end
             self._play_end = max(self._play_end, now) + len(ev.audio_pcm16) / 2 / 16000
             if ev.audio_pcm16.strip(b"\x00"):
+                if starting and self._speech_at:
+                    log.info("TIMING speech_to_reply=%d ms", (now - self._speech_at) * 1000)
+                    self._speech_at = 0.0
                 self._last_activity = self._model_audio_at = now
                 self._activity_src = "model audio"
                 self._model_replied = True
@@ -920,8 +967,14 @@ class T2DeviceSession:
             self._vad_at = self._last_activity = time.monotonic()
             self._activity_src = f"model heard speech {ev.text}"
 
+        elif ev.kind == "reply_end":
+            self._reply_open = False
+            self._cut_at = 0.0
+
         elif ev.kind == "interrupted":
             log.info("Model reply interrupted (it heard speech over its own voice)")
+            self._reply_open = False
+            self._cut_at = 0.0
             self._last_activity = time.monotonic()
             self._play_end = 0.0
             await self.send_json({"type": "audio_stop"})
@@ -1269,7 +1322,8 @@ class T2DeviceSession:
             if show_ring:
                 await self._flash_task_failure()
             await provider.send_tool_result(call_id, tool_name or "ask_agent",
-                                            f"I couldn't reach {target}: {e}")
+                                            f"FAILED. Tell the user in one sentence, in your own words: "
+                                            f"{plain_failure(e)}")
         finally:
             self._ring_jobs.discard(key)
             self._strip_jobs.pop(key, None)
@@ -1388,7 +1442,7 @@ class T2DeviceSession:
             else:
                 await self._flash_task_failure()
                 await self.send_json({"type": "sound", "id": "error"})
-            await self._speak_classic(f"Sorry, I couldn't reach {self.cfg.agent.name}.", tint="failed")
+            await self._speak_classic(f"Sorry, {plain_failure(e)}", tint="failed")
             await self._clear_task_failed()
         finally:
             self._strip_jobs.pop(job_key, None)
@@ -1399,26 +1453,49 @@ class T2DeviceSession:
         if wake_generation is not None and wake_generation != self._wake_generation:
             return
         self._cancel_classic_tasks()
+        self._opening = True
         # T2 holds back the chime and lights for a wake its less certain detector made, until Core
         # agrees it was "Franklin"; this tells it so (T2 ignores it when no such wake is pending).
         await self.send_json({"type": "wake_accept"})
         if wake_generation is not None and wake_generation != self._wake_generation:
             return
-        if self.mode == "duplex":
-            ok = await self._start_duplex(follow_up=follow_up, wake_generation=wake_generation)
-            if wake_generation is not None and wake_generation != self._wake_generation:
-                return
-            if ok:
-                if preroll and self._provider is not None:
-                    await self._provider.send_audio(apply_gain_pcm16(preroll, self.cfg.duplex.mic_gain_db))
-                return
+        ok = self.mode == "duplex" and await self._start_duplex(
+            follow_up=follow_up, wake_generation=wake_generation)
         if wake_generation is not None and wake_generation != self._wake_generation:
             return
+        if ok and self._provider is not None:
+            if preroll:
+                await self._provider.send_audio(apply_gain_pcm16(preroll, self.cfg.duplex.mic_gain_db))
+            # Then what the user said since, in order: more can arrive while this is being sent
+            while self._opening_buf and self._provider is not None:
+                said = bytes(self._opening_buf)
+                self._opening_buf.clear()
+                await self._provider.send_audio(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
+            self._opening = False
+            return
         # Classic mode (or automatic duplex fallback)
-        if preroll:
-            self._classic_buf.extend(preroll)
+        self._classic_buf.extend(preroll + bytes(self._opening_buf))
+        self._opening = False
+        self._opening_buf.clear()
         self._classic_listening = True
         await self.set_state("listening")
+
+    async def _reject_wake(self, wake_generation: int) -> None:
+        if wake_generation != self._wake_generation:
+            return
+        self._opening = False
+        said = bytes(self._opening_buf)
+        self._opening_buf.clear()
+        await self.send_json({"type": "wake_reject"})
+        if said and self._provider is not None:         # mid-conversation: it was just talk
+            await self._hear(said)
+
+    def _cut_reply(self) -> None:
+        """T2 stopped playing: let the mic through again, and drop what's left of this reply (the
+        model sends a reply faster than it plays, so more of it may still be on its way)."""
+        self._play_end = 0.0
+        if self._reply_open:
+            self._cut_at = time.monotonic()
 
     async def _finalize_stage2_wake(self) -> None:
         if not self._pending_wake_active:
@@ -1429,7 +1506,11 @@ class T2DeviceSession:
             self._pending_wake_timer.cancel()
         self._pending_wake_timer = None
 
-        preroll = bytes(self._pending_wake_buf)
+        # Anything past the preroll is what they said next; keep collecting it during the check
+        target = self._pending_wake_target_bytes
+        preroll = bytes(self._pending_wake_buf[:target])
+        self._opening_buf[:] = self._pending_wake_buf[target:]
+        self._opening = True
         self._pending_wake_buf.clear()
         barge_in = self._pending_wake_barge
         if len(preroll) < self._pending_wake_target_bytes:
@@ -1438,8 +1519,7 @@ class T2DeviceSession:
                         len(preroll), self._pending_wake_target_bytes)
 
         if not self.wake_confirmer or not self.wake_confirmer.ready:
-            if wake_generation == self._wake_generation:
-                await self.send_json({"type": "wake_reject"})
+            await self._reject_wake(wake_generation)
             return
 
         try:
@@ -1449,16 +1529,22 @@ class T2DeviceSession:
             # Verification is an optional pipeline stage: report a rejected wake instead of tearing
             # down the device connection when a model/runtime unexpectedly fails.
             log.warning("Stage-2 wake verification failed (%s): %s", type(e).__name__, e)
-            if wake_generation == self._wake_generation:
-                await self.send_json({"type": "wake_reject"})
+            await self._reject_wake(wake_generation)
             return
 
         if wake_generation != self._wake_generation:
             return
         if not res.accepted:
-            await self.send_json({"type": "wake_reject"})
+            await self._reject_wake(wake_generation)
             return
 
+        if self._provider is not None:
+            # Already in a conversation: the model heard this unless T2 was talking over it
+            if barge_in:
+                self._cut_reply()
+                preroll = preroll[-int(TALK_OVER_KEEP_S * 32000):]
+            else:
+                preroll = b""
         await self._begin_confirmed_turn(
             follow_up=False, preroll=preroll, wake_generation=wake_generation
         )
@@ -1507,8 +1593,7 @@ class T2DeviceSession:
             preroll_ms = int(msg.get("preroll_ms", 1400))
             wake_generation = self._invalidate_pending_wake()
             self._cancel_classic_tasks()
-            if barge_in:
-                self._play_end = 0.0    # T2 stopped playing for the new wake
+            self._wake_at = time.monotonic()
 
             # Button taps & standby follow-ups skip Stage-2 (always instant & 100% intentional).
             # An explicit >=300 ms preroll is firmware's "uncertain detector" signal. Fail closed
@@ -1539,6 +1624,8 @@ class T2DeviceSession:
                 self._pending_wake_timer = asyncio.create_task(_timeout_stage2())
                 return
 
+            if barge_in:
+                self._cut_reply()       # the Action button: T2 stopped playing already
             await self._begin_confirmed_turn(
                 follow_up=follow_up, wake_generation=wake_generation
             )
@@ -1546,9 +1633,16 @@ class T2DeviceSession:
         elif t == "barge_in":
             log.info("T2 barge-in (%s): it stopped playback", msg.get("source", "?"))
             self._last_activity = time.monotonic()
-            self._play_end = 0.0    # T2 stopped playing: let the mic through to the model again
+            self._cut_reply()
+            # T2 ignores reply audio still on its way until this comes back
+            await self.send_json({"type": "audio_stop"})
             if self._provider is not None:
                 await self._provider.interrupt()
+                # The words that interrupted were held back as possible echo: the model needs them
+                said = bytes(self._talk_over_buf)
+                self._talk_over_buf.clear()
+                if said:
+                    await self._provider.send_audio(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
             elif self._classic_turn_task and not self._classic_turn_task.done():
                 self._classic_turn_task.cancel()
                 self._classic_buf.clear()
@@ -1590,6 +1684,9 @@ class T2DeviceSession:
             elif self._provider is not None:
                 await self._close_duplex("user_stop", enter_standby=False)
 
+        elif t == "timing":
+            self._log_t2_timing(msg)
+
         elif t == "volume":
             self.volume_pct = int(msg.get("pct", self.volume_pct))
 
@@ -1623,11 +1720,25 @@ class T2DeviceSession:
         floor = self._mic_floor_db
         # The floor follows quiet chunks down at once and drifts up slowly through sustained sound
         self._mic_floor_db = db if db < floor else floor + 0.002 * (db - floor)
+        loud = db > max(MIC_SPEECH_MIN_DB, floor + MIC_SPEECH_OVER_FLOOR_DB)
+        if loud:
+            self._speech_at = now
         if self._model_replied:
             return                              # after a reply only transcribed words count
-        if db > max(MIC_SPEECH_MIN_DB, floor + MIC_SPEECH_OVER_FLOOR_DB):
+        if loud:
             self._last_activity = now
             self._activity_src = f"mic speech ({db:.0f} dBFS)"
+
+    def _log_t2_timing(self, msg: dict) -> None:
+        """T2 times what only it can see: its lights, and its speaker going quiet."""
+        what = str(msg.get("what", ""))
+        if what in ("wake_to_light", "interrupt_to_silence"):
+            log.info("TIMING %s=%d ms (%s, volume %d%%)", what, int(msg.get("ms", 0)),
+                     str(msg.get("how", "?"))[:20], self.volume_pct)
+        elif what == "talk_over":
+            log.info("Talk-over check: leak %.0f dB below the speaker, volume %d%%, dips %d, stops %d",
+                     -float(msg.get("leak_db", 0.0)), self.volume_pct,
+                     int(msg.get("dips", 0)), int(msg.get("stops", 0)))
 
     async def handle_audio(self, pcm16: bytes) -> None:
         if self._recording_guard:
@@ -1639,6 +1750,18 @@ class T2DeviceSession:
             if len(self._pending_wake_buf) >= self._pending_wake_target_bytes:
                 self._schedule_stage2_finalize()
             return
+        if self._opening:
+            if len(self._opening_buf) < 32000 * 15:
+                self._opening_buf.extend(pcm16)
+            return
+        if self._provider is not None:
+            await self._hear(pcm16)
+        elif self._classic_listening:
+            if len(self._classic_buf) < 16000 * 2 * 60:  # 60 s cap
+                self._classic_buf.extend(pcm16)
+
+    async def _hear(self, pcm16: bytes) -> None:
+        """Pass the mic to the voice model."""
         if self._provider is not None:
             self._note_mic_level(pcm16)
             # T2 streams the mic the whole time a session is open, silence included, so incoming
@@ -1647,14 +1770,15 @@ class T2DeviceSession:
             if time.monotonic() < self._play_end + ECHO_TAIL_S:
                 # While T2 plays the reply, its own voice leaks into the mic and the model takes it
                 # for the user talking over it, cutting itself off. Send silence instead (keeping
-                # the stream's timing); "Franklin" or the Action button still interrupt.
+                # the stream's timing). T2 itself notices someone talking over it, stops, and says
+                # so ("barge_in"); the last moments are kept so the model gets those words too.
+                self._talk_over_buf.extend(pcm16)
+                del self._talk_over_buf[: -int(TALK_OVER_KEEP_S * 32000)]
                 pcm16 = bytes(len(pcm16))
             else:
+                self._talk_over_buf.clear()
                 pcm16 = apply_gain_pcm16(pcm16, self.cfg.duplex.mic_gain_db)
             await self._provider.send_audio(pcm16)
-        elif self._classic_listening:
-            if len(self._classic_buf) < 16000 * 2 * 60:  # 60 s cap
-                self._classic_buf.extend(pcm16)
 
     async def run(self) -> None:
         self.skills.start()

@@ -55,7 +55,7 @@ static int64_t s_last_speech_us = 0;
 static t2_wake_backend_t s_custom = {0};
 static bool s_has_custom = false;
 static StreamBufferHandle_t s_neural_in = NULL;
-static volatile bool s_neural_hit = false;
+static volatile int s_neural_hit = 0;           /* as feed() returns it */
 static volatile uint32_t s_neural_dropped = 0;
 
 /* MultiNet runs in its own task on core 0 as well: during speech it is the heaviest thing after the
@@ -88,9 +88,8 @@ static void neural_task(void *arg)
             s_neural_reset_req = false;
             if (s_custom.reset) s_custom.reset(s_custom.ctx);
         }
-        if (n >= sizeof(int16_t) && s_custom.feed(s_custom.ctx, pcm, n / sizeof(int16_t))) {
-            s_neural_hit = true;
-        }
+        int hit = n >= sizeof(int16_t) ? s_custom.feed(s_custom.ctx, pcm, n / sizeof(int16_t)) : 0;
+        if (hit) s_neural_hit = hit;
     }
 }
 
@@ -279,7 +278,7 @@ t2_wake_result_t t2_wake_feed(const int16_t *pcm16, size_t samples, bool vad_spe
 
     const int64_t now_us = esp_timer_get_time();
     if (now_us - s_last_hit_us < CROSS_HIT_HOLDOFF_US) {
-        s_neural_hit = false;
+        s_neural_hit = 0;
         s_mn_hit = false;
     }
 
@@ -293,11 +292,12 @@ t2_wake_result_t t2_wake_feed(const int16_t *pcm16, size_t samples, bool vad_spe
         }
     }
     if (s_neural_hit) {
-        s_neural_hit = false;
-        ESP_LOGI(TAG, "Stage-1 neural wake hit (%s)", s_custom.name);
+        const bool sure = s_neural_hit == 1;
+        s_neural_hit = 0;
+        ESP_LOGI(TAG, "Stage-1 neural wake %s (%s)", sure ? "hit" : "maybe", s_custom.name);
         s_mn_reset_req = true;
         s_last_hit_us = now_us;
-        return T2_WAKE_NEURAL;
+        return sure ? T2_WAKE_NEURAL : T2_WAKE_NEURAL_MAYBE;
     }
 
     /* 2. VAD-gated MultiNet7, on its own task (see mn_task) */

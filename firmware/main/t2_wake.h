@@ -24,6 +24,7 @@ extern "C" {
 typedef enum {
     T2_WAKE_NONE = 0,
     T2_WAKE_NEURAL,         /* Custom streaming neural "Franklin" model hit */
+    T2_WAKE_NEURAL_MAYBE,   /* The same model, less sure: Core has to agree first */
     T2_WAKE_MULTINET,       /* VAD-gated MultiNet "franklin" / variant hit */
     T2_WAKE_WAKENET,        /* ESP-SR WakeNet trigger */
 } t2_wake_result_t;
@@ -31,7 +32,7 @@ typedef enum {
 typedef struct {
     const char *name;
     esp_err_t (*init)(void *ctx);
-    bool (*feed)(void *ctx, const int16_t *pcm16, size_t samples);
+    int (*feed)(void *ctx, const int16_t *pcm16, size_t samples);   /* 0 nothing, 1 a wake, 2 maybe one */
     void (*reset)(void *ctx);
     void *ctx;
 } t2_wake_backend_t;

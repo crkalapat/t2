@@ -21,6 +21,7 @@ typedef enum {
     T2_AUDIO_EVT_BARGE_IN,          /* User spoke over playback (already ducked/stopped) */
     T2_AUDIO_EVT_VAD_START,         /* Clean near-end speech started */
     T2_AUDIO_EVT_VAD_END,           /* Clean near-end speech ended (silence) */
+    T2_AUDIO_EVT_REPLY_ENDED,       /* T2 finished (or was stopped) talking: see t2_audio_get_talkover() */
     T2_AUDIO_EVT_WAKE_QUIET,        /* Stage-1 wake from the less certain detector: no lights or
                                      * chime until Core confirms it ("wake_accept") */
 } t2_audio_event_t;
@@ -47,6 +48,9 @@ void t2_audio_set_barge_in_voice(bool enable);
 /* Playback API (16 kHz mono PCM16, low-latency ring buffer + DSP + pop-free amp gating) */
 size_t t2_audio_playback_push(const int16_t *pcm16, size_t samples);
 void t2_audio_playback_stop(bool fade_out);
+/* Stop, and ignore voice still on its way from Core until it says audio_stop (or 1.5 s pass) */
+void t2_audio_playback_cut(void);
+void t2_audio_playback_cut_done(void);
 void t2_audio_playback_duck(bool ducked);
 bool t2_audio_is_playing(void);     /* Core voice playback only (earcons / tones excluded) */
 void t2_audio_set_volume(uint8_t vol_pct);
@@ -58,6 +62,9 @@ void t2_audio_play_test_tone(float freq_hz, int duration_ms, float amplitude);
 
 /* Diagnostics (for `cli mic` / echo-ref calibration) */
 void t2_audio_get_meters(t2_audio_meters_t *out);
+/* Talk-over checks since boot, how much of T2's own voice leaks into the mic (dB, negative), and how
+ * long the last person had been talking when T2 stopped */
+void t2_audio_get_talkover(float *leak_db, uint32_t *dips, uint32_t *stops, int *stop_ms);
 /* Playback gaps since boot: times voice ran dry mid-reply, their total and longest length */
 void t2_audio_get_gap_stats(uint32_t *count, uint32_t *total_ms, uint32_t *max_ms);
 

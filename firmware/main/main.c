@@ -46,6 +46,7 @@ static const char *TAG = "t2_main";
 typedef enum {
     EV_AUDIO_WAKE = 0,
     EV_AUDIO_BARGE_IN,
+    EV_AUDIO_REPLY_ENDED,
     EV_AUDIO_VAD_START,
     EV_AUDIO_VAD_END,
     EV_BTN_ACTION_TAP,
@@ -89,6 +90,7 @@ static void on_audio_event(t2_audio_event_t evt, void *ctx)
         case T2_AUDIO_EVT_WAKE:      post_ev(EV_AUDIO_WAKE, false, NULL); break;
         case T2_AUDIO_EVT_WAKE_QUIET: post_ev(EV_AUDIO_WAKE, true, NULL); break;
         case T2_AUDIO_EVT_BARGE_IN:  post_ev(EV_AUDIO_BARGE_IN, false, NULL); break;
+        case T2_AUDIO_EVT_REPLY_ENDED: post_ev(EV_AUDIO_REPLY_ENDED, false, NULL); break;
         case T2_AUDIO_EVT_VAD_START: post_ev(EV_AUDIO_VAD_START, false, NULL); break;
         case T2_AUDIO_EVT_VAD_END:   post_ev(EV_AUDIO_VAD_END, false, NULL); break;
     }
@@ -242,10 +244,14 @@ static void start_quiet_turn(void)
 {
     t2_status_t st;
     t2_status_get(&st);
-    if (st.muted || !t2_link_is_connected()) return;
+    if (st.muted || !t2_link_is_connected()) {
+        t2_audio_playback_duck(false);
+        return;
+    }
     bool is_barge = t2_audio_is_playing() || (st.state == T2_STATE_SPEAKING);
     s_quiet_wake_us = esp_timer_get_time();
-    int preroll_ms = is_barge ? 700 : 1400;
+    /* All 1.4 s Stage-2 was made for: with 0.7 s it turned down a third of real "Franklin"s */
+    const int preroll_ms = 1400;
     t2_link_send_wake("voice", false, is_barge, preroll_ms);
     t2_audio_set_streaming(true, true, preroll_ms);
 }
@@ -258,6 +264,7 @@ static void end_quiet_turn(void)
     t2_status_t st;
     t2_status_get(&st);
     t2_audio_set_streaming(st.live_active, false, 0);
+    t2_audio_playback_duck(false);
 }
 
 /* The mic must never keep streaming in the dark: if Core has not answered a quiet wake in
@@ -281,13 +288,18 @@ static void confirm_quiet_turn(void)
         end_quiet_turn();
         return;
     }
+    const int waited_ms = (int)((esp_timer_get_time() - s_quiet_wake_us) / 1000);
     s_quiet_wake_us = 0;
     t2_config_t cfg;
     t2_config_get(&cfg);
+    const bool was_playing = t2_audio_is_playing();
+    if (was_playing) t2_audio_playback_stop(true);
     t2_leds_trigger_wake_instant();
+    t2_link_send_timing(was_playing ? "interrupt_to_silence" : "wake_to_light",
+                        was_playing ? "name" : "checked", waited_ms);
     t2_status_set_state(T2_STATE_LISTENING);
     t2_leds_notify_change();
-    if (cfg.wake_chime && !t2_audio_is_playing()) {
+    if (cfg.wake_chime && !was_playing) {
         t2_audio_play_sound(T2_SOUND_WAKE);
     }
 }
@@ -381,7 +393,7 @@ static void start_turn(const char *source, bool follow_up)
         t2_leds_trigger_wake_instant();
     }
     if (is_barge) {
-        t2_audio_playback_stop(true);
+        t2_audio_playback_cut();
     }
 
     t2_status_set_state(T2_STATE_LISTENING);
@@ -392,9 +404,12 @@ static void start_turn(const char *source, bool follow_up)
     }
 
     /* Flush preroll: 1.4 s for voice wake (gives Core Stage-2 full context of "Franklin"),
-     * 600 ms for barge-in/follow-up */
-    int preroll_ms = (strcmp(source, "button") == 0) ? 0 : (is_barge ? 700 : (follow_up ? 400 : 1400));
+     * 400 ms for a follow-up */
+    int preroll_ms = (strcmp(source, "button") == 0) ? 0 : (follow_up ? 400 : 1400);
     t2_link_send_wake(source, follow_up, is_barge, preroll_ms);
+    if (strcmp(source, "voice") == 0 && !follow_up) {
+        t2_link_send_timing("wake_to_light", "instant", 0);     /* lit in the audio task, within a frame */
+    }
     t2_audio_set_streaming(true, preroll_ms > 0, preroll_ms);
 }
 
@@ -460,7 +475,9 @@ static void handle_core_json(const char *json_str)
         t2_leds_notify_change();
     } else if (strcmp(type, "audio_stop") == 0) {
         t2_audio_playback_stop(true);
+        t2_audio_playback_cut_done();
     } else if (strcmp(type, "wake_accept") == 0) {
+        t2_audio_playback_cut_done();
         confirm_quiet_turn();
     } else if (strcmp(type, "wake_reject") == 0) {
         s_quiet_wake_us = 0; /* streaming is reset just below */
@@ -664,10 +681,26 @@ static void conductor_task(void *arg)
                 t2_status_set_state(T2_STATE_LISTENING);
                 t2_leds_notify_change();
                 t2_link_send_barge_in("voice");
+                {
+                    float leak_db;
+                    uint32_t dips, stops;
+                    int stop_ms;
+                    t2_audio_get_talkover(&leak_db, &dips, &stops, &stop_ms);
+                    t2_link_send_timing("interrupt_to_silence", "talking", stop_ms);
+                }
                 /* Only replay preroll if the uplink was off; in a live session those 300 ms were
                  * already streamed and replaying them makes the model hear the words twice. */
                 t2_audio_set_streaming(true, !t2_audio_is_streaming(), 300);
                 break;
+
+            case EV_AUDIO_REPLY_ENDED: {
+                float leak_db;
+                uint32_t dips, stops;
+                int stop_ms;
+                t2_audio_get_talkover(&leak_db, &dips, &stops, &stop_ms);
+                t2_link_send_talkover(leak_db, dips, stops);
+                break;
+            }
 
             case EV_AUDIO_VAD_START:
                 /* In live standby follow-up window, simply speaking reopens the duplex session! */
@@ -689,7 +722,7 @@ static void conductor_task(void *arg)
                 if (t2_timers_is_ringing()) {
                     t2_timers_dismiss_ringing();
                 } else if (t2_audio_is_playing() || st.state == T2_STATE_SPEAKING) {
-                    t2_audio_playback_stop(true);
+                    t2_audio_playback_cut();
                     t2_audio_set_streaming(false, false, 0);
                     t2_link_send_stop(false);
                     t2_status_set_state(T2_STATE_IDLE);

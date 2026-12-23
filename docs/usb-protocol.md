@@ -81,7 +81,7 @@ follow one Core at a time; the new `hello` brings them up to date afterwards.
 Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
 
 - **T2 to Core:** `hello`, `wake`, `barge_in`, `vad`, `stop`, `mute`, `volume`,
-  `read_held`, `wifi_scan_result`, `config_saved`
+  `read_held`, `wifi_scan_result`, `config_saved`, `timing`
 - **Core to T2:** `state`, `live`, `task`, `audio_stop`, `wake_reject`, `sound`,
   `wake_accept`, `set_volume`, `set_brightness`, `set_lights`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `stream_ctrl`,
   `record_ctrl`, `wifi_scan`, `config_update`, `strips`, `strip_state`, `strips_clear`
@@ -90,6 +90,17 @@ Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
 recording, T2 suppresses wake detection, barge-in, and VAD while continuing to stream clean
 16 kHz post-AEC audio; Core sends `{"recording": false}` when the clip is saved. It auto-closes
 if the USB link drops or the window expires.
+
+`barge_in` means someone talked over T2 during a conversation. T2 finds that out by itself: it learns how
+much of its own voice leaks into the mic, turns itself down 18 dB when the mic is louder than that, and
+stops if someone is still talking. It then ignores reply audio until Core answers with `audio_stop` (1.5 s
+at most), which marks the end of the old reply. `wake` with `barge_in: true` means T2 heard its name while
+talking: a voice one is only turned down until Core sends `wake_accept` (stop) or `wake_reject` (carry on).
+
+`timing` reports what only T2 can see, for `core/t2_bench.py --timings`: `wake_to_light` (`how`: `instant` or
+`checked`) and `interrupt_to_silence` (`how`: `talking` or `name`), both with `ms`; and after each reply
+`talk_over`, with `leak_db` (its own voice in the mic, next to the speaker signal) and the number of `dips` and
+`stops` since it started.
 
 `strips` assigns agents to sides of the ring (`slots`: `{slot, r, g, b}` for slot 0=top,
 1=right, 2=bottom, 3=left; missing sides clear). `strip_state` sets one side's state

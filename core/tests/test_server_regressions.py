@@ -830,7 +830,7 @@ async def test_delegated_agent_failure_clears_failed_task_after_pulse(monkeypatc
 
     states = [m["state"] for m in session.ws.json_sent("task")]
     assert "failed" in states
-    assert "couldn't reach" in provider.tool_results[0][2]
+    assert "Try again" in provider.tool_results[0][2]
     await asyncio.sleep(0.05)
     states = [m["state"] for m in session.ws.json_sent("task")]
     assert states[-1] == "none"

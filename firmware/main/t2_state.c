@@ -32,9 +32,7 @@ static void load_defaults(t2_config_t *c)
     c->quiet_mode = false;
     c->night_mode = false;
     c->wake_chime = true;
-    /* Off: with the low-cost echo canceller T2's own voice leaks into the post-AEC mic and set
-     * this off repeatedly, chopping its replies. "Franklin" and the Action button still interrupt. */
-    c->barge_in_voice = false;
+    c->barge_in_voice = true;
     c->high_power_ok = false;
     c->mic_gain_db = T2_DEFAULT_MIC_GAIN_DB;
     c->echo_gain_db = T2_DEFAULT_ECHO_GAIN_DB;
@@ -79,8 +77,9 @@ esp_err_t t2_state_init(void)
         if (nvs_get_u8(h, "quiet", &u8) == ESP_OK) s_cfg.quiet_mode = (u8 != 0);
         if (nvs_get_u8(h, "night", &u8) == ESP_OK) s_cfg.night_mode = (u8 != 0);
         if (nvs_get_u8(h, "chime", &u8) == ESP_OK) s_cfg.wake_chime = (u8 != 0);
-        /* "barge2": devices saved the old default (on) under "barge" */
-        if (nvs_get_u8(h, "barge2", &u8) == ESP_OK) s_cfg.barge_in_voice = (u8 != 0);
+        /* "barge3": devices saved earlier defaults under "barge" and "barge2", from before T2 could
+         * tell a person from its own echo (t2_talkover.c) */
+        if (nvs_get_u8(h, "barge3", &u8) == ESP_OK) s_cfg.barge_in_voice = (u8 != 0);
         if (nvs_get_u8(h, "hipwr", &u8) == ESP_OK) s_cfg.high_power_ok = (u8 != 0);
 
         int32_t i32 = 0;
@@ -139,7 +138,7 @@ esp_err_t t2_config_set(const t2_config_t *cfg)
     KEEP(nvs_set_u8(h, "quiet", cfg->quiet_mode ? 1 : 0));
     KEEP(nvs_set_u8(h, "night", cfg->night_mode ? 1 : 0));
     KEEP(nvs_set_u8(h, "chime", cfg->wake_chime ? 1 : 0));
-    KEEP(nvs_set_u8(h, "barge2", cfg->barge_in_voice ? 1 : 0));
+    KEEP(nvs_set_u8(h, "barge3", cfg->barge_in_voice ? 1 : 0));
     KEEP(nvs_set_u8(h, "hipwr", cfg->high_power_ok ? 1 : 0));
     KEEP(nvs_set_i32(h, "mic_db", (int32_t)lroundf(cfg->mic_gain_db * 10.0f)));
     KEEP(nvs_set_i32(h, "echo_db", (int32_t)lroundf(cfg->echo_gain_db * 10.0f)));

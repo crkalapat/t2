@@ -1,0 +1,104 @@
+/**
+ * @file t2_talkover.c
+ * @brief See t2_talkover.h.
+ */
+#include "t2_talkover.h"
+
+#include <string.h>
+
+#define QUIET_DB        -96.0f
+#define MIN_TALK_DB     -56.0f  /* Quieter than this isn't someone talking to T2 (voices: -49 to -30) */
+#define OVER_LEAK_DB    5.0f    /* This much louder than the leak explains */
+#define FIRST_LEARN_MS  700     /* Playback to hear before trusting the leak after power-on */
+#define SUSPECT_MS      130     /* This much of it: turn down and listen */
+#define SUSPECT_MAX_MS  260
+#define SETTLE_MS       70      /* The turned-down echo is still arriving */
+#define CONFIRM_MS      130     /* Talking heard while turned down: it's a person */
+#define GIVE_UP_MS      650
+#define REST_MS         1200
+#define FALSE_ALARM_DB  3.0f
+
+void t2_talkover_init(t2_talkover_t *t)
+{
+    memset(t, 0, sizeof(*t));
+    t->leak_db = QUIET_DB;
+    for (int i = 0; i < T2_TALK_REF_FRAMES; i++) t->ref[i] = QUIET_DB;
+}
+
+void t2_talkover_reset(t2_talkover_t *t)
+{
+    t->over_ms = t->dip_ms = t->talk_ms = t->rest_ms = 0;
+    t->dipped = false;
+    for (int i = 0; i < T2_TALK_REF_FRAMES; i++) t->ref[i] = QUIET_DB;
+}
+
+static void learn(t2_talkover_t *t, float leak, int frame_ms)
+{
+    if (!t->learned) {
+        if (leak > t->leak_db) t->leak_db = leak;
+        t->learn_ms += frame_ms;
+        t->learned = t->learn_ms >= FIRST_LEARN_MS;
+        return;
+    }
+    /* Settles where 1 frame in 20 is louder */
+    float step = (float)frame_ms / 100.0f;
+    t->leak_db += leak > t->leak_db ? step : -step / 19.0f;
+}
+
+t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, bool vad_speech,
+                                  int frame_ms, bool can_stop, int64_t now_ms)
+{
+    t->ref[t->ref_pos] = ref_db;
+    t->ref_pos = (t->ref_pos + 1) % T2_TALK_REF_FRAMES;
+    float ref = QUIET_DB;
+    for (int i = 0; i < T2_TALK_REF_FRAMES; i++) {
+        if (t->ref[i] > ref) ref = t->ref[i];
+    }
+
+    const bool was_learned = t->learned;
+    float expected = ref + t->leak_db;
+    bool over = was_learned && vad_speech && mic_db > MIN_TALK_DB && mic_db > expected + OVER_LEAK_DB;
+
+    if (t->dipped) {
+        t->dip_ms += frame_ms;
+        if (t->dip_ms > SETTLE_MS && over) t->talk_ms += frame_ms;
+        if (t->talk_ms >= CONFIRM_MS && can_stop) {
+            t->stops++;
+            t2_talkover_reset(t);
+            return T2_TALK_STOP;
+        }
+        if (t->dip_ms >= GIVE_UP_MS) {
+            /* Someone is talking but may not stop T2: stay down while they do */
+            if (!can_stop && t->talk_ms >= CONFIRM_MS) {
+                t->dip_ms = SETTLE_MS;
+                t->talk_ms = 0;
+                return T2_TALK_NONE;
+            }
+            t->dipped = false;
+            t->over_ms = 0;
+            t->rest_ms = REST_MS;
+            t->leak_db += FALSE_ALARM_DB;
+            return T2_TALK_RESUME;
+        }
+        return T2_TALK_NONE;
+    }
+
+    if (t->rest_ms > 0) t->rest_ms -= frame_ms;
+    if (over) {
+        if (t->over_ms == 0) t->suspect_since_ms = now_ms;
+        t->over_ms += frame_ms;
+        if (t->over_ms > SUSPECT_MAX_MS) t->over_ms = SUSPECT_MAX_MS;
+        if (t->over_ms >= SUSPECT_MS && t->rest_ms <= 0) {
+            t->dipped = true;
+            t->dip_ms = t->talk_ms = 0;
+            t->dips++;
+            return T2_TALK_DIP;
+        }
+    } else {
+        /* Words have gaps: lose the count at half the speed it builds */
+        t->over_ms -= (frame_ms + 1) / 2;
+        if (t->over_ms < 0) t->over_ms = 0;
+        if (ref > -60.0f) learn(t, mic_db - ref, frame_ms);
+    }
+    return T2_TALK_NONE;
+}

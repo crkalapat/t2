@@ -31,7 +31,8 @@ RATE = 16000
 EVAL_SPEAKERS = tuple(range(0, 904, 9))
 TRAIN_SPEAKERS = tuple(s for s in range(904) if s not in EVAL_SPEAKERS)
 GROUPS = ["pos_train", "pos_eval", "neg_tts", "neg_noise", "neg_noise_eval", "neg_esc", "neg_esc_eval",
-          "neg_speech", "neg_speech_eval", "pos_mac", "pos_mac_eval", "neg_mac", "neg_mac_eval"]
+          "neg_speech", "neg_speech_eval", "pos_mac", "pos_mac_eval", "neg_mac", "neg_mac_eval",
+          "pos_real", "pos_real_eval", "neg_real", "neg_real_eval"]     # gen_real.py's
 
 # macOS voices (`say`): a second, quite different speech engine, so the model can't learn just Piper's
 # sound. These are held out, for evaluate_mac.py and the *_mac_eval sets.

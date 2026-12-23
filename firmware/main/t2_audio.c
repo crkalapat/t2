@@ -11,6 +11,7 @@
 #include "t2_leds.h"
 #include "t2_neural_wake.h"
 #include "t2_state.h"
+#include "t2_talkover.h"
 #include "t2_wake.h"
 
 #include <math.h>
@@ -47,8 +48,8 @@ static const char *TAG = "t2_audio";
 #define PREBUF_MAX_WAIT_US      300000LL
 #define VOICE_FADE_SAMPLES      64      /* 4 ms fade at every start, stop and gap edge */
 #define GAP_WINDOW_US           1500000LL /* Ring ran dry and refilled within this = a gap mid-reply */
-#define BARGE_IN_HOLD_MS        180     /* 180 ms of sustained post-AEC speech interrupts playback */
-#define BARGE_IN_SETTLE_MS      240     /* Brief settle window when speech starts */
+#define CUT_US                  1500000LL
+#define REPLY_MIN_US            1000000LL /* Report on replies at least this long */
 
 static t2_audio_event_cb_t s_evt_cb = NULL;
 static t2_audio_pcm_cb_t s_pcm_cb = NULL;
@@ -101,6 +102,12 @@ static volatile int s_tone_rem_samples = 0;
 static float s_tone_phase = 0.0f;
 
 static t2_playback_dsp_t s_dsp;
+/* T2 turns itself down for a wake being checked (main task) or a possible talk-over (audio task) */
+static volatile bool s_wake_dip = false;
+static volatile bool s_talk_dip = false;
+static volatile int64_t s_cut_until_us = 0;
+static t2_talkover_t s_talkover;
+static volatile int s_talkover_ms = 0;
 static t2_audio_meters_t s_meters = { -96.0f, -96.0f, -96.0f, -96.0f, false };
 
 static float rms_to_dbfs(float sum_sq, size_t n)
@@ -118,6 +125,11 @@ static bool voice_is_playing(void)
     int64_t last = s_last_voice_us;
     if (last != 0 && (esp_timer_get_time() - last) < VOICE_HOLD_US) return true;
     return s_play_ring && (s_play_wr != s_play_rd);
+}
+
+static void apply_dip(void)
+{
+    t2_dsp_set_duck(&s_dsp, s_wake_dip || s_talk_dip);
 }
 
 static void preroll_push(const int16_t *pcm, size_t n)
@@ -244,7 +256,7 @@ static void audio_fetch_task(void *arg)
     (void)arg;
     bool prev_vad = false;
     bool rec_state = false;
-    int64_t barge_vad_start_us = 0;
+    int64_t reply_start_us = 0;
     int64_t last_wake_us = 0;
 
     while (true) {
@@ -306,10 +318,17 @@ static void audio_fetch_task(void *arg)
             t2_wake_result_t wr = t2_wake_feed(pcm, samples, res->vad_state == VAD_SPEECH, voice_playing);
             bool wake_hit = (wr != T2_WAKE_NONE);
 
-            if (wake_hit && wr == T2_WAKE_MULTINET) {
-                /* MultiNet also fires on "frankly", "Frank": stay dark and silent until Core's
-                 * Stage-2 agrees. It is ~1 s slower than the neural model anyway. */
+            if (wake_hit && st.live_active && !voice_playing && wr != T2_WAKE_NEURAL) {
+                /* Mid-conversation the model hears everything anyway: a maybe adds nothing */
+            } else if (wake_hit && (wr != T2_WAKE_NEURAL || voice_playing)) {
+                /* MultiNet and a "maybe" also fire on "frankly", "Frank": stay dark and silent until
+                 * Core's Stage-2 agrees. While T2 talks even a sure one is checked first, because its
+                 * own voice can sound like the name: turn down now, stop once Core agrees. */
                 last_wake_us = now_us;
+                if (voice_playing) {
+                    s_wake_dip = true;
+                    apply_dip();
+                }
                 if (s_evt_cb) {
                     s_evt_cb(T2_AUDIO_EVT_WAKE_QUIET, s_cb_ctx);
                 }
@@ -320,35 +339,43 @@ static void audio_fetch_task(void *arg)
                 if (st.core_connected) {
                     t2_leds_trigger_wake_instant();
                 }
-                /* Duck playback locally on the spot for instant barge-in responsiveness */
-                if (voice_playing) {
-                    t2_dsp_set_duck(&s_dsp, true);
-                }
                 if (s_evt_cb) {
                     s_evt_cb(T2_AUDIO_EVT_WAKE, s_cb_ctx);
                 }
             }
         }
 
-        /* 2. Voice barge-in while speaking (post-AEC VAD = only fires on near-end user speech) */
-        if (!recording && voice_playing && s_barge_in_voice && !st.muted) {
-            bool settled = (now_us - s_voice_started_us) > (BARGE_IN_SETTLE_MS * 1000LL);
-            if (settled && res->vad_state == VAD_SPEECH) {
-                if (barge_vad_start_us == 0) {
-                    barge_vad_start_us = now_us;
-                } else if ((now_us - barge_vad_start_us) >= (BARGE_IN_HOLD_MS * 1000LL)) {
-                    barge_vad_start_us = 0;
-                    ESP_LOGI(TAG, "Instant local barge-in detected (post-AEC voice)");
-                    t2_audio_playback_stop(true);
-                    if (s_evt_cb) {
-                        s_evt_cb(T2_AUDIO_EVT_BARGE_IN, s_cb_ctx);
-                    }
-                }
-            } else {
-                barge_vad_start_us = 0;
+        /* 2. Someone talking over T2 (see t2_talkover.h). Only a conversation stops for that: chatter
+         * mustn't cut off a reminder, so there it only turns down and listens for its name. */
+        if (!recording && voice_playing && !st.muted) {
+            if (reply_start_us == 0) {
+                reply_start_us = now_us;
+                t2_talkover_reset(&s_talkover);
             }
-        } else {
-            barge_vad_start_us = 0;
+            t2_talk_action_t act = !s_barge_in_voice ? T2_TALK_NONE
+                : t2_talkover_step(&s_talkover, s_meters.clean_dbfs, s_meters.echo_ref_dbfs,
+                                   res->vad_state == VAD_SPEECH, (int)(samples * 1000 / T2_AUDIO_SAMPLE_RATE),
+                                   st.live_active, now_us / 1000);
+            if (act == T2_TALK_DIP || act == T2_TALK_RESUME) {
+                s_talk_dip = act == T2_TALK_DIP;
+                apply_dip();
+            } else if (act == T2_TALK_STOP) {
+                s_talkover_ms = (int)(now_us / 1000 - s_talkover.suspect_since_ms);
+                t2_audio_playback_cut();
+                if (s_evt_cb) {
+                    s_evt_cb(T2_AUDIO_EVT_BARGE_IN, s_cb_ctx);
+                }
+            }
+        } else if (reply_start_us != 0) {
+            const bool long_enough = now_us - reply_start_us >= REPLY_MIN_US;
+            reply_start_us = 0;
+            if (s_talk_dip) {
+                s_talk_dip = false;
+                apply_dip();
+            }
+            if (long_enough && s_evt_cb) {
+                s_evt_cb(T2_AUDIO_EVT_REPLY_ENDED, s_cb_ctx);
+            }
         }
 
         /* 3. VAD edge events (for classic mode end-of-speech & live standby reopen) */
@@ -576,6 +603,7 @@ esp_err_t t2_audio_init(t2_audio_event_cb_t evt_cb, t2_audio_pcm_cb_t pcm_cb, vo
     if (!s_preroll_buf || !s_play_ring) return ESP_ERR_NO_MEM;
 
     t2_dsp_init(&s_dsp, T2_AUDIO_SAMPLE_RATE, 200.0f);
+    t2_talkover_init(&s_talkover);
     t2_status_t st;
     t2_status_get(&st);
     t2_dsp_set_volume_pct(&s_dsp, st.volume_pct);
@@ -664,6 +692,10 @@ void t2_audio_set_barge_in_voice(bool enable)
 size_t t2_audio_playback_push(const int16_t *pcm16, size_t samples)
 {
     if (!s_play_ring || !pcm16 || samples == 0) return 0;
+    if (s_cut_until_us != 0) {
+        if (esp_timer_get_time() < s_cut_until_us) return 0;    /* the rest of a reply that was cut off */
+        s_cut_until_us = 0;
+    }
     size_t pushed = 0;
     xSemaphoreTake(s_play_lock, portMAX_DELAY);
     for (size_t i = 0; i < samples; i++) {
@@ -690,12 +722,33 @@ void t2_audio_playback_stop(bool fade_out)
         s_last_voice_us = 0;
     }
     xSemaphoreGive(s_play_lock);
-    t2_dsp_set_duck(&s_dsp, false);
+    s_wake_dip = s_talk_dip = false;
+    apply_dip();
+}
+
+void t2_audio_playback_cut(void)
+{
+    s_cut_until_us = esp_timer_get_time() + CUT_US;
+    t2_audio_playback_stop(true);
+}
+
+void t2_audio_playback_cut_done(void)
+{
+    s_cut_until_us = 0;
+}
+
+void t2_audio_get_talkover(float *leak_db, uint32_t *dips, uint32_t *stops, int *stop_ms)
+{
+    *leak_db = s_talkover.leak_db;
+    *dips = s_talkover.dips;
+    *stops = s_talkover.stops;
+    *stop_ms = s_talkover_ms;
 }
 
 void t2_audio_playback_duck(bool ducked)
 {
-    t2_dsp_set_duck(&s_dsp, ducked);
+    s_wake_dip = ducked;
+    apply_dip();
 }
 
 bool t2_audio_is_playing(void)

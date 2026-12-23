@@ -57,6 +57,7 @@ class WakeConfirmer:
         self._n_feats = 16
         self._silero = None
         self._kws = None
+        self._warm = None               # WakeStream's starting state, filled in on first use
 
         if not cfg.stage2_enabled:
             log.info("Stage-2 wake confirmation disabled in config")
@@ -148,38 +149,15 @@ class WakeConfirmer:
         np = self._np
         if self._ww is None or np is None:
             return 0.0
-
-        # Pad with 1.6 s leading silence (warms up the 16-embedding window cleanly before speech!)
-        # and 0.32 s trailing silence so final syllables complete their mel window.
-        lead = np.zeros(OWW_CHUNK * (self._n_feats + 4), dtype=np.int16)
-        trail = np.zeros(OWW_CHUNK * 4, dtype=np.int16)
-        full = np.concatenate((lead, pcm_i16, trail))
-
-        raw = np.zeros(480, dtype=np.float32)
-        mel_buf = np.ones((76, 32), dtype=np.float32)
-        feats = np.zeros((self._n_feats, 96), dtype=np.float32)
+        # 0.32 s of trailing silence so final syllables complete their mel window
+        full = np.concatenate((pcm_i16, np.zeros(OWW_CHUNK * 4, dtype=np.int16)))
+        stream = WakeStream(self)
         recent: collections.deque[float] = collections.deque(maxlen=max(1, hold_frames))
-        warmup = self._n_feats + 4
         best = 0.0
-
-        n_chunks = len(full) // OWW_CHUNK
-        for idx in range(n_chunks):
-            chunk = full[idx * OWW_CHUNK : (idx + 1) * OWW_CHUNK].astype(np.float32)
-            raw = np.concatenate((raw, chunk))[-(OWW_CHUNK + 480):]
-            mel = self._mel.run(None, {"input": raw[None, :]})[0]
-            mel = np.squeeze(mel) / 10.0 + 2.0
-            mel_buf = np.vstack((mel_buf, mel))[-76:]
-            emb = self._emb.run(None, {"input_1": mel_buf[None, :, :, None]})[0].reshape(-1)
-            feats = np.vstack((feats[1:], emb))
-            if warmup > 0:
-                warmup -= 1
-                continue
-            score = float(self._ww.run(None, {self._ww_in: feats[None]})[0].reshape(-1)[0])
-            recent.append(score)
+        for idx in range(len(full) // OWW_CHUNK):
+            recent.append(stream.step(full[idx * OWW_CHUNK : (idx + 1) * OWW_CHUNK]))
             if len(recent) == recent.maxlen:
-                sustained = min(recent)
-                if sustained > best:
-                    best = sustained
+                best = max(best, min(recent))
         return best
 
     def _run_sherpa(self, pcm_i16) -> bool:
@@ -287,3 +265,38 @@ class WakeConfirmer:
             (d / name).write_bytes(pcm16_to_wav(pcm16_bytes, RATE))
         except OSError:
             pass
+
+
+class WakeStream:
+    """The openWakeWord chain, one 80 ms chunk at a time.
+
+    It starts as if it had already heard 1.6 s of silence, which fills the model's 16-embedding
+    window cleanly. That start is worked out once per WakeConfirmer and copied.
+    """
+
+    def __init__(self, confirmer: WakeConfirmer):
+        self._c = confirmer
+        self._np = np = confirmer._np
+        if confirmer._warm is None:
+            self._raw = np.zeros(OWW_CHUNK + 480, dtype=np.float32)
+            self._mels = np.ones((76, 32), dtype=np.float32)
+            self._feats = np.zeros((confirmer._n_feats, 96), dtype=np.float32)
+            silence = np.zeros(OWW_CHUNK, dtype=np.int16)
+            for _ in range(confirmer._n_feats + 4):
+                self._embed(silence)
+            confirmer._warm = (self._raw, self._mels, self._feats)
+        self._raw, self._mels, self._feats = confirmer._warm
+
+    def _embed(self, chunk) -> None:
+        # Always new arrays, never edited in place: the warm start is shared
+        np, c = self._np, self._c
+        self._raw = np.concatenate((self._raw, chunk.astype(np.float32)))[-(OWW_CHUNK + 480):]
+        mel = np.squeeze(c._mel.run(None, {"input": self._raw[None, :]})[0]) / 10.0 + 2.0
+        self._mels = np.vstack((self._mels, mel))[-76:]
+        emb = c._emb.run(None, {"input_1": self._mels[None, :, :, None]})[0].reshape(-1)
+        self._feats = np.vstack((self._feats[1:], emb))
+
+    def step(self, chunk) -> float:
+        """Score after hearing one more 80 ms chunk (int16 samples)."""
+        self._embed(chunk)
+        return float(self._c._ww.run(None, {self._c._ww_in: self._feats[None]})[0].reshape(-1)[0])
