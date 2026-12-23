@@ -108,9 +108,10 @@ class _TrackingDuplex(DuplexProvider):
 
 
 class _MemWS:
-    def __init__(self, msgs):
+    def __init__(self, msgs, wait_for=None):
         self.sent: list[str | bytes] = []
         self._msgs = list(msgs)
+        self._wait_for = wait_for
 
     async def send(self, item):
         self.sent.append(item)
@@ -120,7 +121,13 @@ class _MemWS:
 
     async def __anext__(self):
         if not self._msgs:
-            await asyncio.sleep(0.05)
+            if self._wait_for is None:
+                await asyncio.sleep(0.05)
+            else:
+                for _ in range(500):
+                    if self._wait_for():
+                        break
+                    await asyncio.sleep(0.01)
             raise StopAsyncIteration
         return self._msgs.pop(0)
 
@@ -161,7 +168,7 @@ async def test_session_stage2_accepts_real_franklin_and_forwards_preroll():
         json.dumps({"type": "hello", "mode": "duplex"}),
         json.dumps({"type": "wake", "source": "voice", "follow_up": False, "barge_in": False, "preroll_ms": preroll_ms}),
         clip,
-    ])
+    ], wait_for=lambda: duplex.connected and len(b"".join(duplex.audio_chunks)) == len(clip))
     cfg = CoreConfig(voice_mode="duplex", duplex=DuplexCfg(linger_s=60, standby_s=0))
     session = T2DeviceSession(ws, cfg, duplex_factory=lambda: duplex, wake_confirmer=confirmer)
     await session.run()

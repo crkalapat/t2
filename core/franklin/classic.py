@@ -16,7 +16,7 @@ from typing import AsyncIterator
 
 import httpx
 
-from .audio_util import pcm16_to_wav, resample_pcm16
+from .audio_util import resample_pcm16, StreamingPCM16Resampler, pcm16_to_wav
 from .config import ClassicCfg
 
 log = logging.getLogger("franklin.classic")
@@ -149,6 +149,7 @@ class ClassicSpeech:
             "input": clean,
             "response_format": "pcm",
         }
+        resampler = StreamingPCM16Resampler(self.cfg.tts_sample_rate, 16000)
         async with httpx.AsyncClient(
             base_url=base_url,
             headers=headers or self._headers(),
@@ -166,6 +167,9 @@ class ClassicSpeech:
                     keep = (len(data) // 6) * 6
                     rem = data[keep:]
                     if keep > 0:
-                        yield resample_pcm16(data[:keep], self.cfg.tts_sample_rate, 16000)
+                        yield resampler.process(data[:keep])
                 if len(rem) >= 2:
-                    yield resample_pcm16(rem[: (len(rem) // 2) * 2], self.cfg.tts_sample_rate, 16000)
+                    yield resampler.process(rem[: (len(rem) // 2) * 2])
+                tail = resampler.flush()
+                if tail:
+                    yield tail

@@ -283,7 +283,7 @@ class WakeConfirmer:
         try:
             d = Path(self.cfg.save_clips_dir).expanduser() / (folder or ("pos" if accepted else "near_miss"))
             d.mkdir(parents=True, exist_ok=True)
-            name = f"{time.strftime('%Y%m%d-%H%M%S')}_{int(score * 100):02d}.wav"
+            name = f"{time.strftime('%Y%m%d-%H%M%S')}_{time.time_ns()}_{int(score * 100):02d}.wav"
             (d / name).write_bytes(pcm16_to_wav(pcm16_bytes, RATE))
         except OSError:
             pass

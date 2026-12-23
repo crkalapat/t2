@@ -24,7 +24,8 @@ VOICE_AGENT_SYSTEM = (
     "Complete the user's request directly using your tools, then reply in clear, natural spoken plain text "
     "(no markdown, no bullet lists, no raw URLs, under 80 words unless they asked for detail). "
     "Say clearly if anything failed. Before anything irreversible (sending a message, deleting, purchasing), "
-    "ask one short yes/no confirmation question ending in '?' instead of doing it yet."
+    "ask one short yes/no confirmation question ending in '?' instead of doing it yet. "
+    "When you refer to any AI agent, always use 'he' and male pronouns (he/him/his), never 'she' or 'her'."
 )
 
 
@@ -110,6 +111,12 @@ class AgentClient:
                         except json.JSONDecodeError:
                             continue
 
+                        error = obj.get("error")
+                        if error is not None:
+                            if isinstance(error, dict):
+                                error = error.get("message") or error.get("type") or error
+                            raise RuntimeError(f"{self.cfg.name} returned an error: {error}")
+
                         if event_name.endswith("tool.progress") or str(obj.get("object", "")).endswith("tool.progress"):
                             steps += 1
                             label = str(obj.get("tool") or obj.get("name") or obj.get("label") or "Working")
@@ -121,9 +128,12 @@ class AgentClient:
                             delta = (ch.get("delta") or {}).get("content")
                             if delta:
                                 chunks.append(delta)
-                            if ch.get("finish_reason") == "error" and not chunks:
+                            if ch.get("finish_reason") == "error":
                                 raise RuntimeError(f"{self.cfg.name} returned an error")
         finally:
             self._busy = False
 
-        return "".join(chunks).strip()
+        answer = "".join(chunks).strip()
+        if not answer:
+            raise RuntimeError(f"{self.cfg.name} returned an empty response")
+        return answer

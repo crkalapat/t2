@@ -96,9 +96,10 @@ async def _probe_openai_models(
             data = r.json()
             ids = [str(m.get("id", "")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
             return True, ids
-        # Some servers protect /models or only expose /health or /chat/completions
+        # An auth failure does not prove this client can use the endpoint. Treat
+        # it as undiscovered rather than selecting an agent with a missing/bad key.
         if r.status_code in (401, 403):
-            return True, []
+            return False, []
     except Exception:
         pass
 
@@ -127,7 +128,9 @@ async def discover_local_agents(
         # 1. Explicit local override (~/.config/t2/agent.json or T2_LOCAL_AGENT_URL)
         override_url = os.environ.get("T2_LOCAL_AGENT_URL", "").strip()
         override_key = os.environ.get("T2_LOCAL_AGENT_KEY", "").strip()
-        override_model = os.environ.get("T2_LOCAL_AGENT_MODEL", "hermes-agent").strip()
+        # Unset means "use what the endpoint advertises". An explicitly supplied
+        # model remains authoritative even when /models returns a different list.
+        override_model = os.environ.get("T2_LOCAL_AGENT_MODEL", "").strip()
         override_name = os.environ.get("T2_LOCAL_AGENT_NAME", "Local Agent").strip()
         cfg_file = home / ".config" / "t2" / "agent.json"
         if not override_url and cfg_file.is_file():
@@ -148,7 +151,7 @@ async def discover_local_agents(
                     name=override_name,
                     kind="custom",
                     url=override_url,
-                    model=models[0] if (not override_model and models) else override_model,
+                    model=override_model or (models[0] if models else "hermes-agent"),
                     api_key=override_key,
                     source=str(cfg_file) if cfg_file.is_file() else "T2_LOCAL_AGENT_URL",
                 ))
@@ -163,8 +166,8 @@ async def discover_local_agents(
         probes = [
             ("hermes", "Hermes", "hermes", hermes_url, hermes_key, "hermes-agent",
              "~/.hermes/.env" if hermes_env else "localhost:8642"),
-            ("local-8000", "Local Agent (8000)", "custom", "http://127.0.0.1:8000/v1", "", "default", "localhost:8000"),
-            ("local-3000", "Local Agent (3000)", "custom", "http://127.0.0.1:3000/v1", "", "default", "localhost:3000"),
+            ("local-8000", "Local Agent (8000)", "custom", "http://127.0.0.1:8000/v1", "", "", "localhost:8000"),
+            ("local-3000", "Local Agent (3000)", "custom", "http://127.0.0.1:3000/v1", "", "", "localhost:3000"),
             ("lmstudio", "LM Studio", "lmstudio", "http://127.0.0.1:1234/v1", "", "", "localhost:1234"),
             ("ollama", "Ollama", "ollama", "http://127.0.0.1:11434/v1", "", "", "localhost:11434"),
         ]

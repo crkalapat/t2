@@ -12,6 +12,7 @@ import json
 import re
 import logging
 import time
+from pathlib import Path
 from typing import Callable
 
 from websockets.asyncio.server import ServerConnection, serve
@@ -22,7 +23,7 @@ from .classic import ClassicSpeech
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
 from .skills import LocalSkills, SkillResult
-from .audio_util import apply_gain_pcm16, pcm16_dbfs
+from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
 from .junto import JuntoClient, CODING_KINDS
 from .wake_confirm import WakeConfirmer
 
@@ -34,9 +35,22 @@ ECHO_TAIL_S = 0.3
 FIRST_ASK_S = 8.0
 WORKING_MAX_S = 20 * 60      # stop T2's working animation if a coding agent never pings
 MIN_SPIN_S = 2.0             # show the working animation at least this long before "done"
+STRIP_CHIME_AFTER_S = 10.0   # only chime when an agent's light-strip task took longer than this
+TASK_FAILED_PULSE_S = 2.0    # how long T2 shows a failed task before returning to idle glow
+WAKE_RECORD_SECONDS = 30.0
+# Voice requests for a 30-second wake-word recording saved on the laptop (USB Link only).
+WAKE_RECORD_RE = re.compile(
+    r"\b(?:record|collect|capture|make)\b.*\b(?:wake[- ]?words?|wake[- ]?word\s+"
+    r"(?:samples?|data|audio|training)|training\s+(?:data|samples?|audio)|"
+    r"voice\s+samples?|my\s+voice)\b"
+    r"|\bstart\b.*\b(?:wake[- ]?word\s+)?recording\b"
+    r"|\brecord\s+(?:some\s+)?(?:wake[- ]?word\s+)?(?:audio|samples?|training)\b",
+    re.IGNORECASE,
+)
 # One-shot device commands: a turn that only used these closes right after the short reply,
 # with no follow-up window ("turn the lights down" needs nobody listening afterwards)
-COMMAND_TOOLS = {"set_lights", "set_brightness", "set_volume", "set_timer", "cancel_timer", "set_alarm", "set_reminder"}
+COMMAND_TOOLS = {"set_lights", "set_brightness", "set_volume", "set_timer", "cancel_timer",
+                 "set_alarm", "set_reminder", "record_wake_words"}
 COMMAND_LINGER_S = 1.2       # after the reply ends: room for "...and also" to keep it open
 COMMAND_SILENT_S = 4.0       # if the model never answers the command, close this long after it
 # Uplink chunks this loud (and this far over the noise floor) count as the user talking
@@ -86,12 +100,17 @@ class T2DeviceSession:
         speech: ClassicSpeech | None = None,
         duplex_factory: Callable[[], DuplexProvider] | None = None,
         wake_confirmer: WakeConfirmer | None = None,
+        shared_skills: bool = False,
+        transport_kind: str = "wifi",
     ):
         self.ws = ws
         self.cfg = cfg
+        # How this T2 reaches Core ("wifi" or "usb"); reported to Junto's T2 tab
+        self.transport_kind = transport_kind
         self.agent = agent or AgentClient(cfg.agent, assistant_name=cfg.name)
         self.junto = JuntoClient(cfg.junto)
         self._junto_busy = False
+        self._owns_skills = not shared_skills
         self.skills = skills or LocalSkills(location=cfg.location, units=cfg.units, on_reminder=self._on_reminder)
         self.speech = speech or ClassicSpeech(cfg.classic)
         self._duplex_factory = duplex_factory or (lambda: create_duplex_provider(cfg.duplex))
@@ -109,6 +128,11 @@ class T2DeviceSession:
         self._pending_wake_barge = False
         self._pending_wake_active = False
         self._pending_wake_timer: asyncio.Task | None = None
+        self._pending_wake_finalize_task: asyncio.Task | None = None
+        # Incremented whenever a wake becomes stale. In particular, an executor-based verifier or
+        # provider.connect() may outlive the stop/new-wake/disconnect message that invalidated it.
+        self._wake_generation = 0
+        self._pending_wake_generation = 0
 
         # Duplex state
         self._provider: DuplexProvider | None = None
@@ -128,6 +152,8 @@ class T2DeviceSession:
         self._heard_words_at = 0.0              # last time the model transcribed the user's words
         self._vad_at = 0.0
         self._active_jobs: dict[str, asyncio.Task] = {}
+        self._ring_jobs: set[str] = set()        # delegated jobs using the whole-ring fallback
+        self._strip_jobs: dict[str, str] = {}    # delegated jobs using an assigned strip
         self._held_results: list[str] = []      # Quiet mode waiting announcements
         self._agents_working: dict[str, float] = {}   # coding agents on a task -> when they started
         self._session_closed_at = 0.0           # the working animation only shows once a session closes
@@ -141,72 +167,243 @@ class T2DeviceSession:
         # Live setup RPC futures (used by local Setup UI / Desktop App over active USB Link)
         self._scan_fut: asyncio.Future[list[dict]] | None = None
         self._cfg_fut: asyncio.Future[bool] | None = None
+        # A device response carries no request id, so only one outstanding request of each kind
+        # can be matched safely without responses crossing between concurrent HTTP callers.
+        self._scan_lock = asyncio.Lock()
+        self._cfg_lock = asyncio.Lock()
+        # Last task state sent to T2 and the timer that clears a brief failed pulse
+        self._task_last = "none"
+        self._task_clear_task: asyncio.Task | None = None
+        # A 30-second wake-word recording is only allowed over USB Link to the local laptop.
+        self.is_usb = transport_kind == "usb" or bool(getattr(ws, "is_usb", False))
+        self._recording_guard = False
+        self._recording_active = False
+        self._recording_buf = bytearray()
+
+    def _invalidate_pending_wake(self) -> int:
+        """Invalidate Stage-2 verification and any provider connection started by this wake."""
+        self._wake_generation += 1
+        self._pending_wake_active = False
+        self._pending_wake_buf.clear()
+        self._pending_wake_target_bytes = 0
+        self._pending_wake_barge = False
+        if self._pending_wake_timer and self._pending_wake_timer is not asyncio.current_task():
+            self._pending_wake_timer.cancel()
+        self._pending_wake_timer = None
+        if (self._pending_wake_finalize_task
+                and self._pending_wake_finalize_task is not asyncio.current_task()):
+            self._pending_wake_finalize_task.cancel()
+        self._pending_wake_finalize_task = None
+        return self._wake_generation
+
+    def _schedule_stage2_finalize(self) -> None:
+        """Finalize outside the receive loop so stop/disconnect can interrupt a slow connect."""
+        if not self._pending_wake_active:
+            return
+        if self._pending_wake_finalize_task and not self._pending_wake_finalize_task.done():
+            return
+        self._pending_wake_finalize_task = asyncio.create_task(self._finalize_stage2_wake())
+
+    def _cancel_classic_tasks(self) -> list[asyncio.Task]:
+        tasks: list[asyncio.Task] = []
+        for attr in ("_classic_silence_task", "_classic_turn_task"):
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+                tasks.append(task)
+        self._classic_listening = False
+        self._classic_buf.clear()
+        return tasks
 
     # ── Franklin Link framing ────────────────────────────────────────────────
 
-    async def send_json(self, obj: dict) -> None:
-        if (obj.get("type") == "task" and obj.get("state") == "none" and self._agents_working):
-            # A coding agent is still on a task: keep T2's working animation instead of clearing it
+    async def send_json(self, obj: dict) -> bool:
+        if (obj.get("type") == "task" and obj.get("state") == "none"
+                and any(self._strip_slot(agent) is None for agent in self._agents_working)):
+            # Only unassigned background agents need the whole-ring waiting animation.
             obj = {"type": "task", "state": "waiting", "progress": 0.0}
+        if obj.get("type") == "task":
+            self._task_last = str(obj.get("state", "none"))
         try:
             await self.ws.send(json.dumps(obj))
-        except ConnectionClosed:
-            pass
+            return True
+        except (ConnectionClosed, ConnectionError):
+            return False
 
-    async def send_audio(self, pcm16_16k: bytes) -> None:
-        if not pcm16_16k:
+    async def _flash_task_failure(self) -> None:
+        """Briefly show T2's red failed state, then clear it unless a newer task state arrives.
+
+        A permanent failed state left T2 breathing red until it was rebooted. The failure still
+        needs to be visible while the apology is spoken, but the ring must return to the idle glow.
+        """
+        if not await self.send_json({"type": "task", "state": "failed", "progress": 0.0}):
             return
+        if self._task_clear_task and not self._task_clear_task.done():
+            self._task_clear_task.cancel()
+
+        async def clear() -> None:
+            await asyncio.sleep(TASK_FAILED_PULSE_S)
+            await self._clear_task_failed()
+
+        self._task_clear_task = asyncio.create_task(clear())
+
+    async def _clear_task_failed(self) -> None:
+        if self._task_last != "failed":
+            return
+        if self._task_clear_task and self._task_clear_task is not asyncio.current_task():
+            self._task_clear_task.cancel()
+        self._task_clear_task = None
+        await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+
+    def _is_wake_recording_request(self, text: str) -> bool:
+        return bool(WAKE_RECORD_RE.search(text or ""))
+
+    def _next_recording_path(self) -> Path:
+        directory = Path(self.cfg.wake.recordings_dir).expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = directory / f"wake-words-{stamp}.wav"
+        n = 2
+        while path.exists():
+            path = directory / f"wake-words-{stamp}-{n}.wav"
+            n += 1
+        return path
+
+    async def _wait_for_reply_tail(self) -> None:
+        """Let the model finish its spoken prompt before capturing the user's wake words."""
+        baseline = self._play_end
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and self._play_end <= baseline + 0.01:
+            await asyncio.sleep(0.05)
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and time.monotonic() < self._play_end + 0.25:
+            await asyncio.sleep(0.05)
+
+    async def _record_wake_words(self, seconds: float = WAKE_RECORD_SECONDS) -> Path | None:
+        """Capture T2's clean 16 kHz uplink into a WAV on this machine. USB Link only."""
+        if not self.is_usb or not self.cfg.wake.recordings_dir:
+            return None
+        self._recording_guard = True
+        self._recording_active = False
+        self._recording_buf.clear()
+        path: Path | None = None
+        started = False
+        try:
+            if not await self.send_json({"type": "record_ctrl", "recording": True, "seconds": seconds}):
+                return None
+            started = True
+            await self.send_json({"type": "stream_ctrl", "streaming": True})
+            await self.send_json({"type": "sound", "id": "tick"})
+            await asyncio.sleep(0.12)  # let the start tick finish before capturing
+            self._recording_active = True
+            log.info("Wake-word recording started (%.0f s)", seconds)
+            await asyncio.sleep(seconds)
+        finally:
+            self._recording_active = False
+            if started:
+                try:
+                    await self.send_json({"type": "record_ctrl", "recording": False})
+                    if self._recording_buf:
+                        path = self._next_recording_path()
+                        path.write_bytes(pcm16_to_wav(bytes(self._recording_buf), 16000))
+                        log.info("Saved wake-word recording: %s (%.1f s)", path,
+                                 len(self._recording_buf) / 2 / 16000)
+                except OSError as e:
+                    log.warning("Could not save wake-word recording: %s", e)
+                    path = None
+                await self.send_json({"type": "sound", "id": "done" if path else "error"})
+                await asyncio.sleep(0.7)  # keep discarding mic audio while the chime fades
+            self._recording_guard = False
+        return path
+
+    async def _handle_record_wake_request(self, provider: DuplexProvider, call_id: str,
+                                          tool_name: str) -> None:
+        if not self.is_usb:
+            log.info("Refusing wake-word recording: T2 is not connected over USB Link")
+            await provider.send_tool_result(
+                call_id, tool_name or "record_wake_words",
+                "Refuse briefly: saving a recording needs T2 plugged into the laptop over USB. "
+                "Say: I can't save that recording because no laptop is connected over USB.")
+            return
+        if self._recording_guard:
+            await provider.send_tool_result(call_id, tool_name or "record_wake_words",
+                                            "Say briefly: I'm already recording.")
+            return
+        await provider.send_tool_result(
+            call_id, tool_name or "record_wake_words",
+            "Recording is armed for 30 seconds. Tell the user briefly: 'Recording for 30 seconds. "
+            "Say my name about eight times. A chime marks the start and end.' Do not say the wake "
+            "word yourself. Then stop talking.")
+        await self._wait_for_reply_tail()
+        path = await self._record_wake_words()
+        if path is None:
+            log.warning("Wake-word recording did not produce a file")
+
+    async def send_audio(self, pcm16_16k: bytes) -> bool:
+        if not pcm16_16k:
+            return True
         try:
             # Chunk into <= 2048 bytes (~64 ms) to match ESP32 WS RX buffer cleanly
             for i in range(0, len(pcm16_16k), 2048):
                 await self.ws.send(pcm16_16k[i : i + 2048])
-        except ConnectionClosed:
-            pass
+            return True
+        except (ConnectionClosed, ConnectionError):
+            return False
 
-    async def set_state(self, state: str, tint: str = "none") -> None:
+    async def set_state(self, state: str, tint: str = "none") -> bool:
         self._state = state
-        await self.send_json({"type": "state", "state": state, "tint": tint})
+        return await self.send_json({"type": "state", "state": state, "tint": tint})
 
     async def _sync_live_state(self, now: float) -> None:
         """Keep T2's lights on what the live session is doing: talking, waiting on the agent,
         or listening. Each change is otherwise only sent once, so a reply after an agent job
         left T2 on "working" until the session closed."""
         playing = now < self._play_end
-        if (not playing and self._command_turn and self._agents_working
+        if playing:
+            want = "speaking"
+        elif self._ring_jobs:
+            want = "working"
+        elif self._strip_jobs:
+            # Firmware renders agent strips in the idle scene.
+            want = "idle"
+        elif (self._command_turn and self._agents_working
                 and self._play_end > self._cmd_at):
             # Handed off to a coding agent and Franklin said so: show the working spin for the
             # moment before the session closes, not the listening lights
             want = "idle"
         else:
-            want = "speaking" if playing else ("working" if self._active_jobs else "listening")
+            want = "listening"
         if self._state in ("speaking", "working", "listening", "idle") and self._state != want:
             await self.set_state(want)
 
     async def request_wifi_scan(self, timeout_s: float = 8.0) -> list[dict]:
-        loop = asyncio.get_running_loop()
-        self._scan_fut = loop.create_future()
-        await self.send_json({"type": "wifi_scan"})
-        try:
-            return await asyncio.wait_for(self._scan_fut, timeout=timeout_s)
-        except asyncio.TimeoutError:
-            return []
-        finally:
-            self._scan_fut = None
+        async with self._scan_lock:
+            loop = asyncio.get_running_loop()
+            self._scan_fut = loop.create_future()
+            await self.send_json({"type": "wifi_scan"})
+            try:
+                return await asyncio.wait_for(self._scan_fut, timeout=timeout_s)
+            except asyncio.TimeoutError:
+                return []
+            finally:
+                self._scan_fut = None
 
     async def push_config_update(self, fields: dict, timeout_s: float = 4.0) -> bool:
-        loop = asyncio.get_running_loop()
-        self._cfg_fut = loop.create_future()
-        payload = {"type": "config_update"}
-        for k in ("wifi_ssid", "wifi_pass", "core_url", "core_token", "mode"):
-            if k in fields and fields[k] is not None:
-                payload[k] = fields[k]
-        await self.send_json(payload)
-        try:
-            return await asyncio.wait_for(self._cfg_fut, timeout=timeout_s)
-        except asyncio.TimeoutError:
-            return False
-        finally:
-            self._cfg_fut = None
+        async with self._cfg_lock:
+            loop = asyncio.get_running_loop()
+            self._cfg_fut = loop.create_future()
+            payload = {"type": "config_update"}
+            for k in ("wifi_ssid", "wifi_pass", "core_url", "core_token", "mode"):
+                if k in fields and fields[k] is not None:
+                    payload[k] = fields[k]
+            await self.send_json(payload)
+            try:
+                return await asyncio.wait_for(self._cfg_fut, timeout=timeout_s)
+            except asyncio.TimeoutError:
+                return False
+            finally:
+                self._cfg_fut = None
 
     async def apply_skill_result(self, res: SkillResult) -> None:
         for cmd in res.device_cmds:
@@ -216,31 +413,94 @@ class T2DeviceSession:
             elif cmd.get("type") == "set_quiet":
                 self.quiet_mode = bool(cmd["quiet"])
 
-    async def _agent_started(self, name: str) -> None:
+    def _strip_slot(self, source: str | None) -> int | None:
+        """The T2 ring side assigned to an agent (in Junto's T2 tab), if any."""
+        return self.junto.strip_slot_for(source) if source else None
+
+    async def send_strip_config(self) -> None:
+        """Tell T2 which agents own each side of its ring and their colors (clears the rest)."""
+        slots = []
+        for strip in self.junto.light_strips():
+            r, g, b = JuntoClient.strip_rgb(strip.get("color", ""))
+            slots.append({"slot": int(strip["slot"]), "r": r, "g": g, "b": b})
+        await self.send_json({"type": "strips", "slots": slots})
+
+    async def _set_strip_state(self, slot: int, state: str) -> None:
+        await self.send_json({"type": "strip_state", "slot": slot, "state": state})
+
+    async def _clear_strips(self) -> None:
+        await self.send_json({"type": "strips_clear"})
+        # Reading completed notes must not erase another agent's active working animation.
+        for source in set(self._agents_working) | set(self._strip_jobs.values()):
+            slot = self._strip_slot(source)
+            if slot is not None:
+                await self._set_strip_state(slot, "working")
+
+    async def _start_strip(self, source: str, job_key: str | None = None) -> float | None:
+        """Start the cycling animation on an agent's strip; returns its start time (None if
+        that agent has no strip)."""
+        slot = self._strip_slot(source)
+        if slot is None:
+            return None
+        if job_key is not None:
+            self._strip_jobs[job_key] = source
+        if not self._ring_jobs:
+            if self._task_last in ("running", "waiting"):
+                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+            if self._state != "idle" and (self._provider is None or time.monotonic() >= self._play_end):
+                await self.set_state("idle")
+        await self._set_strip_state(slot, "working")
+        return time.monotonic()
+
+    async def _finish_strip(self, source: str | None, started: float | None, status: str = "done") -> None:
+        """Set the strip's outcome, or return it to idle for a reply delivered in conversation."""
+        if started is None or source is None:
+            return
+        slot = self._strip_slot(source)
+        if slot is None:
+            return
+        await self._set_strip_state(slot, status)
+        if status != "idle" and time.monotonic() - started > STRIP_CHIME_AFTER_S:
+            await self.send_json({"type": "sound", "id": "error" if status == "failed" else "done"})
+
+    async def _agent_started(self, name: str, job_key: str | None = None) -> float:
         """A coding agent took a task: T2 shows its working animation until the agent pings back
-        (or WORKING_MAX_S passes, in case it never does)."""
+        (or WORKING_MAX_S passes, in case it never does). An agent assigned a light strip pulses
+        its own side; everyone else uses the whole-ring waiting animation."""
         key = name.strip().lower() or "agent"
         started = time.monotonic()
         self._agents_working[key] = started
-        await self.send_json({"type": "task", "state": "waiting", "progress": 0.0})
+        slot = self._strip_slot(name)
+        if slot is not None:
+            await self._start_strip(name, job_key)
+        else:
+            await self.send_json({"type": "task", "state": "waiting", "progress": 0.0})
 
         async def expire() -> None:
             await asyncio.sleep(WORKING_MAX_S)
             if self._agents_working.get(key) == started:
                 del self._agents_working[key]
                 log.info("%s never pinged T2; clearing its working animation", name)
-                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                current_slot = self._strip_slot(name)
+                if current_slot is not None:
+                    await self._set_strip_state(current_slot, "idle")
+                else:
+                    await self.send_json({"type": "task", "state": "none", "progress": 0.0})
         asyncio.create_task(expire())
+        return started
 
     def _working_key(self, source: str) -> str | None:
         key = source.strip().lower()
         if key in self._agents_working:
             return key
+        slot = self._strip_slot(source)
+        if slot is not None:
+            return next((agent for agent in self._agents_working if self._strip_slot(agent) == slot), None)
         if len(self._agents_working) == 1:
             return next(iter(self._agents_working))   # it named itself differently ("Claude Code")
         return None
 
-    async def _finish_after_spin(self, key: str, status: str) -> None:
+    async def _finish_after_spin(self, key: str, status: str, source: str | None = None) -> None:
         """Let the working animation show for MIN_SPIN_S before "done": a quick agent otherwise
         finished while the session was still closing, and the spin never showed."""
         started = self._agents_working.get(key, time.monotonic())
@@ -250,20 +510,31 @@ class T2DeviceSession:
         wait = MIN_SPIN_S - (time.monotonic() - max(started, self._session_closed_at))
         if wait > 0:
             await asyncio.sleep(wait)
+        if self._agents_working.get(key) != started:
+            return
         self._agents_working.pop(key, None)
-        await self._announce_finish(status)
+        await self._announce_finish(status, key if self._strip_slot(key) is not None else source or key,
+                                    elapsed=time.monotonic() - started)
 
-    async def _announce_finish(self, status: str) -> None:
+    async def _announce_finish(self, status: str, source: str | None = None, elapsed: float | None = None) -> None:
+        slot = self._strip_slot(source)
+        # For strip-assigned agents, only chime if the task ran long (or we don't know how long).
+        chime = slot is None or elapsed is None or elapsed > STRIP_CHIME_AFTER_S
         if status == "failed":
-            await self.send_json({"type": "sound", "id": "error"})
-            if self._provider is None and self._state == "idle":
+            if chime:
+                await self.send_json({"type": "sound", "id": "error"})
+            if slot is None and self._provider is None and self._state == "idle":
                 await self.set_state("error")
                 await asyncio.sleep(1.6)
                 if self._state == "error":
                     await self.set_state("idle")
-        else:
+        elif chime:
             await self.send_json({"type": "sound", "id": "done"})
-        await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+        if slot is not None:
+            # This agent owns a side of the ring: only that side glows green/red.
+            await self._set_strip_state(slot, "failed" if status == "failed" else "done")
+        else:
+            await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
 
     async def notify_agent(self, status: str, source: str, message: str) -> None:
         """An outside agent (through the T2 MCP tool) says it finished. T2 chimes and the ring
@@ -279,30 +550,43 @@ class T2DeviceSession:
         key = self._working_key(source)
         if key is not None:
             # Return now (the agent's tool call is waiting); chime once the spin has shown
-            asyncio.create_task(self._finish_after_spin(key, status))
+            asyncio.create_task(self._finish_after_spin(key, status, source))
             return
-        await self._announce_finish(status)
+        await self._announce_finish(status, source)
 
-    async def _speak_classic(self, text: str, tint: str = "none") -> None:
+    async def _speak_classic(self, text: str, tint: str = "none") -> bool:
         if not text.strip():
-            return
-        await self.set_state("speaking", tint=tint)
+            return True
+        if not await self.set_state("speaking", tint=tint):
+            return False
+        delivered = True
         try:
             async for pcm in self.speech.synthesize_stream(text):
-                await self.send_audio(pcm)
+                if not await self.send_audio(pcm):
+                    delivered = False
+                    break
         except Exception as e:
+            delivered = False
             log.warning("TTS failed (%s): %s", type(e).__name__, e)
             await self.send_json({"type": "sound", "id": "error"})
         finally:
             await self.set_state("idle")
+        return delivered
 
     async def _on_reminder(self, text: str) -> None:
-        await self.send_json({"type": "sound", "id": "timer"})
-        await self._speak_classic(f"Reminder: {text}", tint="done")
+        if not await self.send_json({"type": "sound", "id": "timer"}):
+            raise RuntimeError("T2 is disconnected; reminder was not delivered")
+        if not await self._speak_classic(f"Reminder: {text}", tint="done"):
+            raise RuntimeError("Reminder TTS or audio delivery failed")
 
     # ── Duplex Realtime Session (GPT-Live / Gemini Live) ─────────────────────
 
-    async def _start_duplex(self, follow_up: bool) -> bool:
+    async def _start_duplex(self, follow_up: bool, wake_generation: int | None = None) -> bool:
+        def wake_is_current() -> bool:
+            return wake_generation is None or wake_generation == self._wake_generation
+
+        if not wake_is_current():
+            return False
         if self._provider is not None:
             return True
 
@@ -321,13 +605,26 @@ class T2DeviceSession:
             history=list(self.memory.turns),
             junto_agent=self.cfg.junto.agent_name if self.junto.enabled else "",
             other_agents=([self.cfg.agent.name] + self.junto.agent_names()) if self.junto.enabled else [],
+            coding_agent=(self.junto.default_coding_agent() or {}).get("name") or self.junto.team_coder(),
+            team_room=self.junto.team_room(),
         )
+        provider: DuplexProvider | None = None
         try:
             provider = self._duplex_factory()
             await provider.connect(ctx)
+        except asyncio.CancelledError:
+            if provider is not None:
+                await provider.close("connect_cancelled")
+            raise
         except Exception as e:
             log.warning("Duplex provider (%s) failed to connect: %s — falling back to classic",
                         self.cfg.duplex.provider, e)
+            return False
+
+        # stop/new-wake/disconnect may have arrived while connect() was awaiting network I/O.
+        # Never publish, send audio to, or spawn tasks for the provider from that stale wake.
+        if not wake_is_current():
+            await provider.close("wake_invalidated")
             return False
 
         self._provider = provider
@@ -338,6 +635,9 @@ class T2DeviceSession:
         self._command_turn = self._conversational = False
         self._cmd_at = 0.0
         await self.send_json({"type": "live", "active": True, "standby": False})
+        if not wake_is_current():
+            await self._close_duplex("wake_invalidated", enter_standby=False)
+            return False
         self._provider_task = asyncio.create_task(self._duplex_reader(provider))
         self._linger_task = asyncio.create_task(self._duplex_watchdog())
         return True
@@ -356,15 +656,16 @@ class T2DeviceSession:
             await provider.close(reason)
         if self._provider_task and self._provider_task is not asyncio.current_task():
             self._provider_task.cancel()
-            self._provider_task = None
+        self._provider_task = None
+        if self._standby_task and self._standby_task is not asyncio.current_task():
+            self._standby_task.cancel()
+        self._standby_task = None
 
         standby = enter_standby and self.cfg.duplex.standby_s > 0
         await self.send_json({"type": "live", "active": False, "standby": standby})
         await self.set_state("idle")
 
         if standby:
-            if self._standby_task:
-                self._standby_task.cancel()
             self._standby_task = asyncio.create_task(self._standby_timer())
 
     async def _standby_timer(self) -> None:
@@ -444,6 +745,8 @@ class T2DeviceSession:
             await self.set_state("listening")
 
         elif ev.kind == "audio":
+            if self._recording_guard:
+                return
             now = time.monotonic()
             self._play_end = max(self._play_end, now) + len(ev.audio_pcm16) / 2 / 16000
             if ev.audio_pcm16.strip(b"\x00"):
@@ -484,8 +787,9 @@ class T2DeviceSession:
         elif ev.kind == "delegate":
             # OpenAI GPT-Live client delegation -> try fast local skill first, else straight to Agent!
             self._last_activity = time.monotonic()
-            task = asyncio.create_task(self._run_delegated_job(provider, ev.call_id, "", {}))
-            self._active_jobs[ev.call_id or f"job-{id(task)}"] = task
+            key = ev.call_id or f"job-{time.monotonic_ns()}"
+            task = asyncio.create_task(self._run_delegated_job(provider, ev.call_id, "", {}, key))
+            self._active_jobs[key] = task
 
         elif ev.kind == "tool_call":
             # Gemini Live native function call -> local skill or ask_agent!
@@ -496,8 +800,9 @@ class T2DeviceSession:
                 self._command_turn = False
                 self._conversational = True
             self._last_activity = time.monotonic()
-            task = asyncio.create_task(self._run_delegated_job(provider, ev.call_id, ev.tool_name, ev.tool_args))
-            self._active_jobs[ev.call_id or f"tool-{id(task)}"] = task
+            key = ev.call_id or f"tool-{time.monotonic_ns()}"
+            task = asyncio.create_task(self._run_delegated_job(provider, ev.call_id, ev.tool_name, ev.tool_args, key))
+            self._active_jobs[key] = task
 
         elif ev.kind == "error":
             log.warning("Duplex error: %s", ev.text)
@@ -506,10 +811,10 @@ class T2DeviceSession:
                 await self.set_state("error")
 
     async def _run_delegated_job(
-        self, provider: DuplexProvider, call_id: str, tool_name: str, tool_args: dict
+        self, provider: DuplexProvider, call_id: str, tool_name: str, tool_args: dict, key: str
     ) -> None:
-        key = call_id or f"job-{time.monotonic_ns()}"
         target = self.cfg.agent.name
+        show_ring = True
         try:
             junto_tool = f"ask_{self.cfg.junto.agent_handle.lower()}"
             to_junto = bool(tool_name) and tool_name == junto_tool and self.junto.enabled
@@ -523,24 +828,48 @@ class T2DeviceSession:
                 if not coding and not dot_req:
                     await provider.send_tool_result(call_id, tool_name, "I didn't catch the request.")
                     return
-                await self.send_json({"type": "task", "state": "running", "progress": 0.12})
-                await self.set_state("working")
+                coder = self.junto.team_coder()
+                dot = self.cfg.junto.agent_handle
+                coder_strip = bool(coding) and self._strip_slot(coder) is not None
+                dot_strip = bool(dot_req) and self._strip_slot(dot) is not None
+                # An assigned side must stay visible even when the other team member is unassigned.
+                show_ring = not (coder_strip or dot_strip)
+                if show_ring:
+                    self._ring_jobs.add(key)
+                    await self.send_json({"type": "task", "state": "running", "progress": 0.12})
+                    await self.set_state("working")
 
                 async def team_progress(label: str, prog: float) -> None:
                     self._last_activity = time.monotonic()
-                    await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
+                    if show_ring:
+                        await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
                     await provider.send_progress(call_id, label)
 
                 log.info("Asking the team in Junto (code=%s, dot=%s)", bool(coding), bool(dot_req))
-                result = await self.junto.ask_team(coding, dot_req, on_progress=team_progress)
+                coder_started = await self._agent_started(coder, key) if coder_strip else None
+                dot_started = await self._start_strip(dot, key) if dot_strip else None
+                try:
+                    result = await self.junto.ask_team(coding, dot_req, on_progress=team_progress)
+                except BaseException:
+                    if dot_started is not None:
+                        await self._finish_strip(dot, dot_started, "failed")
+                    if not dot_req and coder_started is not None and self._agents_working.get(coder) == coder_started:
+                        self._agents_working.pop(coder, None)
+                        await self._finish_strip(coder, coder_started, "failed")
+                    raise
                 self._last_activity = time.monotonic()
-                if coding:
-                    await self._agent_started(os.environ.get("JUNTO_CODER", "fx"))
+                self._strip_jobs.pop(key, None)
+                self._ring_jobs.discard(key)
+                if dot_started is not None:
+                    await self._finish_strip(dot, dot_started, "idle" if self._provider is provider else "done")
+                if coding and not coder_strip:
+                    await self._agent_started(coder)
                 await self.send_json({"type": "task", "state": "none", "progress": 0.0})
                 if self._provider is provider:
                     await provider.send_tool_result(call_id, tool_name, result)
                 else:                            # The conversation ended while Dot worked
-                    await self.send_json({"type": "sound", "id": "done"})
+                    if not dot_strip:
+                        await self.send_json({"type": "sound", "id": "done"})
                     await self._speak_classic(result, tint="done")
                 return
 
@@ -574,9 +903,14 @@ class T2DeviceSession:
                 notes, self._held_results = self._held_results, []
                 if notes:
                     await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                await self._clear_strips()
                 log.info("Agent updates read in conversation (%d)", len(notes))
                 await provider.send_tool_result(
                     call_id, tool_name, " ".join(notes) if notes else "No new updates from the user's agents.")
+                return
+
+            if tool_name == "record_wake_words":
+                await self._handle_record_wake_request(provider, call_id, tool_name)
                 return
 
             # 1. Explicit local tool call from Gemini Live
@@ -595,6 +929,10 @@ class T2DeviceSession:
                 await provider.send_tool_result(call_id, tool_name or "agent", "I didn't catch the request.")
                 return
 
+            if tool_name == "" and self._is_wake_recording_request(request):
+                await self._handle_record_wake_request(provider, call_id, "record_wake_words")
+                return
+
             # 3. Check fast local skills first (weather, timer, alarm, reminder, volume, quiet/night)
             local = SkillResult(False) if to_junto else await self.skills.try_match_text(request, current_volume=self.volume_pct)
             if local.handled:
@@ -602,13 +940,19 @@ class T2DeviceSession:
                 await provider.send_tool_result(call_id, tool_name or "local", local.reply)
                 return
 
-            # 4. Route EVERYTHING ELSE directly to the Agent (Hermes / OpenAI-compatible)!
-            await self.send_json({"type": "task", "state": "running", "progress": 0.12})
-            await self.set_state("working")
+            # 4. Route EVERYTHING ELSE to Junto's agents or Franklin's own Agent.
+            strip_started: float | None = None
+            strip_agent: str | None = None
+
+            async def show_working_ring() -> None:
+                self._ring_jobs.add(key)
+                await self.send_json({"type": "task", "state": "running", "progress": 0.12})
+                await self.set_state("working")
 
             async def on_progress(label: str, prog: float) -> None:
                 self._last_activity = time.monotonic()
-                await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
+                if show_ring:
+                    await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
                 await provider.send_progress(call_id, label)
 
             # T2's default agent, chosen in Junto, takes the general requests Hermes would get
@@ -622,11 +966,35 @@ class T2DeviceSession:
                        else (self.junto.find_agent(named) if named else None) or self.junto.default_agent())
             if default:
                 target = str(default.get("name", "agent"))
+                agent_ref = str(default.get("handle") or target)
+                coding = default.get("kind") in CODING_KINDS
                 log.info("Asking T2's default agent %s in Junto", target)
-                result = await self.junto.ask_agent_dm(default, request, on_progress=on_progress)
-                if default.get("kind") in CODING_KINDS:
+                if self._strip_slot(agent_ref) is not None:
+                    # Strip-assigned: only its side cycles while it works.
+                    show_ring = False
+                    strip_agent = agent_ref
+                    if coding:
+                        # Register before posting the handoff so a fast notification cannot
+                        # finish before T2 knows which agent started it.
+                        strip_started = await self._agent_started(agent_ref, key)
+                    else:
+                        strip_started = await self._start_strip(agent_ref, key)
+                if show_ring:
+                    await show_working_ring()
+                try:
+                    result = await self.junto.ask_agent_dm(default, request, on_progress=on_progress)
+                except BaseException:
+                    if strip_started is not None:
+                        agent_key = agent_ref.strip().lower()
+                        if not coding or self._agents_working.get(agent_key) == strip_started:
+                            if coding:
+                                self._agents_working.pop(agent_key, None)
+                            await self._finish_strip(strip_agent, strip_started, "failed")
+                    raise
+                if coding:
                     handed_off = True
-                    await self._agent_started(target)
+                    if show_ring:
+                        await self._agent_started(target)
                     # Nothing left to talk about: close right after "fx is on it", so the
                     # working animation shows instead of T2 listening
                     self._command_turn, self._conversational = True, False
@@ -635,25 +1003,57 @@ class T2DeviceSession:
                 # A second request while one is out is usually a correction ("don't have Hermes do
                 # the calendar"): pass it along, but let the first wait read the answer, or both
                 # waits pick up the same reply and it gets read twice.
+                show_ring = self._strip_slot(self.cfg.junto.agent_handle) is None
+                if show_ring:
+                    await show_working_ring()
                 await self.junto.tell(request)
                 log.info("Passed a follow-up to %s", self.cfg.junto.agent_name)
-                result = (f"Passed that along to {self.cfg.junto.agent_name}; its answer to both is "
+                result = (f"Passed that along to {self.cfg.junto.agent_name}; his answer to both is "
                           f"still on the way.")
             elif to_junto:
                 log.info("Asking %s in Junto", self.cfg.junto.agent_name)
+                agent_ref = self.cfg.junto.agent_handle
+                if self._strip_slot(agent_ref) is not None:
+                    show_ring = False
+                    strip_agent = agent_ref
+                    strip_started = await self._start_strip(agent_ref, key)
+                if show_ring:
+                    await show_working_ring()
                 self._junto_busy = True
                 try:
                     result = await self.junto.ask(request, on_progress=on_progress)
+                except BaseException:
+                    if strip_started is not None:
+                        await self._finish_strip(strip_agent, strip_started, "failed")
+                    raise
                 finally:
                     self._junto_busy = False
                 log.info("%s answered (%d chars)", self.cfg.junto.agent_name, len(result))
             else:
-                result = await self.agent.ask(request, recent_turns=self.memory.turns, on_progress=on_progress)
+                strip_agent = self.cfg.agent.name
+                strip_started = await self._start_strip(strip_agent, key)
+                show_ring = strip_started is None
+                if show_ring:
+                    await show_working_ring()
+                try:
+                    result = await self.agent.ask(request, recent_turns=self.memory.turns, on_progress=on_progress)
+                except BaseException:
+                    if strip_started is not None:
+                        await self._finish_strip(strip_agent, strip_started, "failed")
+                    raise
             self._last_activity = time.monotonic()
 
+            self._strip_jobs.pop(key, None)
+            self._ring_jobs.discard(key)
+            strip_handled = not show_ring
+            inline_junto_reply = (bool(default or to_junto) and not handed_off
+                                  and self._provider is provider and not self.quiet_mode)
+            if strip_started is not None and not handed_off:
+                await self._finish_strip(strip_agent, strip_started, "idle" if inline_junto_reply else "done")
             if self.quiet_mode:
                 self._held_results.append(result)
-                await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+                if not strip_handled:
+                    await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
                 await self.set_state("idle")
                 await provider.send_tool_result(call_id, tool_name or "ask_agent",
                                                 "Done. Result saved in quiet mode.")
@@ -661,13 +1061,19 @@ class T2DeviceSession:
                 # It only took the task: the working animation runs until it pings T2
                 await provider.send_tool_result(call_id, tool_name or "ask_agent", result)
             elif self._provider is provider:
-                await self.send_json({"type": "task", "state": "done", "progress": 1.0})
+                if not strip_handled:
+                    if inline_junto_reply:
+                        await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                    else:
+                        await self.send_json({"type": "task", "state": "done", "progress": 1.0})
                 await provider.send_tool_result(call_id, tool_name or "ask_agent", result)
-                await asyncio.sleep(4.0)
-                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                if not strip_handled and not inline_junto_reply:
+                    await asyncio.sleep(4.0)
+                    await self.send_json({"type": "task", "state": "none", "progress": 0.0})
             else:
                 # Session closed while agent worked -> announce via classic TTS!
-                await self.send_json({"type": "sound", "id": "done"})
+                if not strip_handled:
+                    await self.send_json({"type": "sound", "id": "done"})
                 await self._speak_classic(result, tint="done")
                 await self.send_json({"type": "task", "state": "none", "progress": 0.0})
 
@@ -676,10 +1082,13 @@ class T2DeviceSession:
             raise
         except Exception as e:
             log.warning("Agent job failed: %s", e)
-            await self.send_json({"type": "task", "state": "failed", "progress": 0.0})
+            if show_ring:
+                await self._flash_task_failure()
             await provider.send_tool_result(call_id, tool_name or "ask_agent",
                                             f"I couldn't reach {target}: {e}")
         finally:
+            self._ring_jobs.discard(key)
+            self._strip_jobs.pop(key, None)
             self._active_jobs.pop(key, None)
 
     async def _exec_named_skill(self, name: str, args: dict) -> SkillResult:
@@ -730,6 +1139,21 @@ class T2DeviceSession:
         log.info("Classic heard: %r", text)
         self.memory.add("user", text)
 
+        if self._is_wake_recording_request(text):
+            if not self.is_usb:
+                await self._speak_classic(
+                    "I can't save that recording because T2 isn't connected to the laptop over USB.",
+                    tint="failed")
+                return
+            await self._speak_classic("Okay, recording for 30 seconds. Say my name about eight times.")
+            path = await self._record_wake_words()
+            await self.send_json({"type": "stream_ctrl", "streaming": False})
+            if path is None:
+                await self._speak_classic("I couldn't save that recording.", tint="failed")
+                return
+            await self._speak_classic(f"Saved your recording as {path.name}.", tint="done")
+            return
+
         # 1. Small known local tasks (weather, timers, alarms, reminders, volume, time, quiet/night)
         local = await self.skills.try_match_text(text, current_volume=self.volume_pct)
         if local.handled:
@@ -739,40 +1163,73 @@ class T2DeviceSession:
             return
 
         # 2. Everything else -> straight to Agent!
-        await self.set_state("working")
-        await self.send_json({"type": "task", "state": "running", "progress": 0.15})
+        strip_agent = self.cfg.agent.name
+        job_key = f"classic-{time.monotonic_ns()}"
+        strip_started = await self._start_strip(strip_agent, job_key)
+        if strip_started is None:
+            await self.set_state("working")
+            await self.send_json({"type": "task", "state": "running", "progress": 0.15})
 
         async def on_progress(label: str, prog: float) -> None:
-            await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
+            if strip_started is None:
+                await self.send_json({"type": "task", "state": "running", "progress": round(prog, 2)})
 
         try:
             reply = await self.agent.ask(text, recent_turns=self.memory.turns, on_progress=on_progress)
             self.memory.add("assistant", reply)
+            if strip_started is not None:
+                self._strip_jobs.pop(job_key, None)
+                await self._finish_strip(strip_agent, strip_started, "done")
             if self.quiet_mode:
                 self._held_results.append(reply)
-                await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
+                if strip_started is None:
+                    await self.send_json({"type": "task", "state": "ready", "progress": 1.0})
                 await self.set_state("idle")
             else:
-                await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+                if strip_started is None:
+                    await self.send_json({"type": "task", "state": "none", "progress": 0.0})
                 await self._speak_classic(reply, tint="done")
+        except asyncio.CancelledError:
+            if strip_started is not None:
+                slot = self._strip_slot(strip_agent)
+                if slot is not None:
+                    await self._set_strip_state(slot, "idle")
+            raise
         except Exception as e:
             log.warning("Agent failed: %s", e)
-            await self.send_json({"type": "task", "state": "failed", "progress": 0.0})
-            await self.send_json({"type": "sound", "id": "error"})
+            if strip_started is not None:
+                self._strip_jobs.pop(job_key, None)
+                await self._finish_strip(strip_agent, strip_started, "failed")
+            else:
+                await self._flash_task_failure()
+                await self.send_json({"type": "sound", "id": "error"})
             await self._speak_classic(f"Sorry, I couldn't reach {self.cfg.agent.name}.", tint="failed")
+            await self._clear_task_failed()
+        finally:
+            self._strip_jobs.pop(job_key, None)
 
-    async def _begin_confirmed_turn(self, follow_up: bool, preroll: bytes = b"") -> None:
+    async def _begin_confirmed_turn(
+        self, follow_up: bool, preroll: bytes = b"", wake_generation: int | None = None
+    ) -> None:
+        if wake_generation is not None and wake_generation != self._wake_generation:
+            return
+        self._cancel_classic_tasks()
         # T2 holds back the chime and lights for a wake its less certain detector made, until Core
         # agrees it was "Franklin"; this tells it so (T2 ignores it when no such wake is pending).
         await self.send_json({"type": "wake_accept"})
+        if wake_generation is not None and wake_generation != self._wake_generation:
+            return
         if self.mode == "duplex":
-            ok = await self._start_duplex(follow_up=follow_up)
+            ok = await self._start_duplex(follow_up=follow_up, wake_generation=wake_generation)
+            if wake_generation is not None and wake_generation != self._wake_generation:
+                return
             if ok:
                 if preroll and self._provider is not None:
                     await self._provider.send_audio(apply_gain_pcm16(preroll, self.cfg.duplex.mic_gain_db))
                 return
+        if wake_generation is not None and wake_generation != self._wake_generation:
+            return
         # Classic mode (or automatic duplex fallback)
-        self._classic_buf.clear()
         if preroll:
             self._classic_buf.extend(preroll)
         self._classic_listening = True
@@ -781,6 +1238,7 @@ class T2DeviceSession:
     async def _finalize_stage2_wake(self) -> None:
         if not self._pending_wake_active:
             return
+        wake_generation = self._pending_wake_generation
         self._pending_wake_active = False
         if self._pending_wake_timer and self._pending_wake_timer is not asyncio.current_task():
             self._pending_wake_timer.cancel()
@@ -794,19 +1252,50 @@ class T2DeviceSession:
             log.warning("Stage-2 preroll cut short: %d of %d bytes arrived in time",
                         len(preroll), self._pending_wake_target_bytes)
 
-        if self.wake_confirmer and self.wake_confirmer.ready:
+        if not self.wake_confirmer or not self.wake_confirmer.ready:
+            if wake_generation == self._wake_generation:
+                await self.send_json({"type": "wake_reject"})
+            return
+
+        try:
             loop = asyncio.get_running_loop()
             res = await loop.run_in_executor(None, self.wake_confirmer.verify, preroll, barge_in)
-            if not res.accepted:
+        except Exception as e:
+            # Verification is an optional pipeline stage: report a rejected wake instead of tearing
+            # down the device connection when a model/runtime unexpectedly fails.
+            log.warning("Stage-2 wake verification failed (%s): %s", type(e).__name__, e)
+            if wake_generation == self._wake_generation:
                 await self.send_json({"type": "wake_reject"})
-                return
+            return
 
-        await self._begin_confirmed_turn(follow_up=False, preroll=preroll)
+        if wake_generation != self._wake_generation:
+            return
+        if not res.accepted:
+            await self.send_json({"type": "wake_reject"})
+            return
+
+        await self._begin_confirmed_turn(
+            follow_up=False, preroll=preroll, wake_generation=wake_generation
+        )
 
     # ── Incoming WebSocket message router ────────────────────────────────────
 
     async def handle_json(self, msg: dict) -> None:
+        if not isinstance(msg, dict):
+            log.warning("Ignoring non-object JSON from T2 (%s)", type(msg).__name__)
+            return
+        try:
+            await self._handle_json_message(msg)
+        except (TypeError, ValueError, AttributeError, OverflowError) as e:
+            # JSON syntax is only half the input contract: a valid scalar/object with malformed
+            # fields must not tear down the session and discard subsequent audio/messages.
+            log.warning("Ignoring invalid %s message from T2 (%s): %s",
+                        msg.get("type", "<missing>"), type(e).__name__, e)
+
+    async def _handle_json_message(self, msg: dict) -> None:
         t = msg.get("type", "")
+        if self._recording_guard and t in ("wake", "vad", "barge_in", "stop"):
+            return
 
         if t == "hello":
             self.mode = msg.get("mode", self.cfg.voice_mode)
@@ -817,43 +1306,53 @@ class T2DeviceSession:
                      self.mode, self.volume_pct, self.muted, self.quiet_mode,
                      bool(self.wake_confirmer and self.wake_confirmer.ready))
             await self.set_state("idle")
+            # A fresh connection starts with no task state; clear any failed/ready animation left
+            # in T2 from a session that dropped before it could be cleared.
+            await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+            await self.send_strip_config()
 
         elif t == "wake":
             source = str(msg.get("source", "voice"))
             follow_up = bool(msg.get("follow_up", False))
             barge_in = bool(msg.get("barge_in", False))
+            preroll_ms = int(msg.get("preroll_ms", 1400))
+            wake_generation = self._invalidate_pending_wake()
+            self._cancel_classic_tasks()
             if barge_in:
                 self._play_end = 0.0    # T2 stopped playing for the new wake
-            preroll_ms = int(msg.get("preroll_ms", 1400))
 
-            # Button taps & standby follow-ups skip Stage-2 (always instant & 100% intentional)
-            need_stage2 = (
-                source == "voice"
-                and not follow_up
-                and preroll_ms >= 300
-                and self.wake_confirmer is not None
-                and self.wake_confirmer.ready
+            # Button taps & standby follow-ups skip Stage-2 (always instant & 100% intentional).
+            # An explicit >=300 ms preroll is firmware's "uncertain detector" signal. Fail closed
+            # when the verifier is unavailable rather than silently accepting an unverified wake.
+            # Older firmware omitted the field; retain that direct-wake protocol when no verifier
+            # exists, while a ready verifier keeps the legacy 1400 ms default and Stage-2 behavior.
+            uncertain_voice = source == "voice" and not follow_up and preroll_ms >= 300
+            need_stage2 = uncertain_voice and (
+                "preroll_ms" in msg or bool(self.wake_confirmer and self.wake_confirmer.ready)
             )
             if need_stage2:
-                self._pending_wake_buf.clear()
+                if not self.wake_confirmer or not self.wake_confirmer.ready:
+                    log.warning("Rejecting Stage-2 voice wake: WakeConfirmer is not ready")
+                    await self.send_json({"type": "wake_reject"})
+                    return
                 self._pending_wake_target_bytes = int(preroll_ms * 16000 / 1000) * 2
                 self._pending_wake_barge = barge_in
                 self._pending_wake_active = True
-                if self._pending_wake_timer:
-                    self._pending_wake_timer.cancel()
+                self._pending_wake_generation = wake_generation
 
                 async def _timeout_stage2() -> None:
                     # Normally the whole preroll lands in tens of ms and finalizes on its own;
                     # this only bounds a slow link. Too short a wait cuts off the end of the
                     # preroll, which is where the wake word is.
                     await asyncio.sleep(1.5)
-                    if self._pending_wake_active:
-                        await self._finalize_stage2_wake()
+                    self._schedule_stage2_finalize()
 
                 self._pending_wake_timer = asyncio.create_task(_timeout_stage2())
                 return
 
-            await self._begin_confirmed_turn(follow_up=follow_up)
+            await self._begin_confirmed_turn(
+                follow_up=follow_up, wake_generation=wake_generation
+            )
 
         elif t == "barge_in":
             log.info("T2 barge-in (%s): it stopped playback", msg.get("source", "?"))
@@ -889,9 +1388,8 @@ class T2DeviceSession:
 
         elif t == "stop":
             cancel_all = bool(msg.get("cancel_all", False))
-            self._classic_listening = False
-            if self._classic_silence_task:
-                self._classic_silence_task.cancel()
+            self._invalidate_pending_wake()
+            self._cancel_classic_tasks()
             if cancel_all:
                 for task in list(self._active_jobs.values()):
                     task.cancel()
@@ -913,6 +1411,7 @@ class T2DeviceSession:
         elif t == "read_held":
             texts, self._held_results = self._held_results, []
             await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+            await self._clear_strips()
             if texts:
                 await self._speak_classic(" ".join(texts), tint="done")
 
@@ -943,10 +1442,14 @@ class T2DeviceSession:
             self._activity_src = f"mic speech ({db:.0f} dBFS)"
 
     async def handle_audio(self, pcm16: bytes) -> None:
+        if self._recording_guard:
+            if self._recording_active:
+                self._recording_buf.extend(pcm16)
+            return
         if self._pending_wake_active:
             self._pending_wake_buf.extend(pcm16)
             if len(self._pending_wake_buf) >= self._pending_wake_target_bytes:
-                await self._finalize_stage2_wake()
+                self._schedule_stage2_finalize()
             return
         if self._provider is not None:
             self._note_mic_level(pcm16)
@@ -979,18 +1482,45 @@ class T2DeviceSession:
         except ConnectionClosed:
             pass
         finally:
-            self.skills.stop()
-            for task in list(self._active_jobs.values()):
+            if self._owns_skills:
+                self.skills.stop()
+            owned_tasks = list(self._active_jobs.values())
+            for attr in (
+                "_pending_wake_timer", "_pending_wake_finalize_task",
+                "_classic_silence_task", "_classic_turn_task",
+                "_provider_task", "_linger_task", "_standby_task", "_task_clear_task",
+            ):
+                task = getattr(self, attr)
+                if task is not None and task is not asyncio.current_task():
+                    owned_tasks.append(task)
+
+            self._invalidate_pending_wake()
+            self._cancel_classic_tasks()
+            if self._task_clear_task and self._task_clear_task is not asyncio.current_task():
+                self._task_clear_task.cancel()
+            self._task_clear_task = None
+            for task in self._active_jobs.values():
                 task.cancel()
-            await self._close_duplex("device_disconnected", enter_standby=False)
+            self._active_jobs.clear()
+            try:
+                await self._close_duplex("device_disconnected", enter_standby=False)
+            finally:
+                # Retrieve all cancellations/exceptions so a normal disconnect leaves no orphaned
+                # reader, watchdog, timer, wake, silence, turn, or delegated-job tasks behind.
+                await asyncio.gather(*owned_tasks, return_exceptions=True)
 
 
 async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = None,
                      shared_sessions: set | None = None) -> None:
     """shared_sessions: the live T2 sessions, shared with the USB bridge so agent notifications
     also reach a T2 plugged into this computer."""
+    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+    if cfg.host.strip().lower() not in loopback_hosts and not cfg.token:
+        raise RuntimeError(
+            f"Refusing to start non-loopback WebSocket listener on {cfg.host!r} without "
+            f"authentication; set {cfg.token_env} to a nonempty Core token"
+        )
     confirmer = wake_confirmer if wake_confirmer is not None else WakeConfirmer(cfg.wake, wake_word=cfg.name)
-    sessions: set[T2DeviceSession] = shared_sessions if shared_sessions is not None else set()
 
     pending_notes: list[tuple[str, str, str]] = []   # Notifications that arrived with no T2 online
 
@@ -1031,6 +1561,34 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
         await asyncio.sleep(3.0)                 # Let T2's hello land first
         while pending_notes and session in sessions:
             await session.notify_agent(*pending_notes.pop(0))
+    sessions: set[T2DeviceSession] = shared_sessions if shared_sessions is not None else set()
+
+    def _t2_status() -> dict:
+        """Live Core status for Junto's T2 tab, refreshed with every report."""
+        live = list(sessions)
+        return {
+            "voice_mode": cfg.voice_mode,
+            "duplex_provider": cfg.duplex.provider,
+            "agent_name": cfg.agent.name,
+            "junto_enabled": bool(cfg.junto.url and cfg.junto.token),
+            "transports": sorted({getattr(session, "transport_kind", "wifi") for session in live}),
+            "device_count": len(live),
+        }
+
+    JuntoClient.status_provider = _t2_status
+
+    async def _settings_changed() -> None:
+        """Junto's T2 settings changed (e.g. light-strip assignments): refresh every live T2."""
+        await asyncio.gather(*(session.send_strip_config() for session in list(sessions)), return_exceptions=True)
+
+    JuntoClient.on_settings = _settings_changed
+
+    async def deliver_reminder(text: str) -> None:
+        if not sessions:
+            raise RuntimeError("No T2 is connected; reminder will be retried")
+        await asyncio.gather(*(session._on_reminder(text) for session in list(sessions)))
+
+    skills = LocalSkills(location=cfg.location, units=cfg.units, on_reminder=deliver_reminder)
 
     async def handler(ws: ServerConnection) -> None:
         if cfg.token:
@@ -1043,7 +1601,7 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
             await handle_notifier(ws)
             return
         log.info("T2 connected from %s", ws.remote_address)
-        session = T2DeviceSession(ws, cfg, wake_confirmer=confirmer)
+        session = T2DeviceSession(ws, cfg, skills=skills, wake_confirmer=confirmer, shared_skills=True)
         sessions.add(session)
         if pending_notes:
             asyncio.create_task(deliver_pending(session))
@@ -1055,5 +1613,11 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
 
     log.info("Franklin Core listening on ws://%s:%d (mode=%s, duplex=%s, agent=%s, stage2=%s)",
              cfg.host, cfg.port, cfg.voice_mode, cfg.duplex.provider, cfg.agent.name, confirmer.ready)
-    async with serve(handler, cfg.host, cfg.port, max_size=None, ping_interval=20, ping_timeout=15):
-        await asyncio.Future()
+    try:
+        async with serve(handler, cfg.host, cfg.port, max_size=None, ping_interval=20, ping_timeout=15):
+            await asyncio.Future()
+    finally:
+        reminder_task = skills._reminder_task
+        skills.stop()
+        if reminder_task:
+            await asyncio.gather(reminder_task, return_exceptions=True)

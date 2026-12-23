@@ -26,6 +26,31 @@ def _env(name: str) -> str:
     return os.environ.get(name, "").strip() if name else ""
 
 
+def update_dotenv(path: Path, updates: dict[str, str]) -> None:
+    """Set keys in a .env file, keeping comments and other lines. Values must be single-line."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    handled: set[str] = set()
+    out: list[str] = []
+    for raw in lines:
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key = line.split("=", 1)[0].strip()
+            if key in updates:
+                if key not in handled:
+                    out.append(f"{key}={updates[key]}")
+                    handled.add(key)
+                continue
+        out.append(raw)
+    for key, value in updates.items():
+        if key not in handled:
+            out.append(f"{key}={value}")
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 @dataclass
 class OpenAILiveCfg:
     api_key_env: str = "OPENAI_API_KEY"
@@ -109,6 +134,7 @@ class WakeCfg:
     speech_min_ms: int = 120
     speech_gain_db: float = 18.0
     save_clips_dir: str = ""
+    recordings_dir: str = "~/t2-wakeword-data/user/raw"
 
 
 @dataclass
@@ -227,6 +253,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
             speech_min_ms=int(wk.get("speech_min_ms", 120)),
             speech_gain_db=float(wk.get("speech_gain_db", 18.0)),
             save_clips_dir=wk.get("save_clips_dir", ""),
+            recordings_dir=wk.get("recordings_dir", "~/t2-wakeword-data/user/raw"),
         ),
         junto=JuntoCfg(
             url=jn.get("url", "http://127.0.0.1:8794"),

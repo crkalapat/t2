@@ -4,7 +4,7 @@
 [server]
 host = "0.0.0.0"
 port = 8790
-token_env = "T2_CORE_TOKEN"          # optional shared bearer token; empty = LAN open
+token_env = "T2_CORE_TOKEN"          # required bearer token when host is not loopback
 
 [assistant]
 name = "Franklin"
@@ -85,4 +85,5 @@ keyword_variants = ["Franken", "Franklyn", "Frankin#0.45"]
 speech_min_ms = 120
 speech_gain_db = 18.0                # boost before the speech check: T2's mic is quiet from across a room
 save_clips_dir = ""                  # e.g. "~/t2-wake-clips" to harvest real T2 mic clips for training
+recordings_dir = "~/t2-wakeword-data/user/raw"  # laptop-only 30 s wake-word recordings ("record wake words")
 

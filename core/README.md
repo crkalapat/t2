@@ -13,6 +13,19 @@ Fast, async companion server for T2 rebuilt from scratch for the ESP32-S3:
 - **Agent-First Routing (No "Switch to Hermes" Mode):** Small, known tasks (weather via Open-Meteo, timers synced to T2's LED ring, alarms, reminders, time/date, volume, quiet/night mode) execute instantly; practically everything else routes directly to your configured Agent (Hermes or any OpenAI-compatible `/v1/chat/completions` endpoint) with live progress pushed to T2's gold LED ring.
 - **Classic Mode Fallback:** Automatically falls back to OpenRouter Whisper STT → Skills/Agent → streamed TTS if the duplex model is unavailable or `mode = "classic"`.
 
+## Voice Commands
+
+In full-duplex sessions (Gemini Live), T2 also understands these device and team commands:
+
+- **Light ring brightness:** "brightness to 60%", "brightness to max", or "dim the lights" sets the ring from 5 to 100% and saves it on T2 (still within its USB power cap).
+- **Wake-word recording:** "record wake words" (or "record my voice", "record wake-word samples") records 30 seconds of T2's clean microphone audio — say "Franklin" about eight times — and saves it as `wake-words-YYYYMMDD-HHMMSS.wav` under `[wake] recordings_dir` (default `~/t2-wakeword-data/user/raw`) on the laptop. It only works over USB Link to a laptop running Core; otherwise Franklin says it can't save the recording and nothing starts.
+- **Agent updates:** "what happened?", "what's the status?", or "any updates?" reads waiting updates from AI agents (such as `notify_t2` notes) aloud and clears T2's waiting glow.
+- **Team requests:** "ask fx to fix the tests and Dot what's due this week" sends one request to the Junto team room. fx gets the coding task and pings T2 when done; Dot's answer is read back in 15–60 seconds. "ask Dot …" sends a request to Dot alone. Requires `[junto]` with `JUNTO_TOKEN`. The room, coding agent, default agent, and which agents T2 can talk to are set in Junto's **T2** tab and synced every 30 s (falling back to `JUNTO_TEAM_ROOM` / `JUNTO_CODER`, default `T2 Demo` / `fx`). Core also reports its live status and recent T2 conversations to that tab.
+- **Named timer cancel:** "cancel the pasta timer" cancels just that timer; "cancel all timers" cancels every timer.
+- **Spoken durations:** timers, alarms, and reminders accept number phrases such as "one hundred and five seconds", "1.5 minutes", or "one hour and twenty minutes".
+
+Local skills (weather, timers, alarms, reminders, time/date, volume, quiet/night mode) also work in Classic mode.
+
 ## Quick Start
 
 ```bash
@@ -21,7 +34,8 @@ python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 cp config.example.toml config.toml
 cp .env.example .env
-# Edit .env with OPENAI_API_KEY / GEMINI_API_KEY / HERMES_API_KEY / OPENROUTER_API_KEY
+# Edit .env with OPENAI_API_KEY / GEMINI_API_KEY / HERMES_API_KEY / OPENROUTER_API_KEY.
+# Also set a long random T2_CORE_TOKEN; it is required for the default LAN (non-loopback) listener.
 .venv/bin/franklin-core
 ```
 

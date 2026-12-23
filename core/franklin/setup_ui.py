@@ -12,9 +12,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+from pathlib import Path
 from typing import Any
 
-from .config import CoreConfig
+from .config import CoreConfig, update_dotenv
 from .usb_bridge import UsbAutoConnector
 
 log = logging.getLogger("franklin.setup_ui")
@@ -103,7 +105,8 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 </div>
 <script>
-async function api(path, opts){
+async function api(path, opts = {}){
+  if (opts.body) opts.headers = {...opts.headers, 'Content-Type': 'application/json'};
   const r = await fetch(path, opts);
   return await r.json();
 }
@@ -129,12 +132,31 @@ async function refresh(){
 }
 function renderAgents(list, activeId){
   const el = document.getElementById('agentList');
-  if(!list.length){ el.innerHTML = '<div class="small">No local agents found yet (start Hermes, LM Studio, or Ollama).</div>'; return; }
-  el.innerHTML = list.map(a => `
-    <div class="agent ${a.id===activeId?'active':''}">
-      <div><strong>${a.name}</strong><div class="small">${a.url} • ${a.source}</div></div>
-      <button class="${a.id===activeId?'':'sec'}" onclick="selectAgent('${a.id}')">${a.id===activeId?'Active':'Use'}</button>
-    </div>`).join('');
+  el.replaceChildren();
+  if(!list.length){
+    const empty = document.createElement('div');
+    empty.className = 'small';
+    empty.textContent = 'No local agents found yet (start Hermes, LM Studio, or Ollama).';
+    el.append(empty);
+    return;
+  }
+  for (const a of list) {
+    const row = document.createElement('div');
+    row.className = `agent ${a.id===activeId?'active':''}`;
+    const copy = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = String(a.name ?? '');
+    const detail = document.createElement('div');
+    detail.className = 'small';
+    detail.textContent = `${a.url ?? ''} • ${a.source ?? ''}`;
+    copy.append(name, detail);
+    const button = document.createElement('button');
+    button.textContent = a.id===activeId ? 'Active' : 'Use';
+    if (a.id!==activeId) button.className = 'sec';
+    button.addEventListener('click', () => selectAgent(String(a.id)));
+    row.append(copy, button);
+    el.append(row);
+  }
 }
 async function refreshAgents(){ await api('/api/agents'); refresh(); }
 async function selectAgent(id){ await api('/api/agents/select',{method:'POST',body:JSON.stringify({id})}); refresh(); }
@@ -148,7 +170,13 @@ async function scanWifi(){
   document.getElementById('msg').textContent = 'Scanning nearby 2.4 GHz networks...';
   const r = await api('/api/device/scan');
   const dl = document.getElementById('ssidList');
-  dl.innerHTML = (r.networks || []).map(n => `<option value="${n.ssid}">${n.ssid} (${n.rssi} dBm)</option>`).join('');
+  dl.replaceChildren();
+  for (const n of (r.networks || [])) {
+    const option = document.createElement('option');
+    option.value = String(n.ssid ?? '');
+    option.textContent = `${n.ssid ?? ''} (${n.rssi ?? '?'} dBm)`;
+    dl.append(option);
+  }
   document.getElementById('msg').textContent = 'Found ' + (r.networks||[]).length + ' network(s).';
 }
 async function saveDevice(){
@@ -169,44 +197,92 @@ refresh(); setInterval(refresh, 3000);
 class SetupHttpServer:
     """Zero-dependency asyncio HTTP server for the local T2 Setup UI & Desktop App API."""
 
-    def __init__(self, cfg: CoreConfig, usb: UsbAutoConnector, host: str = "127.0.0.1", port: int = 8791):
+    def __init__(self, cfg: CoreConfig, usb: UsbAutoConnector, host: str = "127.0.0.1", port: int = 8791,
+                 env_path: Path | None = None):
         self.cfg = cfg
         self.usb = usb
         self.host = host
         self.port = port
+        self.env_path = env_path or Path(".env")
+
+    @staticmethod
+    def _response(status: str, ctype: str, payload: bytes) -> bytes:
+        hdr = (
+            f"HTTP/1.1 {status}\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        return hdr + payload
+
+    def _request_allowed(self, host: str, origin: str, fetch_site: str, method: str, content_type: str) -> tuple[bool, str]:
+        hosts = {
+            f"{self.host}:{self.port}".lower(),
+            f"127.0.0.1:{self.port}",
+            f"localhost:{self.port}",
+            f"[::1]:{self.port}",
+        }
+        if host.strip().lower() not in hosts:
+            return False, "Invalid Host header"
+        if origin:
+            origins = {f"http://{h}" for h in hosts}
+            if origin.rstrip("/").lower() not in origins:
+                return False, "Cross-origin setup requests are not allowed"
+        if fetch_site.lower() == "cross-site":
+            return False, "Cross-site setup requests are not allowed"
+        if method == "POST" and content_type.split(";", 1)[0].strip().lower() != "application/json":
+            return False, "POST requests must use application/json"
+        return True, ""
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             req_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
-            if not req_line:
+            if not req_line or len(req_line) > 8192:
                 return
             parts = req_line.decode("utf-8", errors="ignore").strip().split(" ")
             if len(parts) < 2:
                 return
             method, path = parts[0], parts[1].split("?", 1)[0]
 
-            content_len = 0
-            while True:
-                line = await reader.readline()
+            headers: dict[str, str] = {}
+            for _ in range(100):
+                line = await asyncio.wait_for(reader.readline(), timeout=5.0)
                 if not line or line in (b"\r\n", b"\n"):
                     break
-                if line.lower().startswith(b"content-length:"):
-                    content_len = int(line.split(b":", 1)[1].strip())
+                name, sep, value = line.decode("latin-1").partition(":")
+                if sep:
+                    headers[name.strip().lower()] = value.strip()
+            content_len = int(headers.get("content-length", "0"))
+            if not 0 <= content_len <= 1_000_000:
+                writer.write(self._response("413 Payload Too Large", "application/json", b'{"error":"Invalid content length"}'))
+                await writer.drain()
+                return
 
-            body_bytes = await reader.readexactly(content_len) if content_len > 0 else b""
-            status, ctype, payload = await self.dispatch(method, path, body_bytes)
+            allowed, error = self._request_allowed(
+                headers.get("host", ""), headers.get("origin", ""), headers.get("sec-fetch-site", ""),
+                method, headers.get("content-type", ""),
+            )
+            if not allowed:
+                status = "415 Unsupported Media Type" if method == "POST" and error.startswith("POST") else "403 Forbidden"
+                writer.write(self._response(status, "application/json", json.dumps({"error": error}).encode()))
+                await writer.drain()
+                return
 
-            hdr = (
-                f"HTTP/1.1 {status}\r\n"
-                f"Content-Type: {ctype}\r\n"
-                f"Content-Length: {len(payload)}\r\n"
-                f"Access-Control-Allow-Origin: *\r\n"
-                f"Connection: close\r\n\r\n"
-            ).encode("ascii")
-            writer.write(hdr + payload)
+            body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=5.0) if content_len > 0 else b""
+            try:
+                status, ctype, payload = await self.dispatch(method, path, body_bytes)
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                status, ctype, payload = "400 Bad Request", "application/json", b'{"error":"Malformed JSON request"}'
+            if method == "OPTIONS":
+                payload = b""
+            writer.write(self._response(status, ctype, payload))
             await writer.drain()
-        except Exception:
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
             pass
+        except Exception:
+            log.debug("Setup client request failed", exc_info=True)
         finally:
             writer.close()
 
@@ -221,7 +297,13 @@ class SetupHttpServer:
             return "200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8")
 
         if method == "GET" and path == "/api/status":
-            return ok_json(self.usb.status_snapshot())
+            status = self.usb.status_snapshot()
+            # Whether each voice key is configured — never the key itself.
+            status["keys"] = {
+                "openai": bool(self.cfg.duplex.openai_live.api_key),
+                "gemini": bool(self.cfg.duplex.gemini_live.api_key),
+            }
+            return ok_json(status)
 
         if method == "GET" and path == "/api/agents":
             agents = await self.usb.refresh_agents()
@@ -242,6 +324,42 @@ class SetupHttpServer:
                 return ok_json({"ok": False, "error": "Unsupported provider"}, "400 Bad Request")
             self.cfg.duplex.provider = prov
             return ok_json({"ok": True, "provider": prov})
+
+        # Voice API keys: save into Core's .env and take effect on the next session. Keys are
+        # never echoed back or logged — this API is loopback-only with origin checks.
+        if method == "POST" and path == "/api/keys":
+            data = json.loads(body or b"{}")
+            updates: dict[str, str] = {}
+            env_names = {
+                "openai_key": self.cfg.duplex.openai_live.api_key_env or "OPENAI_API_KEY",
+                "gemini_key": self.cfg.duplex.gemini_live.api_key_env or "GEMINI_API_KEY",
+            }
+            for field, env_name in env_names.items():
+                value = data.get(field)
+                if value is None or value == "":
+                    continue
+                if not isinstance(value, str) or len(value) > 300 or any(ch.isspace() or ord(ch) < 32 for ch in value):
+                    return ok_json({"ok": False, "error": f"Invalid {field}"}, "400 Bad Request")
+                os.environ[env_name] = value
+                updates[env_name] = value
+            prov = data.get("provider")
+            if prov is not None:
+                if prov not in ("openai_live", "gemini_live"):
+                    return ok_json({"ok": False, "error": "Unsupported provider"}, "400 Bad Request")
+                self.cfg.duplex.provider = prov
+            if updates:
+                try:
+                    update_dotenv(self.env_path, updates)
+                except OSError as e:
+                    return ok_json({"ok": False, "error": f"Couldn't save .env: {e}"}, "500 Internal Server Error")
+            return ok_json({
+                "ok": True,
+                "provider": self.cfg.duplex.provider,
+                "keys": {
+                    "openai": bool(self.cfg.duplex.openai_live.api_key),
+                    "gemini": bool(self.cfg.duplex.gemini_live.api_key),
+                },
+            })
 
         if method == "GET" and path == "/api/device/scan":
             sess = self.usb.active_session

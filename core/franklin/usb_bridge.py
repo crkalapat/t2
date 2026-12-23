@@ -26,6 +26,7 @@ from .agent import AgentClient
 from .config import CoreConfig
 from .discover import DiscoveredAgent, discover_local_agents
 from .server import T2DeviceSession
+from .skills import LocalSkills
 from .wake_confirm import WakeConfirmer
 
 log = logging.getLogger("franklin.usb")
@@ -85,9 +86,13 @@ class FrameDecoder:
                 break
             body = bytes(self._buf[2 : 5 + flen])
             got_crc = self._buf[5 + flen]
-            del self._buf[:total]
             if crc8_smbus(body) == got_crc:
+                del self._buf[:total]
                 frames.append((ftype, body[3:]))
+            else:
+                # A corrupt header may have overstated the payload length. Drop only
+                # this sync marker so a valid frame embedded in the bad span survives.
+                del self._buf[:2]
         return frames
 
 
@@ -105,18 +110,34 @@ def find_t2_serial_ports() -> list[str]:
 class UsbLinkTransport:
     """WebSocket-compatible async transport wrapper around a framed pyserial port."""
 
-    def __init__(self, ser: serial.Serial, loop: asyncio.AbstractEventLoop):
+    def __init__(
+        self,
+        ser: serial.Serial,
+        loop: asyncio.AbstractEventLoop,
+        initial_data: bytes = b"",
+        heartbeat_timeout_s: float = 4.5,
+        heartbeat_interval_s: float = 1.0,
+    ):
         self.ser = ser
         self.loop = loop
         self.remote_address = (ser.port, 0)
         self.request = None
+        self.is_usb = True          # T2DeviceSession uses this to gate laptop-only actions
         self._audio_clock = 0.0     # when the audio sent so far finishes playing
         self._rx_q: asyncio.Queue[str | bytes | None] = asyncio.Queue(maxsize=256)
+        self._audio_drops = 0
         self._tx_lock = threading.Lock()
         self._closed = False
         self._decoder = FrameDecoder()
+        self._last_rx_at = time.monotonic()
+        self._heartbeat_timeout_s = heartbeat_timeout_s
+        self._heartbeat_interval_s = heartbeat_interval_s
         self._rx_thread = threading.Thread(target=self._reader_loop, name="t2-usb-rx", daemon=True)
         self._hb_task: asyncio.Task | None = None
+        # `usb_link`'s text acknowledgement and the first binary frame can arrive
+        # in one serial read. Feed the preserved tail before reading any newer data.
+        if initial_data:
+            self._dispatch_frames(self._decoder.feed(initial_data))
 
     def start(self) -> None:
         self._rx_thread.start()
@@ -134,10 +155,12 @@ class UsbLinkTransport:
 
     async def send(self, item: str | bytes) -> None:
         if self._closed:
-            return
+            raise ConnectionError("USB Link is closed")
         if isinstance(item, str):
             data = item.encode("utf-8")
             await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_JSON, data)
+            if self._closed:
+                raise ConnectionError("USB Link closed during control write")
         else:
             # Send reply audio at speaking pace, at most USB_AUDIO_LEAD_S ahead: T2's USB driver
             # drops whatever its receive buffer can't hold, so a burst faster than playback came
@@ -152,14 +175,40 @@ class UsbLinkTransport:
             # Chunk audio payloads <= 1024 B so framing stays low-latency
             for i in range(0, len(item), 1024):
                 await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_AUDIO, item[i : i + 1024])
+                if self._closed:
+                    raise ConnectionError("USB Link closed during audio write")
 
     async def _heartbeat_loop(self) -> None:
         try:
             while not self._closed:
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(self._heartbeat_interval_s)
+                if time.monotonic() - self._last_rx_at > self._heartbeat_timeout_s:
+                    # The firmware exits USB Link after 4.5 seconds without host
+                    # traffic. Apply the same bound to its echoes/replies so the
+                    # session ends and the watcher can probe for a fresh attachment.
+                    log.warning("USB Link heartbeat timed out; closing %s", self.ser.port)
+                    self._closed = True
+                    try:
+                        await self.loop.run_in_executor(None, self.ser.close)
+                    except Exception:
+                        pass
+                    self._enqueue(None)
+                    break
                 await self.loop.run_in_executor(None, self._write_raw, USB_TYPE_HEARTBEAT, b"")
         except asyncio.CancelledError:
             pass
+
+    def _dispatch_frames(self, frames: list[tuple[int, bytes]]) -> None:
+        for ftype, payload in frames:
+            self._last_rx_at = time.monotonic()
+            if ftype == USB_TYPE_JSON:
+                txt = payload.decode("utf-8", errors="ignore")
+                self.loop.call_soon_threadsafe(self._enqueue, txt)
+            elif ftype == USB_TYPE_AUDIO:
+                self.loop.call_soon_threadsafe(self._enqueue, payload)
+            elif ftype == USB_TYPE_CLOSE:
+                self._closed = True
+                break
 
     def _reader_loop(self) -> None:
         while not self._closed:
@@ -167,26 +216,39 @@ class UsbLinkTransport:
                 data = self.ser.read(512)
                 if not data:
                     continue
-                for ftype, payload in self._decoder.feed(data):
-                    if ftype == USB_TYPE_JSON:
-                        txt = payload.decode("utf-8", errors="ignore")
-                        self.loop.call_soon_threadsafe(self._enqueue, txt)
-                    elif ftype == USB_TYPE_AUDIO:
-                        self.loop.call_soon_threadsafe(self._enqueue, payload)
-                    elif ftype == USB_TYPE_CLOSE:
-                        self._closed = True
-                        break
+                self._dispatch_frames(self._decoder.feed(data))
             except Exception:
                 self._closed = True
                 break
-        self.loop.call_soon_threadsafe(self._enqueue, None)
+        try:
+            self.loop.call_soon_threadsafe(self._enqueue, None)
+        except RuntimeError:
+            # The owner may already have shut down its event loop during teardown.
+            pass
 
     def _enqueue(self, item: str | bytes | None) -> None:
         if self._rx_q.full():
-            try:
-                self._rx_q.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
+            if isinstance(item, bytes):
+                # Audio is continuously replaceable; wake/stop/VAD/config RPC messages are not.
+                self._audio_drops += 1
+                if self._audio_drops == 1 or self._audio_drops % 256 == 0:
+                    log.warning("USB receive queue full; dropped %d audio frame(s)", self._audio_drops)
+                return
+            # Preserve control ordering and drop the oldest audio frame to make room. If a sender
+            # somehow fills the entire queue with controls, retain the latest control as before.
+            kept: list[str | bytes | None] = []
+            dropped_audio = False
+            while not self._rx_q.empty():
+                old = self._rx_q.get_nowait()
+                if isinstance(old, bytes) and not dropped_audio:
+                    dropped_audio = True
+                    self._audio_drops += 1
+                else:
+                    kept.append(old)
+            if not dropped_audio and kept:
+                kept.pop(0)
+            for old in kept:
+                self._rx_q.put_nowait(old)
         self._rx_q.put_nowait(item)
 
     async def close(self, *args, **kwargs) -> None:
@@ -214,27 +276,44 @@ class UsbLinkTransport:
         return item
 
 
-def _probe_t2_line_cmd(ser: serial.Serial, cmd: str, timeout_s: float = 2.0) -> dict | None:
-    """Run one Mode A CLI command (`t2cfg get`, `usb_link`, etc.) and parse the `@T2 {...}` line."""
+def _probe_t2_line_cmd(
+    ser: serial.Serial,
+    cmd: str,
+    timeout_s: float = 2.0,
+    binary_tail: bytearray | None = None,
+) -> dict | None:
+    """Run one Mode A CLI command and parse its `@T2 {...}` response line.
+
+    For the transition into USB Link, `binary_tail` preserves any bytes read after
+    the acknowledgement newline so the binary transport can consume them.
+    """
     ser.reset_input_buffer()
     ser.write(f"\r\n{cmd}\r\n".encode("ascii"))
     ser.flush()
     deadline = time.monotonic() + timeout_s
-    buf = ""
+    buf = bytearray()
     while time.monotonic() < deadline:
         raw = ser.read(256)
         if not raw:
             continue
-        buf += raw.decode("utf-8", errors="ignore")
-        while "\n" in buf:
-            line, buf = buf.split("\n", 1)
-            line = line.strip()
+        buf.extend(raw)
+        while True:
+            try:
+                newline = buf.index(0x0A)
+            except ValueError:
+                break
+            raw_line = bytes(buf[:newline])
+            del buf[: newline + 1]
+            line = raw_line.decode("utf-8", errors="ignore").strip()
             idx = line.find("@T2 ")
             if idx >= 0:
                 try:
-                    return json.loads(line[idx + 4 :])
+                    parsed = json.loads(line[idx + 4 :])
                 except json.JSONDecodeError:
-                    pass
+                    continue
+                if binary_tail is not None:
+                    binary_tail.extend(buf)
+                return parsed
     return None
 
 
@@ -253,25 +332,41 @@ class UsbAutoConnector:
         self.active_agent: DiscoveredAgent | None = None
         self.pinned_agent_id: str = "auto"
         self.active_session: T2DeviceSession | None = None
+        self.skills = LocalSkills(location=cfg.location, units=cfg.units, on_reminder=self._deliver_reminder)
         self._stop = asyncio.Event()
 
-    async def refresh_agents(self) -> list[DiscoveredAgent]:
-        self.discovered_agents = await discover_local_agents(fallback_cfg=self.cfg.agent)
-        if self.pinned_agent_id != "auto":
-            match = next((a for a in self.discovered_agents if a.id == self.pinned_agent_id), None)
-            self.active_agent = match or (self.discovered_agents[0] if self.discovered_agents else None)
-        else:
-            self.active_agent = self.discovered_agents[0] if self.discovered_agents else None
+    async def _deliver_reminder(self, text: str) -> None:
+        session = self.active_session
+        if session is None:
+            raise RuntimeError("No USB-linked T2 is connected; reminder will be retried")
+        await session._on_reminder(text)
 
-        # Hot-swap active session's agent if T2 is currently plugged in!
-        if self.active_session is not None and self.active_agent is not None:
-            self.active_session.agent = AgentClient(
-                self.active_agent.to_agent_cfg(self.cfg.agent.timeout_s),
+    async def refresh_agents(self) -> list[DiscoveredAgent]:
+        agents = await discover_local_agents(fallback_cfg=self.cfg.agent)
+        if self.pinned_agent_id != "auto":
+            # An explicit pin is authoritative; a temporarily absent agent must
+            # not silently redirect the session to the first discovered backend.
+            active = next((a for a in agents if a.id == self.pinned_agent_id), None)
+        else:
+            active = agents[0] if agents else None
+
+        session = self.active_session
+        next_client = None
+        if session is not None and active is not None:
+            next_client = AgentClient(
+                active.to_agent_cfg(self.cfg.agent.timeout_s),
                 assistant_name=self.cfg.name,
             )
-            log.info("Switched active T2 backend agent -> %s (%s)",
-                     self.active_agent.name, self.active_agent.url)
-        return self.discovered_agents
+
+        # There are deliberately no awaits in this publication/hot-swap block:
+        # another asyncio task cannot observe a session using the previous agent
+        # while the snapshot already advertises the new one.
+        self.discovered_agents = agents
+        self.active_agent = active
+        if session is not None and next_client is not None:
+            session.agent = next_client
+            log.info("Switched active T2 backend agent -> %s (%s)", active.name, active.url)
+        return agents
 
     async def select_agent(self, agent_id: str) -> DiscoveredAgent | None:
         self.pinned_agent_id = agent_id or "auto"
@@ -291,18 +386,24 @@ class UsbAutoConnector:
         }
 
     async def run(self) -> None:
-        await self.refresh_agents()
-        log.info("USB auto-connect watcher active (detected %d agent(s); active=%s)",
-                 len(self.discovered_agents),
-                 self.active_agent.name if self.active_agent else "none")
+        try:
+            await self.refresh_agents()
+            log.info("USB auto-connect watcher active (detected %d agent(s); active=%s)",
+                     len(self.discovered_agents),
+                     self.active_agent.name if self.active_agent else "none")
 
-        while not self._stop.is_set():
-            ports = [self.fixed_port] if self.fixed_port else find_t2_serial_ports()
-            for port in ports:
-                if self._stop.is_set():
-                    break
-                await self._try_attach(port)
-            await asyncio.sleep(1.2)
+            while not self._stop.is_set():
+                ports = [self.fixed_port] if self.fixed_port else find_t2_serial_ports()
+                for port in ports:
+                    if self._stop.is_set():
+                        break
+                    await self._try_attach(port)
+                await asyncio.sleep(1.2)
+        finally:
+            reminder_task = self.skills._reminder_task
+            self.skills.stop()
+            if reminder_task:
+                await asyncio.gather(reminder_task, return_exceptions=True)
 
     async def _try_attach(self, port: str) -> None:
         loop = asyncio.get_running_loop()
@@ -311,46 +412,70 @@ class UsbAutoConnector:
         except Exception:
             return
 
-        # 1. Confirm this ESP32-S3 is running T2 firmware (`t2cfg get`)
-        info = await loop.run_in_executor(None, _probe_t2_line_cmd, ser, "t2cfg get", 1.8)
-        if not info or info.get("device") != "t2":
-            ser.close()
-            return
-
-        self.connected_port = port
-        self.device_info = info
-        log.info("T2 detected on %s (fw=%s, power=%s, wifi=%s)",
-                 port, info.get("firmware"), info.get("power_tier"), info.get("wifi_ssid") or "unset")
-
-        # 2. Auto-discover local PC agent right now (so newly started Hermes is picked up!)
-        await self.refresh_agents()
-        agent_cfg = self.active_agent.to_agent_cfg(self.cfg.agent.timeout_s) if self.active_agent else self.cfg.agent
-        log.info("Routing plugged-in T2 -> %s (%s)", agent_cfg.name, agent_cfg.url)
-
-        # 3. Switch T2 into Mode B framed binary USB Link
-        ack = await loop.run_in_executor(None, _probe_t2_line_cmd, ser, "usb_link", 1.8)
-        if not ack or not ack.get("usb_link"):
-            log.warning("T2 on %s did not enter usb_link mode", port)
-            ser.close()
-            self.connected_port = ""
-            return
-
-        transport = UsbLinkTransport(ser, loop)
-        transport.start()
-        session = T2DeviceSession(
-            transport,  # type: ignore[arg-type]
-            self.cfg,
-            agent=AgentClient(agent_cfg, assistant_name=self.cfg.name),
-            wake_confirmer=self.wake_confirmer,
-        )
-        self.active_session = session
-        self.sessions.add(session)
-
+        transport: UsbLinkTransport | None = None
+        session: T2DeviceSession | None = None
         try:
+            # 1. Confirm this ESP32-S3 is running T2 firmware (`t2cfg get`)
+            info = await loop.run_in_executor(None, _probe_t2_line_cmd, ser, "t2cfg get", 1.8)
+            if not info or info.get("device") != "t2":
+                return
+
+            self.connected_port = port
+            self.device_info = info
+            log.info("T2 detected on %s (fw=%s, power=%s, wifi=%s)",
+                     port, info.get("firmware"), info.get("power_tier"), info.get("wifi_ssid") or "unset")
+
+            # 2. Auto-discover local PC agent right now (so newly started Hermes is picked up!)
+            await self.refresh_agents()
+            if self.pinned_agent_id != "auto" and self.active_agent is None:
+                log.warning("Pinned agent %s is unavailable; not attaching %s to a fallback",
+                            self.pinned_agent_id, port)
+                return
+            agent_cfg = (self.active_agent.to_agent_cfg(self.cfg.agent.timeout_s)
+                         if self.active_agent else self.cfg.agent)
+            log.info("Routing plugged-in T2 -> %s (%s)", agent_cfg.name, agent_cfg.url)
+
+            # 3. Switch T2 into Mode B framed binary USB Link
+            binary_tail = bytearray()
+            ack = await loop.run_in_executor(
+                None, _probe_t2_line_cmd, ser, "usb_link", 1.8, binary_tail
+            )
+            if not ack or not ack.get("usb_link"):
+                log.warning("T2 on %s did not enter usb_link mode", port)
+                return
+
+            transport = UsbLinkTransport(ser, loop, bytes(binary_tail))
+            transport.start()
+            session = T2DeviceSession(
+                transport,  # type: ignore[arg-type]
+                self.cfg,
+                agent=AgentClient(agent_cfg, assistant_name=self.cfg.name),
+                skills=self.skills,
+                wake_confirmer=self.wake_confirmer,
+                shared_skills=True,
+                transport_kind="usb",
+            )
+            self.active_session = session
+            self.sessions.add(session)
             await session.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Serial failures are per-port events, not fatal watcher errors.
+            log.exception("USB attachment on %s failed", port)
         finally:
-            self.active_session = None
-            self.sessions.discard(session)
-            await transport.close()
-            self.connected_port = ""
-            log.info("T2 unplugged from %s (watching for reconnect...)", port)
+            if self.active_session is session:
+                self.active_session = None
+            if session is not None:
+                self.sessions.discard(session)
+            if transport is not None:
+                await transport.close()
+            else:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            if self.connected_port == port:
+                self.connected_port = ""
+                self.device_info = {}
+                log.info("T2 detached from %s (watching for reconnect...)", port)

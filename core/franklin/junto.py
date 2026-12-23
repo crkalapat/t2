@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 
 import httpx
@@ -27,13 +28,24 @@ log = logging.getLogger("franklin.junto")
 
 # Agents that work for minutes: T2 hands them the task and they ping it (notify_t2) when done
 CODING_KINDS = {"claude-code", "codex", "fx"}
+RECENT_LIMIT = 40
 
 
 class JuntoClient:
-    # T2's settings from Junto (default agent), shared by every client in this process and refreshed
-    # every 30 s; the check-in is also how the Junto app knows Core is connected
+    # T2's settings from Junto, shared by every client in this process and refreshed every 30 s;
+    # the check-in is also how the Junto app knows Core is connected
     _t2: dict = {}
     _t2_task: "asyncio.Task | None" = None
+    # Recent T2 ↔ agent conversations, pushed to Junto so its T2 tab can show what T2 has been doing
+    _recent: list[dict] = []
+    # The live client that forwards status and conversations to Junto (None when Junto is off/tests)
+    _reporter: "JuntoClient | None" = None
+    # Set by run_server: what Core is doing right now (voice mode, attached T2s)
+    status_provider: Callable[[], dict] | None = None
+    # Set by run_server: called when Junto's T2 settings change (e.g. light-strip assignments)
+    on_settings: Callable[[], Awaitable[None]] | None = None
+    _report_tasks: set = set()
+
     def __init__(self, cfg: JuntoCfg, transport: httpx.AsyncBaseTransport | None = None,
                  poll_s: float = 1.0, settle_s: float = 2.0):
         self.cfg = cfg
@@ -42,34 +54,63 @@ class JuntoClient:
         self._settle_s = settle_s          # wait this long after a reply for any follow-up message
         self._room_id = ""
         self._agent_id = ""
-        if self.enabled and transport is None and JuntoClient._t2_task is None:
-            try:
-                JuntoClient._t2_task = asyncio.get_running_loop().create_task(self._poll_t2())
-            except RuntimeError:
-                pass                             # No event loop yet: the next client starts it
+        self._followup_in_flight = False
+        if self.enabled and transport is None:
+            JuntoClient._reporter = self
+            if JuntoClient._t2_task is None:
+                try:
+                    JuntoClient._t2_task = asyncio.get_running_loop().create_task(self._poll_t2())
+                except RuntimeError:
+                    pass                         # No event loop yet: the next client starts it
+
+    async def _refresh_settings_once(self) -> None:
+        """Pull T2's settings from Junto and tell live sessions when anything changed."""
+        async with self._client() as http:
+            r = await http.get("/t2", params={"from": "core"})
+            if r.status_code != 200:
+                return
+            data = r.json()
+            changed = data != JuntoClient._t2
+            if (data.get("default_agent") != JuntoClient._t2.get("default_agent")
+                    or data.get("default_coding_agent") != JuntoClient._t2.get("default_coding_agent")):
+                log.info("T2's default agents in Junto: %s / %s",
+                         data.get("default_agent") or "Hermes",
+                         data.get("default_coding_agent") or "fx")
+            JuntoClient._t2 = data
+            if changed and JuntoClient.on_settings is not None:
+                try:
+                    await JuntoClient.on_settings()
+                except Exception as e:  # noqa: BLE001 - never break the poll loop
+                    log.debug("Junto settings hook failed: %s", e)
 
     async def _poll_t2(self) -> None:
         while True:
             try:
-                async with self._client() as http:
-                    r = await http.get("/t2", params={"from": "core"})
-                    if r.status_code == 200:
-                        if r.json().get("default_agent") != JuntoClient._t2.get("default_agent"):
-                            log.info("T2's default agent in Junto: %s", r.json().get("default_agent") or "Hermes")
-                        JuntoClient._t2 = r.json()
+                await self._refresh_settings_once()
+                await self.report()
             except Exception as e:  # noqa: BLE001 - Junto may be closed; keep the last answer
                 log.debug("Junto T2 settings check failed: %s", e)
             await asyncio.sleep(30.0)
 
+    @classmethod
+    def _allowed_agents(cls) -> list[dict]:
+        """The Junto agents T2 is allowed to talk to (agents_allowed is null/absent for all)."""
+        agents = [a for a in cls._t2.get("agents", []) if isinstance(a, dict) and a.get("name")]
+        allowed = cls._t2.get("agents_allowed")
+        if isinstance(allowed, list):
+            handles = {str(h).lower() for h in allowed}
+            agents = [a for a in agents if str(a.get("handle", "")).lower() in handles]
+        return agents
+
     def agent_names(self) -> list[str]:
-        return [str(a.get("name")) for a in JuntoClient._t2.get("agents", []) if a.get("name")]
+        return [str(a.get("name")) for a in self._allowed_agents()]
 
     def find_agent(self, name: str) -> dict | None:
         """The Junto agent the user named ("Claude Code", "codex", "fx"), or None."""
         want = re.sub(r"[^a-z0-9]", "", name.lower())
         if not want:
             return None
-        for a in JuntoClient._t2.get("agents", []):
+        for a in self._allowed_agents():
             keys = {re.sub(r"[^a-z0-9]", "", str(a.get(k, "")).lower()) for k in ("handle", "name", "kind")}
             keys.discard("")
             if want in keys or any(want.startswith(k) or k.startswith(want) for k in keys):
@@ -81,7 +122,133 @@ class JuntoClient:
         handle = JuntoClient._t2.get("default_agent")
         if not handle:
             return None
-        return next((a for a in JuntoClient._t2.get("agents", []) if a.get("handle") == handle), None)
+        return next((a for a in self._allowed_agents() if a.get("handle") == handle), None)
+
+    def default_coding_agent(self) -> dict | None:
+        """The Junto coding agent T2 gives coding tasks and team requests to, or None for the fallback."""
+        handle = JuntoClient._t2.get("default_coding_agent")
+        if not handle:
+            return None
+        agent = next((a for a in self._allowed_agents() if a.get("handle") == handle), None)
+        return agent if agent is not None and agent.get("kind") in CODING_KINDS else None
+
+    def team_room(self) -> str:
+        """The Junto room "ask the team …" goes to (set in Junto, else JUNTO_TEAM_ROOM)."""
+        room = str(JuntoClient._t2.get("team_room") or "").strip()
+        return room or os.environ.get("JUNTO_TEAM_ROOM", "T2 Demo").strip() or "T2 Demo"
+
+    def team_coder(self) -> str:
+        """The coding agent handle for team requests (set in Junto, else JUNTO_CODER, else fx)."""
+        agent = self.default_coding_agent()
+        handle = str((agent or {}).get("handle") or "").strip().lstrip("@").lower()
+        return handle or os.environ.get("JUNTO_CODER", "fx").strip().lstrip("@").lower() or "fx"
+
+    def light_strips(self) -> list[dict]:
+        """Agents assigned to sides of T2's ring: [{slot 0..3, handle, name, color}]."""
+        raw = JuntoClient._t2.get("light_strips")
+        if not isinstance(raw, list):
+            return []
+        slots: set[int] = set()
+        handles: set[str] = set()
+        strips: list[dict] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            slot = entry.get("slot")
+            handle = str(entry.get("handle") or "").strip().lstrip("@").lower()
+            if not isinstance(slot, int) or slot < 0 or slot > 3 or not handle or slot in slots or handle in handles:
+                continue
+            slots.add(slot)
+            handles.add(handle)
+            strips.append({
+                "slot": slot,
+                "handle": handle,
+                "name": str(entry.get("name") or handle),
+                "color": str(entry.get("color") or "#5B6472"),
+            })
+        return sorted(strips, key=lambda strip: int(strip["slot"]))
+
+    def strip_slot_for(self, source: str) -> int | None:
+        """The side of T2's ring assigned to an agent name or handle ("fx", "Claude Code"), if any."""
+        want = re.sub(r"[^a-z0-9]", "", str(source).lower())
+        if not want:
+            return None
+        partial: list[int] = []
+        for strip in self.light_strips():
+            keys = {re.sub(r"[^a-z0-9]", "", str(strip.get(k, "")).lower()) for k in ("handle", "name")}
+            keys.discard("")
+            if want in keys:
+                return int(strip["slot"])
+            if any(want.startswith(k) or k.startswith(want) for k in keys):
+                partial.append(int(strip["slot"]))
+        return partial[0] if len(partial) == 1 else None
+
+    @staticmethod
+    def strip_rgb(color: str) -> tuple[int, int, int]:
+        """#rrggbb to 0-255 channels, or a neutral grey when malformed."""
+        match = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(color).strip())
+        if not match:
+            return (91, 100, 114)
+        value = int(match.group(1), 16)
+        return ((value >> 16) & 255, (value >> 8) & 255, value & 255)
+
+    @classmethod
+    def record(cls, kind: str, *, request: str = "", reply: str = "",
+               agent: dict | None = None, status: str = "done",
+               room_id: str | None = None, message_id: str | None = None) -> None:
+        """Remember one T2 conversation and let the live client push it to Junto."""
+        entry: dict = {
+            "id": uuid.uuid4().hex[:12],
+            "at": int(time.time() * 1000),
+            "kind": kind,
+            "request": " ".join(str(request).split())[:500],
+            "reply": str(reply).strip()[:1000],
+            "status": status,
+        }
+        if room_id:
+            entry["room_id"] = str(room_id)[:80]
+        if message_id:
+            entry["message_id"] = str(message_id)[:80]
+        if agent:
+            entry["agent"] = {
+                "name": str(agent.get("name", ""))[:80],
+                "handle": str(agent.get("handle", ""))[:40],
+            }
+        cls._recent.append(entry)
+        del cls._recent[:-RECENT_LIMIT]
+        if cls._reporter is not None:
+            cls._reporter._schedule_report()
+
+    def _schedule_report(self) -> None:
+        if not self.enabled or self._transport is not None:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self._report_safely())
+        except RuntimeError:
+            return
+        JuntoClient._report_tasks.add(task)
+        task.add_done_callback(JuntoClient._report_tasks.discard)
+
+    async def _report_safely(self) -> None:
+        try:
+            await self.report()
+        except Exception as e:  # noqa: BLE001 - Junto may be closed; the next poll retries
+            log.debug("Junto status report failed: %s", e)
+
+    async def report(self) -> None:
+        """Send Core's live status and recent T2 conversations to the hub's T2 tab."""
+        if not self.enabled:
+            return
+        status: dict = {}
+        if JuntoClient.status_provider is not None:
+            try:
+                status = JuntoClient.status_provider() or {}
+            except Exception:  # noqa: BLE001 - status is best-effort
+                status = {}
+        payload = {"status": status, "conversations": list(JuntoClient._recent[-RECENT_LIMIT:])}
+        async with self._client() as http:
+            r = await http.post("/t2/core", json=payload)
+            r.raise_for_status()
 
     async def ask_agent_dm(self, agent: dict, request: str,
                            on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> str:
@@ -105,9 +272,22 @@ class JuntoClient:
                 body = f"{request.strip()}\n\n(Asked out loud through T2; your reply will be read aloud, so keep it short and plain.)"
             r = await http.post(f"/rooms/{room['id']}/messages", json={"body": body})
             r.raise_for_status()
+            posted = r.json()
+            room_id, message_id = str(room["id"]), str(posted.get("id") or "")
             if coding:
-                return f"{agent.get('name', handle)} is on it and will ping T2 when it's done."
-            return await self._wait_reply(http, room["id"], agent["id"], int(r.json()["seq"]), handle, on_progress)
+                done = f"{agent.get('name', handle)} is on it and will ping T2 when it's done."
+                self.record("agent", request=request, reply=done, agent=agent, status="handoff",
+                            room_id=room_id, message_id=message_id)
+                return done
+            try:
+                answer = await self._wait_reply(http, room["id"], agent["id"], int(posted["seq"]), handle, on_progress)
+            except Exception as e:
+                self.record("agent", request=request, reply=str(e), agent=agent, status="failed",
+                            room_id=room_id, message_id=message_id)
+                raise
+            self.record("agent", request=request, reply=answer, agent=agent, status="done",
+                        room_id=room_id, message_id=message_id)
+            return answer
 
     @property
     def enabled(self) -> bool:
@@ -146,18 +326,31 @@ class JuntoClient:
             await self._find_room(http)
             r = await http.post(f"/rooms/{self._room_id}/messages", json={"body": text.strip()})
             r.raise_for_status()
+            # A reply to this correction may arrive long after the original answer's normal settle
+            # window. Keep the existing ask() polling until its configured deadline so the answer
+            # still has exactly one reader instead of being orphaned.
+            self._followup_in_flight = True
 
     async def ask(self, request: str,
-                  on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> str:
-        """Post the request and return the agent's reply text (several messages are joined)."""
+                  on_progress: Callable[[str, float], Awaitable[None]] | None = None,
+                  settle_s: float | None = None) -> str:
+        """Post the request and return the agent's reply text (several messages are joined).
+
+        ``settle_s`` optionally overrides the quiet period after the latest reply. Callers which
+        accept delayed corrections can keep this request open longer without changing global state.
+        """
+        self._followup_in_flight = False
         async with self._client() as http:
             await self._find_room(http)
             body = f"{request.strip()}\n\n(Asked out loud through T2; your reply will be read aloud, so keep it short and plain.)"
             r = await http.post(f"/rooms/{self._room_id}/messages", json={"body": body})
             r.raise_for_status()
-            after = int(r.json()["seq"])
+            posted = r.json()
+            after = int(posted["seq"])
+            room_id, message_id = str(self._room_id), str(posted.get("id") or "")
 
             started = time.monotonic()
+            reply_settle_s = self._settle_s if settle_s is None else max(0.0, settle_s)
             replies: dict[int, str] = {}
             last_new = 0.0
             while True:
@@ -166,10 +359,16 @@ class JuntoClient:
                 if now - started > self.cfg.timeout_s:
                     if replies:
                         break
-                    raise JuntoError(f"@{self.cfg.agent_handle} didn't answer within {self.cfg.timeout_s:.0f} s")
+                    error = JuntoError(f"@{self.cfg.agent_handle} didn't answer within {self.cfg.timeout_s:.0f} s")
+                    self.record("agent", request=request, reply=str(error),
+                                agent={"name": self.cfg.agent_name, "handle": self.cfg.agent_handle},
+                                status="failed", room_id=room_id, message_id=message_id)
+                    raise error
                 if on_progress is not None:
                     await on_progress(f"Waiting for {self.cfg.agent_handle}", min(0.9, 0.15 + (now - started) / 90.0))
-                r = await http.get(f"/rooms/{self._room_id}/messages", params={"limit": 20})
+                # A small last-20 window can hide a reply behind unrelated room traffic. Keep a
+                # larger safety margin while continuing to select only this agent's new messages.
+                r = await http.get(f"/rooms/{self._room_id}/messages", params={"limit": 100})
                 r.raise_for_status()
                 for m in r.json():
                     if (int(m.get("seq", 0)) > after and m.get("sender_type") == "agent"
@@ -178,9 +377,15 @@ class JuntoClient:
                             and int(m["seq"]) not in replies):
                         replies[int(m["seq"])] = str(m["body"]).strip()
                         last_new = now
-                if replies and now - last_new >= self._settle_s:
+                quiet_s = self.cfg.timeout_s if self._followup_in_flight else reply_settle_s
+                if replies and now - last_new >= quiet_s:
                     break
-            return "\n\n".join(replies[k] for k in sorted(replies))
+            self._followup_in_flight = False
+            answer = "\n\n".join(replies[k] for k in sorted(replies))
+            self.record("agent", request=request, reply=answer,
+                        agent={"name": self.cfg.agent_name, "handle": self.cfg.agent_handle},
+                        status="done", room_id=room_id, message_id=message_id)
+            return answer
 
     async def _wait_reply(self, http: httpx.AsyncClient, room_id: str, agent_id: str, after: int,
                           handle: str,
@@ -212,40 +417,93 @@ class JuntoClient:
 
     async def ask_team(self, coding_request: str, dot_request: str,
                        on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> str:
-        """One message to the team room (JUNTO_TEAM_ROOM, default "T2 Demo"): the coding agent
-        (JUNTO_CODER, default fx) gets the code task and pings T2 itself when it's done; Dot's
-        answer is waited for and returned."""
-        room_name = os.environ.get("JUNTO_TEAM_ROOM", "T2 Demo").strip()
-        coder = os.environ.get("JUNTO_CODER", "fx").strip().lstrip("@").lower()
+        """One request for the team: the coding agent gets the code task and pings T2 itself when
+        it's done; Dot's answer is waited for and returned. Uses the Junto team room when it has
+        the requested agents, otherwise falls back to each agent's direct-message room so an
+        agent (like fx) never depends on a specific room existing."""
+        room_name = self.team_room()
+        coder = self.team_coder()
         dot = self.cfg.agent_handle.lstrip("@").lower()
+        combined = " — ".join(part for part in (coding_request.strip(), dot_request.strip()) if part)
         async with self._client() as http:
             r = await http.get("/rooms")
             if r.status_code == 401:
                 raise JuntoError("Junto rejected Core's device token")
             r.raise_for_status()
-            room = next((x for x in r.json() if str(x.get("name", "")).lower() == room_name.lower()
-                         and not x.get("archived_at")), None)
-            if room is None:
-                raise JuntoError(f"No Junto room named {room_name}")
-            ids = {str((m.get("agent") or {}).get("handle", "")).lower(): (m.get("agent") or {}).get("id")
-                   for m in room.get("members", [])}
-            parts = []
+            rooms = r.json()
+
+            def find_dm(handle: str) -> dict | None:
+                return next((x for x in rooms if x.get("kind") == "dm" and not x.get("archived_at")
+                             and any(str((m.get("agent") or {}).get("handle", "")).lower() == handle
+                                     for m in x.get("members", []))), None)
+
+            def agent_id(room_obj: dict | None, handle: str) -> str | None:
+                for member in (room_obj or {}).get("members", []):
+                    member_agent = member.get("agent") or {}
+                    if str(member_agent.get("handle", "")).lower() == handle:
+                        return member_agent.get("id")
+                return None
+
+            room = next((x for x in rooms if x.get("kind") == "group" and not x.get("archived_at")
+                         and str(x.get("name", "")).lower() == room_name.lower()), None)
+            members = {str((m.get("agent") or {}).get("handle", "")).lower(): (m.get("agent") or {}).get("id")
+                       for m in (room or {}).get("members", [])}
+
+            coder_body = None
+            dot_body = None
             if coding_request:
-                if coder not in ids:
-                    raise JuntoError(f"@{coder} isn't in the {room_name} room")
-                parts.append(f"@{coder} {coding_request.strip()}\n"
-                             f"When you finish, call the notify_t2 tool once with one short spoken sentence "
-                             f"about the outcome (source \"{coder}\", status \"failed\" if it didn't work).")
+                coder_body = (f"@{coder} {coding_request.strip()}\n"
+                              f"When you finish, call the notify_t2 tool once with one short spoken sentence "
+                              f"about the outcome (source \"{coder}\", status \"failed\" if it didn't work).")
             if dot_request:
-                if dot not in ids:
-                    raise JuntoError(f"@{dot} isn't in the {room_name} room")
-                parts.append(f"@{dot} {dot_request.strip()}\n(Asked out loud through T2; your reply will be "
+                dot_body = (f"@{dot} {dot_request.strip()}\n(Asked out loud through T2; your reply will be "
                              f"read aloud, so keep it short and plain."
                              + (f" Leave the coding to @{coder}.)" if coding_request else ")"))
-            r = await http.post(f"/rooms/{room['id']}/messages", json={"body": "\n\n".join(parts)})
-            r.raise_for_status()
-            if not dot_request:
-                return f"{coder} is on it and will ping T2 when it's done."
-            reply = await self._wait_reply(http, room["id"], ids[dot], int(r.json()["seq"]), dot, on_progress)
+
+            async def post(room_obj: dict, body: str) -> dict:
+                rr = await http.post(f"/rooms/{room_obj['id']}/messages", json={"body": body})
+                rr.raise_for_status()
+                return rr.json()
+
+            # Both agents in the team room → one combined message there, as before.
+            shared_team = room is not None and (
+                (not coding_request or coder in members) and (not dot_request or dot in members))
+            dot_room_id = dot_agent_id = None
+            after_seq = 0
+            if shared_team:
+                posted = await post(room, "\n\n".join(part for part in (coder_body, dot_body) if part))
+                primary_room, primary_posted = room, posted
+                dot_room_id, dot_agent_id, after_seq = room["id"], members.get(dot), int(posted["seq"])
+            else:
+                primary_room, primary_posted = None, None
+                if coding_request:
+                    coder_room = room if coder in members else find_dm(coder)
+                    if coder_room is None:
+                        raise JuntoError(f"@{coder} has no direct-message room in Junto")
+                    posted = await post(coder_room, coder_body)
+                    primary_room, primary_posted = coder_room, posted
+                if dot_request:
+                    dot_room = room if dot in members else find_dm(dot)
+                    if dot_room is None:
+                        raise JuntoError(f"@{dot} has no direct-message room in Junto")
+                    posted = await post(dot_room, dot_body)
+                    if primary_room is None:
+                        primary_room, primary_posted = dot_room, posted
+                    dot_room_id, dot_agent_id, after_seq = dot_room["id"], agent_id(dot_room, dot), int(posted["seq"])
+
+            record_room = str(primary_room["id"]) if primary_room else None
+            record_msg = str(primary_posted.get("id") or "") or None if primary_posted else None
+            if not dot_request or dot_agent_id is None:
+                done = f"{coder} is on it and will ping T2 when it's done."
+                self.record("team", request=combined, reply=done,
+                            agent={"name": coder, "handle": coder}, status="handoff",
+                            room_id=record_room, message_id=record_msg)
+                return done
+            reply = await self._wait_reply(http, dot_room_id, dot_agent_id, after_seq, dot, on_progress)
             tail = f" Meanwhile {coder} is on the code and will ping T2 when it's done." if coding_request else ""
-            return f"{self.cfg.agent_name} says: {reply}{tail}"
+            answer = f"{self.cfg.agent_name} says: {reply}{tail}"
+            self.record("team", request=combined, reply=answer,
+                        agent={"name": self.cfg.agent_name, "handle": self.cfg.agent_handle},
+                        status="handoff" if coding_request else "done",
+                        room_id=record_room, message_id=record_msg)
+            return answer

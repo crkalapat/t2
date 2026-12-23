@@ -16,7 +16,7 @@ from typing import AsyncIterator
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from ..audio_util import resample_pcm16
+from ..audio_util import StreamingPCM16Resampler
 from ..config import GeminiLiveCfg
 from .base import DuplexEvent, DuplexProvider, SessionContext, build_system_instructions
 
@@ -28,13 +28,16 @@ GEMINI_WS_BASE = (
 )
 
 
-def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list[str] | None = None) -> list[dict]:
+def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list[str] | None = None,
+                       coding_agent: str = "fx", team_room: str = "") -> list[dict]:
     named = ", ".join(other_agents or [])
+    room = f"'{team_room}' " if team_room else ""
+    coder = coding_agent or "fx"
     extra = [{
         "name": f"ask_{junto_agent.lower()}",
         "description": (
             f"Hand a request to {junto_agent}, the user's personal ChatGPT agent, when they ask for "
-            f"{junto_agent} or ChatGPT by name. Its answer takes 15 to 60 seconds."
+            f"{junto_agent} or ChatGPT by name. His answer takes 15 to 60 seconds."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -111,18 +114,18 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
             {
                 "name": "ask_team",
                 "description": (
-                    "Hand work to the user's team room in Junto in one go: a coding task for fx (their "
-                    "fast coding agent, working in the T2 project) and/or a request for Dot (their "
-                    "ChatGPT agent: calendar, email, web, personal stuff). Use it whenever the user "
-                    "mentions fx or 'my coding agent', or asks for fx and Dot together. fx pings T2 "
-                    "itself when its code is done; Dot's answer comes back here in 15 to 60 seconds. "
-                    "Say a quick 'on it' first."
+                    f"Hand work to the user's team room {room}in Junto in one go: a coding task for {coder} "
+                    f"(their default coding agent) and/or a request for {junto_agent or 'their personal agent'} "
+                    f"(their personal agent: calendar, email, web, personal stuff). Use it whenever the user "
+                    f"mentions {coder} or 'my coding agent', or asks for {coder} and "
+                    f"{junto_agent or 'their personal agent'} together. {coder} pings T2 when his code "
+                    f"is done; the other answer comes back here in 15 to 60 seconds. Say a quick 'on it' first."
                 ),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "coding_request": {"type": "STRING", "description": "The full coding task for fx, or empty"},
-                        "dot_request": {"type": "STRING", "description": "The full request for Dot, or empty"},
+                        "coding_request": {"type": "STRING", "description": f"The full coding task for {coder}, or empty"},
+                        "dot_request": {"type": "STRING", "description": f"The full request for {junto_agent or 'their personal agent'}, or empty"},
                     },
                 },
             },
@@ -169,6 +172,17 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
                 "parameters": {"type": "OBJECT", "properties": {}},
             },
             {
+                "name": "record_wake_words",
+                "description": (
+                    "Record 30 seconds of T2's microphone to a WAV file on the user's laptop for "
+                    "wake-word training. Only works when T2 is connected to the laptop over USB; "
+                    "otherwise say you can't save the recording. Use this when the user asks to "
+                    "record wake words, record wake-word training samples, or record themselves "
+                    "saying Franklin. During the 30 seconds they should say Franklin about eight times."
+                ),
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
                 "name": "ask_agent",
                 "description": (
                     f"Route any personal, web-search, calendar, email, notes, to-do, smart-home, "
@@ -199,6 +213,7 @@ class GeminiLiveProvider(DuplexProvider):
         self._ready = False
         self._closing = False
         self._pending_audio: list[bytes] = []
+        self._resampler = StreamingPCM16Resampler(24000, 16000)
 
     async def _send(self, payload: dict) -> None:
         if self._ws is None:
@@ -221,43 +236,49 @@ class GeminiLiveProvider(DuplexProvider):
             close_timeout=3,
         )
 
-        model_name = self.cfg.model
-        if not model_name.startswith("models/"):
-            model_name = f"models/{model_name}"
+        try:
+            model_name = self.cfg.model
+            if not model_name.startswith("models/"):
+                model_name = f"models/{model_name}"
 
-        setup_msg = {
-            "setup": {
-                "model": model_name,
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {
-                            "prebuiltVoiceConfig": {"voiceName": self.cfg.voice}
-                        }
+            setup_msg = {
+                "setup": {
+                    "model": model_name,
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "voiceConfig": {
+                                "prebuiltVoiceConfig": {"voiceName": self.cfg.voice}
+                            }
+                        },
                     },
-                },
-                "systemInstruction": {
-                    "parts": [{"text": build_system_instructions(ctx)}]
-                },
-                "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents),
-                # Transcribe the user: words, unlike mic level or T2's VAD, mean they are
-                # really talking (Core holds the session open on them)
-                "inputAudioTranscription": {},
+                    "systemInstruction": {
+                        "parts": [{"text": build_system_instructions(ctx)}]
+                    },
+                    "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents,
+                                                ctx.coding_agent, ctx.team_room),
+                    # Transcribe the user: words, unlike mic level or T2's VAD, mean they are
+                    # really talking (Core holds the session open on them)
+                    "inputAudioTranscription": {},
+                }
             }
-        }
-        await self._send(setup_msg)
+            await self._send(setup_msg)
 
-        # Seed brief conversation history after setup when resuming a follow-up
-        if ctx.history:
-            turns = []
-            for role, text in ctx.history[-12:]:
-                if text.strip():
-                    turns.append({
-                        "role": "user" if role == "user" else "model",
-                        "parts": [{"text": text.strip()}],
-                    })
-            if turns:
-                await self._send({"clientContent": {"turns": turns, "turnComplete": False}})
+            # Seed brief conversation history after setup when resuming a follow-up
+            if ctx.history:
+                turns = []
+                for role, text in ctx.history[-12:]:
+                    if text.strip():
+                        turns.append({
+                            "role": "user" if role == "user" else "model",
+                            "parts": [{"text": text.strip()}],
+                        })
+                if turns:
+                    await self._send({"clientContent": {"turns": turns, "turnComplete": False}})
+        except BaseException:
+            # Setup errors happen after ws_connect has returned a live socket.
+            await self.close("connect_failed")
+            raise
 
     async def send_audio(self, pcm16_16k: bytes) -> None:
         if self._closing or not pcm16_16k:
@@ -268,6 +289,9 @@ class GeminiLiveProvider(DuplexProvider):
             return
         # "audio", not the old "mediaChunks": current Live models ignore mediaChunks without an
         # error, so the session opens but never hears anything.
+        await self._send_audio_now(pcm16_16k)
+
+    async def _send_audio_now(self, pcm16_16k: bytes) -> None:
         await self._send({
             "realtimeInput": {
                 "audio": {
@@ -315,11 +339,14 @@ class GeminiLiveProvider(DuplexProvider):
                 ev = json.loads(raw)
 
                 if "setupComplete" in ev:
+                    # Drain at the direct-send layer while _ready stays false. Audio arriving
+                    # during an awaited write is appended and handled in FIFO order by the loop.
+                    while self._pending_audio:
+                        pending, self._pending_audio = self._pending_audio, []
+                        for chunk in pending:
+                            await self._send_audio_now(chunk)
                     self._ready = True
                     yield DuplexEvent(kind="ready")
-                    pending, self._pending_audio = self._pending_audio, []
-                    for chunk in pending:
-                        await self.send_audio(chunk)
                     continue
 
                 # Gemini's own speech detector: the user started or stopped talking
@@ -345,8 +372,9 @@ class GeminiLiveProvider(DuplexProvider):
                         if inline and str(inline.get("mimeType", "")).startswith("audio/pcm"):
                             pcm24 = base64.b64decode(inline.get("data", ""))
                             if pcm24:
-                                pcm16 = resample_pcm16(pcm24, 24000, 16000)
-                                yield DuplexEvent(kind="audio", audio_pcm16=pcm16)
+                                pcm16 = self._resampler.process(pcm24)
+                                if pcm16:
+                                    yield DuplexEvent(kind="audio", audio_pcm16=pcm16)
                         elif part.get("text"):
                             yield DuplexEvent(kind="transcript", role="assistant", text=part["text"])
 
@@ -365,4 +393,4 @@ class GeminiLiveProvider(DuplexProvider):
                 yield DuplexEvent(kind="closed", reason=f"connection_closed:{e.code}")
         finally:
             self._ready = False
-            self._closing = True
+            # Do not mark the provider closed before the server's close() call.

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+from pathlib import Path
 
 from .config import load_config
 from .server import run_server
@@ -19,7 +20,7 @@ from .usb_bridge import UsbAutoConnector
 from .wake_confirm import WakeConfirmer
 
 
-async def _run_all(cfg, enable_usb: bool, usb_port: str, ui_port: int) -> None:
+async def _run_all(cfg, enable_usb: bool, usb_port: str, ui_port: int, env_path: Path | None = None) -> None:
     confirmer = WakeConfirmer(cfg.wake, wake_word=cfg.name)
     sessions: set = set()       # live T2 sessions over Wi-Fi and USB, for agent notifications
     tasks = [asyncio.create_task(run_server(cfg, wake_confirmer=confirmer, shared_sessions=sessions))]
@@ -27,7 +28,7 @@ async def _run_all(cfg, enable_usb: bool, usb_port: str, ui_port: int) -> None:
         usb = UsbAutoConnector(cfg, fixed_port=usb_port, wake_confirmer=confirmer, sessions=sessions)
         tasks.append(asyncio.create_task(usb.run()))
         if ui_port > 0:
-            ui = SetupHttpServer(cfg, usb, host="127.0.0.1", port=ui_port)
+            ui = SetupHttpServer(cfg, usb, host="127.0.0.1", port=ui_port, env_path=env_path)
             tasks.append(asyncio.create_task(ui.run()))
     await asyncio.gather(*tasks)
 
@@ -54,8 +55,9 @@ def main() -> None:
     if args.mode:
         cfg.voice_mode = args.mode
 
+    env_path = Path(args.config).expanduser().resolve().parent / ".env"
     try:
-        asyncio.run(_run_all(cfg, enable_usb=not args.no_usb, usb_port=args.usb_port, ui_port=args.ui_port))
+        asyncio.run(_run_all(cfg, enable_usb=not args.no_usb, usb_port=args.usb_port, ui_port=args.ui_port, env_path=env_path))
     except KeyboardInterrupt:
         pass
 

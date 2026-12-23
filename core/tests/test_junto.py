@@ -6,6 +6,21 @@ import pytest
 from franklin.config import JuntoCfg
 from franklin.junto import JuntoClient, JuntoError
 
+
+@pytest.fixture(autouse=True)
+def _reset_junto_state():
+    JuntoClient._t2 = {}
+    JuntoClient._recent = []
+    JuntoClient._reporter = None
+    JuntoClient.status_provider = None
+    JuntoClient.on_settings = None
+    yield
+    JuntoClient._t2 = {}
+    JuntoClient._recent = []
+    JuntoClient._reporter = None
+    JuntoClient.status_provider = None
+    JuntoClient.on_settings = None
+
 ROOM = {"id": "r1", "kind": "dm", "archived_at": None,
         "members": [{"agent": {"id": "a-dot", "handle": "dot"}}]}
 
@@ -20,7 +35,7 @@ def _hub(replies_after_polls: int, reply_bodies: list[str]):
             return httpx.Response(200, json=[{"id": "r0", "kind": "group", "members": []}, ROOM])
         if request.method == "POST" and request.url.path == "/api/v1/rooms/r1/messages":
             state["posted"] = json.loads(request.content)["body"]
-            return httpx.Response(201, json={"seq": 10})
+            return httpx.Response(201, json={"seq": 10, "id": "m-10"})
         if request.method == "GET" and request.url.path == "/api/v1/rooms/r1/messages":
             state["polls"] += 1
             msgs = [{"seq": 9, "sender_type": "agent", "sender_agent_id": "a-dot", "body": "old", "streaming": False},
@@ -88,3 +103,175 @@ async def test_tell_posts_without_waiting(monkeypatch):
     client = JuntoClient(JuntoCfg(), transport=transport)
     await client.tell("Actually, don't use Hermes for the calendar.")
     assert state["posted"] == "Actually, don't use Hermes for the calendar."
+
+
+def _agents():
+    return [
+        {"id": "a-claude", "handle": "claude-code", "name": "Claude Code", "kind": "claude-code"},
+        {"id": "a-fx", "handle": "fx", "name": "fx", "kind": "fx"},
+        {"id": "a-dot", "handle": "dot", "name": "Dot", "kind": "dot"},
+    ]
+
+
+def test_agent_settings_filter_allowed_and_pick_coding_default(monkeypatch):
+    JuntoClient._t2 = {
+        "default_agent": "dot",
+        "default_coding_agent": "fx",
+        "agents_allowed": ["dot", "fx"],
+        "agents": _agents(),
+    }
+    client = JuntoClient(JuntoCfg())
+    assert client.agent_names() == ["fx", "Dot"]
+    assert client.find_agent("Claude Code") is None
+    assert client.find_agent("fx")["handle"] == "fx"
+    assert client.default_agent()["handle"] == "dot"
+    assert client.default_coding_agent()["handle"] == "fx"
+    # Turning fx off removes both the named lookup and the coding default.
+    JuntoClient._t2 = {**JuntoClient._t2, "agents_allowed": ["dot"]}
+    assert client.find_agent("fx") is None
+    assert client.default_coding_agent() is None
+
+
+def test_team_room_and_coder_come_from_junto_settings(monkeypatch):
+    monkeypatch.setenv("JUNTO_TEAM_ROOM", "Env Room")
+    monkeypatch.setenv("JUNTO_CODER", "envcoder")
+    JuntoClient._t2 = {
+        "default_coding_agent": "claude-code",
+        "team_room": "Build Room",
+        "agents_allowed": ["claude-code"],
+        "agents": _agents(),
+    }
+    client = JuntoClient(JuntoCfg())
+    assert client.team_room() == "Build Room"
+    assert client.team_coder() == "claude-code"
+    # Without a Default coding agent in Junto, Core falls back to its env/default.
+    JuntoClient._t2 = {**JuntoClient._t2, "default_coding_agent": None, "team_room": None}
+    assert client.team_room() == "Env Room"
+    assert client.team_coder() == "envcoder"
+
+
+@pytest.mark.asyncio
+async def test_report_sends_status_and_recent_conversations(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    reports = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/v1/t2/core":
+            reports.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    JuntoClient.status_provider = lambda: {"voice_mode": "duplex", "device_count": 1, "transports": ["usb"]}
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(handler))
+    JuntoClient.record("agent", request="what's due?", reply="Nothing today.",
+                       agent={"name": "Dot", "handle": "dot"}, status="done")
+    await client.report()
+    assert len(reports) == 1
+    assert reports[0]["status"] == {"voice_mode": "duplex", "device_count": 1, "transports": ["usb"]}
+    [entry] = reports[0]["conversations"]
+    assert entry["kind"] == "agent"
+    assert entry["request"] == "what's due?"
+    assert entry["reply"] == "Nothing today."
+    assert entry["agent"] == {"name": "Dot", "handle": "dot"}
+    assert entry["status"] == "done"
+    assert isinstance(entry["at"], int) and entry["id"]
+
+
+def test_light_strips_settings_and_agent_matching(monkeypatch):
+    JuntoClient._t2 = {
+        "light_strips": [
+            {"slot": 2, "handle": "dot", "name": "Dot", "color": "#6D45D8"},
+            {"slot": 0, "handle": "fx", "name": "fx", "color": "#3B82F6"},
+            {"slot": 0, "handle": "echo", "name": "Echo", "color": "#000000"},   # duplicate slot ignored
+        ],
+    }
+    client = JuntoClient(JuntoCfg())
+    strips = client.light_strips()
+    assert [(s["slot"], s["handle"]) for s in strips] == [(0, "fx"), (2, "dot")]
+    assert client.strip_slot_for("fx") == 0
+    assert client.strip_slot_for("Claude Code") is None
+    assert client.strip_slot_for("Dot") == 2
+    assert JuntoClient.strip_rgb("#3B82F6") == (59, 130, 246)
+    assert JuntoClient.strip_rgb("not-a-color") == (91, 100, 114)
+
+
+def test_light_strip_prefers_exact_agent_over_prefix(monkeypatch):
+    monkeypatch.setattr(JuntoClient, "_t2", {"light_strips": [
+        {"slot": 0, "handle": "codex"},
+        {"slot": 1, "handle": "codex-mini"},
+    ]})
+    client = JuntoClient(JuntoCfg())
+    assert client.strip_slot_for("Codex Mini") == 1
+    assert client.strip_slot_for("Codex") == 0
+    assert client.strip_slot_for("Code") is None
+
+
+@pytest.mark.asyncio
+async def test_settings_poll_calls_the_strips_hook(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/t2":
+            return httpx.Response(200, json={"light_strips": [{"slot": 1, "handle": "fx"}]})
+        return httpx.Response(200, json={"ok": True})
+
+    async def hook() -> None:
+        calls.append(dict(JuntoClient._t2))
+
+    JuntoClient.on_settings = hook
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(handler))
+    await client._refresh_settings_once()
+    assert calls and calls[0]["light_strips"][0]["handle"] == "fx"
+    # The same settings again are not a change, so the hook isn't called twice.
+    await client._refresh_settings_once()
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_ask_records_the_conversation(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    transport, _ = _hub(1, ["Friday at 8."])
+    client = JuntoClient(JuntoCfg(), transport=transport, poll_s=0.01, settle_s=0.01)
+    await client.ask("When is the show?")
+    [entry] = JuntoClient._recent
+    assert entry["request"] == "When is the show?"
+    assert entry["reply"] == "Friday at 8."
+    assert entry["agent"] == {"name": "Dot", "handle": "dot"}
+    assert entry["status"] == "done"
+    assert entry["room_id"] == "r1"
+    assert entry["message_id"] == "m-10"
+
+
+@pytest.mark.asyncio
+async def test_ask_team_falls_back_to_direct_messages_when_team_room_is_missing(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    posts: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v1/rooms":
+            return httpx.Response(200, json=[
+                {"id": "dm-fx", "kind": "dm", "archived_at": None,
+                 "members": [{"agent": {"id": "a-fx", "handle": "fx"}}]},
+                {"id": "dm-dot", "kind": "dm", "archived_at": None,
+                 "members": [{"agent": {"id": "a-dot", "handle": "dot"}}]},
+            ])
+        if request.method == "POST":
+            posts.append((request.url.path, json.loads(request.content)["body"]))
+            return httpx.Response(201, json={"seq": 7 + len(posts), "id": f"m-{len(posts)}"})
+        if request.method == "GET" and request.url.path.endswith("/messages"):
+            return httpx.Response(200, json=[{
+                "seq": 20, "sender_type": "agent", "sender_agent_id": "a-dot",
+                "body": "Nothing due today.", "streaming": False,
+            }])
+        return httpx.Response(404)
+
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.01)
+    answer = await client.ask_team("fix the tests", "what is due?")
+    assert "Nothing due today." in answer
+    paths = [path for path, _ in posts]
+    assert "/api/v1/rooms/dm-fx/messages" in paths
+    assert "/api/v1/rooms/dm-dot/messages" in paths
+    [entry] = [e for e in JuntoClient._recent if e["kind"] == "team"]
+    assert entry["room_id"] in ("dm-fx", "dm-dot")
+    assert entry["message_id"] in ("m-1", "m-2")

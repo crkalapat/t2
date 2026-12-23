@@ -68,38 +68,43 @@ class OpenAILiveProvider(DuplexProvider):
             close_timeout=3,
         )
 
-        items: list[dict] = []
-        for role, text in ctx.history[-24:]:
-            if not text.strip():
-                continue
-            part_type = "input_text" if role == "user" else "output_text"
-            items.append({
-                "type": "message",
-                "role": "user" if role == "user" else "assistant",
-                "content": [{"type": part_type, "text": text.strip()}],
-            })
-        if ctx.follow_up:
-            items.append({
-                "type": "message",
-                "role": "developer",
-                "content": [{"type": "input_text", "text": FOLLOW_UP_NOTE}],
-            })
+        try:
+            items: list[dict] = []
+            for role, text in ctx.history[-24:]:
+                if not text.strip():
+                    continue
+                part_type = "input_text" if role == "user" else "output_text"
+                items.append({
+                    "type": "message",
+                    "role": "user" if role == "user" else "assistant",
+                    "content": [{"type": part_type, "text": text.strip()}],
+                })
+            if ctx.follow_up:
+                items.append({
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": FOLLOW_UP_NOTE}],
+                })
 
-        session_cfg: dict = {
-            "model": self.cfg.model,
-            "instructions": build_system_instructions(ctx),
-            "audio": {
-                "format": {"type": "audio/pcm", "rate": 16000},
-                "output": {"voice": self.cfg.voice},
-            },
-            "delegation": {"type": "client", "acknowledgement_delay_ms": self.cfg.ack_delay_ms},
-            "store": False,
-            "safety_identifier": "t2-voice-puck",
-        }
-        if items:
-            session_cfg["input"] = items
+            session_cfg: dict = {
+                "model": self.cfg.model,
+                "instructions": build_system_instructions(ctx),
+                "audio": {
+                    "format": {"type": "audio/pcm", "rate": 16000},
+                    "output": {"voice": self.cfg.voice},
+                },
+                "delegation": {"type": "client", "acknowledgement_delay_ms": self.cfg.ack_delay_ms},
+                "store": False,
+                "safety_identifier": "t2-voice-puck",
+            }
+            if items:
+                session_cfg["input"] = items
 
-        await self._send({"type": "session.start", "session": session_cfg})
+            await self._send({"type": "session.start", "session": session_cfg})
+        except BaseException:
+            # A socket opened before setup failed must not be leaked to the OS.
+            await self.close("connect_failed")
+            raise
 
     async def send_audio(self, pcm16_16k: bytes) -> None:
         if self._closing or not pcm16_16k:
@@ -108,6 +113,9 @@ class OpenAILiveProvider(DuplexProvider):
             if len(self._pending_audio) < 400:
                 self._pending_audio.append(pcm16_16k)
             return
+        await self._send_audio_now(pcm16_16k)
+
+    async def _send_audio_now(self, pcm16_16k: bytes) -> None:
         await self._send({
             "type": "session.input_audio.append",
             "audio": base64.b64encode(pcm16_16k).decode("ascii"),
@@ -153,11 +161,15 @@ class OpenAILiveProvider(DuplexProvider):
                 t = ev.get("type", "")
 
                 if t == "session.started":
+                    # Keep send_audio() buffering while each pending drain awaits. New chunks
+                    # join _pending_audio, and the loop sends them after all older audio. There
+                    # is no await between the final empty check and publishing readiness.
+                    while self._pending_audio:
+                        pending, self._pending_audio = self._pending_audio, []
+                        for chunk in pending:
+                            await self._send_audio_now(chunk)
                     self._ready = True
                     yield DuplexEvent(kind="ready")
-                    pending, self._pending_audio = self._pending_audio, []
-                    for chunk in pending:
-                        await self.send_audio(chunk)
 
                 elif t == "session.output_audio.delta":
                     pcm = base64.b64decode(ev.get("delta", ""))
@@ -200,4 +212,5 @@ class OpenAILiveProvider(DuplexProvider):
                 yield DuplexEvent(kind="closed", reason=f"connection_closed:{e.code}")
         finally:
             self._ready = False
-            self._closing = True
+            # The server calls close() after the reader exits; leave the socket
+            # closable instead of making close() return early here.

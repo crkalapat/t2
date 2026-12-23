@@ -17,6 +17,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Awaitable, Callable
 
 import httpx
@@ -32,10 +33,65 @@ WMO_CODES = {
 }
 
 NUM_WORDS = {
-    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
-    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
-    "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "forty five": 45, "sixty": 60,
+    "a": 1, "an": 1, "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+    "seventy": 70, "eighty": 80, "ninety": 90,
 }
+_NUMBER_WORD_PATTERN = "|".join(
+    (*NUM_WORDS, "hundred", "thousand", "and", "point", "million", "billion")
+)
+_DURATION_PATTERN = re.compile(
+    rf"(?<![\w.,/])((?:\d+(?:\.\d+)?|\.\d+|{_NUMBER_WORD_PATTERN})"
+    rf"(?:[ -]+(?:{_NUMBER_WORD_PATTERN}))*)[ -]*"
+    r"(hours?|hrs?|minutes?|mins?|seconds?|secs?)\b"
+)
+
+
+def _number_under_100(tokens: list[str]) -> int | None:
+    if len(tokens) == 1 and tokens[0] in NUM_WORDS:
+        return NUM_WORDS[tokens[0]]
+    if (len(tokens) == 2 and 20 <= NUM_WORDS.get(tokens[0], 0) <= 90
+            and 1 <= NUM_WORDS.get(tokens[1], 0) <= 9):
+        return NUM_WORDS[tokens[0]] + NUM_WORDS[tokens[1]]
+    return None
+
+
+def _number_under_1000(tokens: list[str]) -> int | None:
+    if "hundred" not in tokens:
+        return _number_under_100(tokens) if "and" not in tokens else None
+    if tokens.count("hundred") != 1:
+        return None
+    split = tokens.index("hundred")
+    hundreds = _number_under_100(tokens[:split])
+    if hundreds is None or not 1 <= hundreds <= 9:
+        return None
+    tail = tokens[split + 1:]
+    if tail and tail[0] == "and":
+        tail = tail[1:]
+    remainder = _number_under_100(tail) if tail else 0
+    if remainder is None:
+        return None
+    return hundreds * 100 + remainder
+
+
+def _parse_number_words(raw: str) -> int | None:
+    tokens = raw.replace("-", " ").split()
+    if tokens.count("thousand") > 1:
+        return None
+    if "thousand" in tokens:
+        split = tokens.index("thousand")
+        thousands = _number_under_1000(tokens[:split])
+        tail = tokens[split + 1:]
+        if tail and tail[0] == "and":
+            tail = tail[1:]
+        remainder = _number_under_1000(tail) if tail else 0
+        if thousands is None or thousands == 0 or remainder is None:
+            return None
+        return thousands * 1000 + remainder
+    return _number_under_1000(tokens)
 
 
 def spoken_duration(seconds: int) -> str:
@@ -53,28 +109,39 @@ def spoken_duration(seconds: int) -> str:
 
 
 def parse_duration_seconds(text: str) -> int | None:
-    """Parse phrases like '5 minutes', 'ten seconds', 'an hour and a half', '1 hour 20 minutes'."""
-    t = text.lower().replace("-", " ")
+    """Parse positive decimal or English-number durations without accepting numeric fragments."""
+    t = text.lower()
+    if re.search(r"\b(?:minus|negative)\b|(?<!\w)[-−–—]\s*[\w.]", t):
+        return None
     if "half an hour" in t or "half hour" in t:
         return 1800
     if "an hour and a half" in t or "hour and a half" in t:
         return 5400
+    # Conjunctions join duration components; they do not belong to the following number.
+    t = re.sub(r"\b(hours?|hrs?|minutes?|mins?|seconds?|secs?)\s+and\s+", r"\1 ", t)
 
-    total = 0
+    total = Decimal(0)
     found = False
-    for m in re.finditer(r"\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|"
-                         r"eleven|twelve|fifteen|twenty|thirty|forty five|forty|sixty)\s*"
-                         r"(hours?|hrs?|minutes?|mins?|seconds?|secs?)\b", t):
-        raw_n, unit = m.group(1), m.group(2)
-        n = int(raw_n) if raw_n.isdigit() else NUM_WORDS.get(raw_n, 0)
-        if unit.startswith("h"):
-            total += n * 3600
-        elif unit.startswith("m"):
-            total += n * 60
+    for match in _DURATION_PATTERN.finditer(t):
+        raw_n, unit = match.group(1).strip(), match.group(2)
+        if re.fullmatch(r"(?:\d+(?:\.\d+)?|\.\d+)", raw_n):
+            number = Decimal(raw_n)
         else:
-            total += n
+            words = _parse_number_words(raw_n)
+            if words is None:
+                return None
+            number = Decimal(words)
+        if number <= 0:
+            return None
+        if unit.startswith("h"):
+            total += number * 3600
+        elif unit.startswith("m"):
+            total += number * 60
+        else:
+            total += number
         found = True
-    return total if found and total > 0 else None
+    seconds = int(total)
+    return seconds if found and seconds > 0 else None
 
 
 def parse_alarm_seconds_from_now(text: str, now: dt.datetime | None = None) -> tuple[int, str] | None:
@@ -151,12 +218,14 @@ class LocalSkills:
             now = time.time()
             for r in list(self.reminders):
                 if not r.fired and now >= r.due_ts:
-                    r.fired = True
-                    if self.on_reminder:
-                        try:
+                    try:
+                        if self.on_reminder:
                             await self.on_reminder(r.text)
-                        except Exception:
-                            log.exception("reminder callback failed")
+                    except Exception:
+                        # A reconnect or temporary TTS failure must not erase the reminder.
+                        log.exception("reminder callback failed; will retry")
+                        continue
+                    r.fired = True
             self.reminders = [r for r in self.reminders if not r.fired]
 
     # ── Structured tool entry points (used by Gemini Live / OpenAI tools / classic match) ──
@@ -172,7 +241,7 @@ class LocalSkills:
                 else:
                     gr = await client.get(
                         "https://geocoding-api.open-meteo.com/v1/search",
-                        params={"name": loc.split(",")[0].strip(), "count": 1, "language": "en"},
+                        params={"name": loc, "count": 1, "language": "en"},
                     )
                     gr.raise_for_status()
                     results = gr.json().get("results") or []
@@ -237,6 +306,8 @@ class LocalSkills:
         )
 
     def set_alarm(self, seconds_from_now: int, display_time: str, label: str = "Alarm") -> SkillResult:
+        if seconds_from_now <= 0:
+            return SkillResult(True, "When should I set the alarm for?")
         return SkillResult(
             True,
             f"Alarm set for {display_time}.",
@@ -295,7 +366,12 @@ class LocalSkills:
 
         # Timers
         if re.search(r"\b(cancel|stop|delete|clear)\b.*\btimer", t):
-            return self.cancel_timer()
+            m_cancel = re.search(r"\b(?:cancel|stop|delete|clear)\b(.*?)\btimers?\b", t)
+            raw_label = m_cancel.group(1).strip(" :'-") if m_cancel else ""
+            label = re.sub(r"^(?:(?:the|my|a|an)\s+)+", "", raw_label).strip()
+            if not label or re.fullmatch(r"(?:all|every)(?: the)?", label):
+                label = ""
+            return self.cancel_timer(label)
         if re.search(r"\bhow (much time|long)( is)? left\b", t):
             now = time.time()
             active = [(lbl, int(due - now)) for lbl, due in self.timers if due > now]

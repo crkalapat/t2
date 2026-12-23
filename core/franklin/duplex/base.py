@@ -23,6 +23,8 @@ class SessionContext:
     history: list[tuple[str, str]] = field(default_factory=list)
     junto_agent: str = ""        # e.g. "Dot": an agent in the user's Junto that ask_junto_agent reaches
     other_agents: list[str] = field(default_factory=list)   # agents the user can name: "ask Claude Code ..."
+    coding_agent: str = "fx"     # Junto's default coding agent for ask_team
+    team_room: str = ""          # Junto room name for ask_team, if set
 
 
 @dataclass
@@ -45,10 +47,10 @@ def build_system_instructions(ctx: SessionContext) -> str:
     units = f" Use {ctx.units} units." if ctx.units else ""
     extra = f"\n{ctx.extra_instructions}" if ctx.extra_instructions else ""
     junto = (
-        f"\n\nThe user also has {ctx.junto_agent}, their personal ChatGPT agent (it knows their ChatGPT "
+        f"\n\nThe user also has {ctx.junto_agent}, their personal ChatGPT agent (he knows their ChatGPT "
         f"chats, plans and schedule). When they ask for {ctx.junto_agent} or ChatGPT by name, use "
-        f"ask_{ctx.junto_agent.lower()} with their full request; say you're asking {ctx.junto_agent}, as its "
-        f"answers take 15 to 60 seconds, then read its answer back in your own words."
+        f"ask_{ctx.junto_agent.lower()} with their full request; say you're asking {ctx.junto_agent}, as his "
+        f"answers take 15 to 60 seconds, then read his answer back in your own words."
     ) if ctx.junto_agent else ""
     return (
         f"You are {ctx.assistant_name}, the voice of T2: a compact, screenless voice puck on the user's desk. "
@@ -66,7 +68,8 @@ def build_system_instructions(ctx: SessionContext) -> str:
         f"For practically everything else—personal tasks, calendar, email, files, research, web lookups, coding, "
         f"multi-step actions, or anything about the user—route straight to {ctx.agent_name} right away. "
         "Never claim a delegated action succeeded until the backend result confirms it. "
-        "Before anything irreversible, ask one short yes/no confirmation question first."
+        "Before anything irreversible, ask one short yes/no confirmation question first. "
+        "When you refer to any AI agent, always use 'he' and male pronouns (he/him/his), never 'she' or 'her'."
         f"{junto}"
         f"{extra}"
     ).strip()
