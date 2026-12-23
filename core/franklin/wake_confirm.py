@@ -41,6 +41,9 @@ class WakeConfirmResult:
     reason: str = ""
 
 
+QUIET_OWW_THRESHOLD = 0.95    # the word model must be this sure when Silero hears nobody
+
+
 class WakeConfirmer:
     """Thread-safe Stage-2 wake verifier using ONNX Runtime + Sherpa-ONNX + Silero VAD."""
 
@@ -204,7 +207,7 @@ class WakeConfirmer:
 
         pcm_i16 = self._np.frombuffer(pcm16_bytes[: n_samples * 2], dtype=self._np.int16)
 
-        # 1. Silero voice check first on non-barge-in wakes (fast-rejects empty-room noise!).
+        # 1. Silero voice check first on non-barge-in wakes, so sherpa never sees empty-room noise.
         # T2's mic is quiet, and Silero finds no speech at all in a "Franklin" said from across
         # the room, so it hears the clip boosted the same way the live model does.
         if self.cfg.speech_gain_db:
@@ -212,7 +215,11 @@ class WakeConfirmer:
             speech_ms = self._run_silero_speech_ms(self._np.frombuffer(boosted, dtype=self._np.int16))
         else:
             speech_ms = self._run_silero_speech_ms(pcm_i16)
-        if not barge_in and speech_ms < self.cfg.speech_min_ms:
+        quiet = not barge_in and speech_ms < self.cfg.speech_min_ms
+        # Silero misses a softly said "Franklin" that the word model is certain of, and noise without
+        # speech doesn't fool that model (0 of 1,430 ESC-50 clips), so it can overrule Silero.
+        oww_score = self._run_oww(pcm_i16, hold_frames=max(1, self.cfg.oww_frames)) if quiet else 0.0
+        if quiet and oww_score < max(QUIET_OWW_THRESHOLD, self.cfg.oww_threshold):
             ms = (time.monotonic() - t0) * 1000.0
             res = WakeConfirmResult(
                 accepted=False, speech_ms=speech_ms, elapsed_ms=ms, reason="no_speech",
@@ -226,7 +233,8 @@ class WakeConfirmer:
         # 2. Custom Nov 24 openWakeWord "franklin.onnx"
         thr = self.cfg.barge_in_threshold if barge_in else self.cfg.oww_threshold
         frames = max(1, self.cfg.oww_frames - (1 if barge_in else 0))
-        oww_score = self._run_oww(pcm_i16, hold_frames=frames)
+        if not quiet:
+            oww_score = self._run_oww(pcm_i16, hold_frames=frames)
 
         # 3. Sherpa KWS (runs only if openWakeWord didn't already clearly pass -> saves ~10 ms!)
         sherpa_hit = False

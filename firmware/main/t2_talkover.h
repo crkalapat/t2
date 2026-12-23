@@ -36,6 +36,7 @@ typedef struct {
 
 typedef struct {
     float leak_db;              /* cleaned mic minus speaker reference: learned, near its loudest */
+    float loud_db;              /* how loud T2 has been playing lately */
     bool  learned;
     int   learn_ms;             /* playback heard so far while learning the first estimate */
     float ref[T2_TALK_REF_FRAMES];  /* recent speaker levels: the mic hears them a little later */

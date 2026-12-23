@@ -104,3 +104,20 @@ def test_an_announcement_only_dips(lib):
     assert t2.play(3, voice=-42) is None
     assert t2.dips == 1 and t2.ducked
     assert t2.play(2) is None and not t2.ducked
+
+
+def test_noise_between_its_words_doesnt_pass_for_echo(lib):
+    """A loud room while the speaker is nearly silent was learned as T2's echo, and hid softer voices."""
+    stopped = 0
+    for seed in range(40):
+        t2 = T2(lib, seed)
+        for _ in range(3):
+            assert t2.play(6) is None
+            for i in range(18):                     # T2's last syllable fades out; bells are ringing
+                t2.ms += FRAME_MS
+                lib.t2_talkover_step(t2.t, -42 + t2.rng.gauss(0, 3), -50 - i * 0.6, t2.rng.random() < 0.3,
+                                     FRAME_MS, True, t2.ms)
+            lib.t2_talkover_reset(t2.t)
+        t2.play(2)
+        stopped += t2.play(1.4, voice=-44) is not None
+    assert stopped >= 36, stopped

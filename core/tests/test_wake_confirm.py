@@ -148,7 +148,7 @@ async def test_session_stage2_rejects_false_wake_without_billing():
         json.dumps({"type": "hello", "mode": "duplex"}),
         json.dumps({"type": "wake", "source": "voice", "follow_up": False, "barge_in": False, "preroll_ms": 1400}),
         noise,
-    ])
+    ], wait_for=lambda: any(isinstance(m, str) and "wake_reject" in m for m in ws.sent))
     cfg = CoreConfig(voice_mode="duplex", duplex=DuplexCfg(linger_s=60, standby_s=0))
     session = T2DeviceSession(ws, cfg, duplex_factory=lambda: duplex, wake_confirmer=confirmer)
     await session.run()
@@ -181,3 +181,15 @@ async def test_session_stage2_accepts_real_franklin_and_forwards_preroll():
     assert len(b"".join(duplex.audio_chunks)) == len(clip)
     sent_types = [json.loads(m).get("type") for m in ws.sent if isinstance(m, str)]
     assert "wake_reject" not in sent_types
+
+
+@pytest.mark.parametrize("score,accepted", [(1.0, True), (0.94, False)])
+def test_a_soft_franklin_counts_even_when_silero_hears_no_speech(monkeypatch, score, accepted):
+    confirmer = WakeConfirmer(CoreConfig().wake)
+    if not confirmer.ready:
+        pytest.skip("needs the wake models")
+    monkeypatch.setattr(confirmer, "_run_silero_speech_ms", lambda pcm: 0)
+    monkeypatch.setattr(confirmer, "_run_oww", lambda pcm, hold_frames: score)
+    monkeypatch.setattr(confirmer, "_run_sherpa", lambda pcm: pytest.fail("noise must not reach sherpa"))
+    result = confirmer.verify(bytes(44800))
+    assert result.accepted is accepted and result.reason == ("oww" if accepted else "no_speech")
