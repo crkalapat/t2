@@ -7,13 +7,23 @@
 #include <string.h>
 
 #define QUIET_DB        -96.0f
-#define MIN_TALK_DB     -56.0f  /* Quieter than this isn't someone talking to T2 (voices: -49 to -30) */
-#define OVER_LEAK_DB    5.0f    /* This much louder than the leak explains */
+#define MIN_TALK_DB     -65.0f  /* Quieter than this isn't someone talking to T2 (5 ft away: about -60; the room: -73) */
+#define MIN_DIPPED_DB   -68.0f  /* ...while turned down, when its softer syllables can be heard too */
+#define OVER_LEAK_DB    3.0f    /* This much louder than the leak explains */
 #define LOUD_RANGE_DB   10.0f   /* Learn the leak only while T2 is about as loud as it gets */
 #define LOUD_FALL_DB_S  3.0f
 #define FIRST_LEARN_MS  700     /* Playback to hear before trusting the leak after power-on */
-#define SUSPECT_MS      130     /* This much of it: turn down and listen */
+#define STALE_MS        800     /* T2 loud this long without that much leak: the canceller got better, so relearn */
+#define STALE_DB        4.0f
+#define STALE_FALL_DB_S 8.0f
+#define SUSPECT_MS      96      /* This much of it: turn down and listen */
 #define SUSPECT_MAX_MS  260
+#define ECHO_DROP_DB    10.0f   /* Turning down 18 dB takes echo down this much at least; a person stays as loud */
+#define ROOM_START_DB   -75.0f
+#define ROOM_MARGIN_DB  4.0f    /* In a noisy room, only someone louder than its noise stops T2 */
+#define ROOM_UP_DB_S    2.0f
+#define ONSET_MS        700     /* A reply's first sound gets past the canceller; nobody interrupts it this early */
+#define VOLUME_UP_DB    6.0f    /* The volume went up: the speaker leaks differently now, so learn it again */
 #define SETTLE_MS       70      /* The turned-down echo is still arriving */
 #define CONFIRM_MS      130     /* Talking heard while turned down: it's a person */
 #define GIVE_UP_MS      650
@@ -23,16 +33,25 @@
 void t2_talkover_init(t2_talkover_t *t)
 {
     memset(t, 0, sizeof(*t));
-    t->leak_db = t->loud_db = QUIET_DB;
+    t->leak_db = t->loud_db = t->learned_at_db = QUIET_DB;
+    t->room_db = ROOM_START_DB;
     for (int i = 0; i < T2_TALK_REF_FRAMES; i++) t->ref[i] = QUIET_DB;
 }
 
 void t2_talkover_reset(t2_talkover_t *t)
 {
-    t->over_ms = t->dip_ms = t->talk_ms = t->rest_ms = 0;
+    t->over_ms = t->dip_ms = t->talk_ms = t->rest_ms = t->play_ms = 0;
     t->dipped = false;
     t->heard = (t2_talk_heard_t){ .ref_db = QUIET_DB };
     for (int i = 0; i < T2_TALK_REF_FRAMES; i++) t->ref[i] = QUIET_DB;
+}
+
+void t2_talkover_room(t2_talkover_t *t, float mic_db, int frame_ms)
+{
+    /* Settles where 1 frame in 10 is louder */
+    float step = ROOM_UP_DB_S * (float)frame_ms / 1000.0f;
+    t->room_db += mic_db > t->room_db ? step : -step / 9.0f;
+    if (t->room_db < ROOM_START_DB) t->room_db = ROOM_START_DB;
 }
 
 /* The leak only shows while T2 is loud. In the gaps between its words the mic hears the room, and next to a
@@ -48,6 +67,10 @@ static void learn(t2_talkover_t *t, float leak, bool louder, int frame_ms)
     /* Settles where 1 frame in 20 is louder */
     float step = (float)frame_ms / 100.0f;
     t->leak_db += leak > t->leak_db ? step : -step / 19.0f;
+    /* After a restart the canceller needs about 6 s of playback to learn the room, and its echo falls by
+     * 25 dB: follow it down quickly instead of expecting the old one for a minute */
+    t->stale_ms = leak > t->leak_db - STALE_DB ? 0 : t->stale_ms + frame_ms;
+    if (t->stale_ms > STALE_MS) t->leak_db -= STALE_FALL_DB_S * (float)frame_ms / 1000.0f;
 }
 
 t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, bool vad_speech,
@@ -61,12 +84,20 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
     }
 
     const bool louder = ref > t->loud_db + 3.0f;
+    if (t->learned && ref > t->learned_at_db + VOLUME_UP_DB) {
+        t->learned = false;
+        t->learn_ms = t->over_ms = 0;
+    }
+    if (!t->learned && ref > t->learned_at_db) t->learned_at_db = ref;
     t->loud_db -= LOUD_FALL_DB_S * (float)frame_ms / 1000.0f;
     if (ref > t->loud_db) t->loud_db = ref;
 
     const bool was_learned = t->learned;
     float expected = ref + t->leak_db;
-    bool over = was_learned && vad_speech && mic_db > MIN_TALK_DB && mic_db > expected + OVER_LEAK_DB;
+    if (t->play_ms < ONSET_MS) t->play_ms += frame_ms;
+    bool over = was_learned && t->play_ms >= ONSET_MS && vad_speech && mic_db > (t->dipped ? MIN_DIPPED_DB : MIN_TALK_DB)
+                && mic_db > t->room_db + ROOM_MARGIN_DB && (!t->dipped || mic_db > t->suspect_db - ECHO_DROP_DB)
+                && mic_db > expected + OVER_LEAK_DB;
 
     if (ref_db > t->heard.ref_db) t->heard.ref_db = ref_db;
     if (mic_db > MIN_TALK_DB) {
@@ -102,7 +133,11 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
 
     if (t->rest_ms > 0) t->rest_ms -= frame_ms;
     if (over) {
-        if (t->over_ms == 0) t->suspect_since_ms = now_ms;
+        if (t->over_ms == 0) {
+            t->suspect_since_ms = now_ms;
+            t->suspect_db = mic_db;
+        }
+        t->suspect_db += 0.3f * (mic_db - t->suspect_db);
         t->over_ms += frame_ms;
         if (t->over_ms > SUSPECT_MAX_MS) t->over_ms = SUSPECT_MAX_MS;
         if (t->over_ms >= SUSPECT_MS && t->rest_ms <= 0) {

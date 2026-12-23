@@ -107,6 +107,7 @@ static volatile bool s_wake_dip = false;
 static volatile bool s_talk_dip = false;
 static volatile int64_t s_cut_until_us = 0;
 static t2_talkover_t s_talkover;
+#define TALK_OVER_VAD_DB    -68.0f
 static volatile int s_talkover_ms = 0;
 static t2_audio_meters_t s_meters = { -96.0f, -96.0f, -96.0f, -96.0f, false };
 
@@ -351,6 +352,8 @@ static void audio_fetch_task(void *arg)
             if (reply_start_us == 0) {
                 reply_start_us = now_us;
                 t2_talkover_reset(&s_talkover);
+                /* Someone 5 ft away averages under the detector's usual -60 dBFS floor */
+                s_afe->set_vad_energy_threshold(s_afe_data, TALK_OVER_VAD_DB);
             }
             t2_talk_action_t act = !s_barge_in_voice ? T2_TALK_NONE
                 : t2_talkover_step(&s_talkover, s_meters.clean_dbfs, s_meters.echo_ref_dbfs,
@@ -369,6 +372,7 @@ static void audio_fetch_task(void *arg)
         } else if (reply_start_us != 0) {
             const bool long_enough = now_us - reply_start_us >= REPLY_MIN_US;
             reply_start_us = 0;
+            s_afe->set_vad_energy_threshold(s_afe_data, AFE_VAD_ENERGY_THRESHOLD_DEFAULT);
             if (s_talk_dip) {
                 s_talk_dip = false;
                 apply_dip();
@@ -376,6 +380,8 @@ static void audio_fetch_task(void *arg)
             if (long_enough && s_evt_cb) {
                 s_evt_cb(T2_AUDIO_EVT_REPLY_ENDED, s_cb_ctx);
             }
+        } else if (!st.live_active && !st.muted) {
+            t2_talkover_room(&s_talkover, s_meters.clean_dbfs, (int)(samples * 1000 / T2_AUDIO_SAMPLE_RATE));
         }
 
         /* 3. VAD edge events (for classic mode end-of-speech & live standby reopen) */
@@ -747,7 +753,9 @@ void t2_audio_get_talkover(float *leak_db, uint32_t *dips, uint32_t *stops, int 
 
 t2_talk_heard_t t2_audio_get_talk_heard(void)
 {
-    return s_talkover.heard;
+    t2_talk_heard_t heard = s_talkover.heard;
+    heard.room_db = s_talkover.room_db;
+    return heard;
 }
 
 void t2_audio_playback_duck(bool ducked)

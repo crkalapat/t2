@@ -22,6 +22,7 @@ def lib(tmp_path_factory):
                    check=True)
     lib = C.CDLL(str(so))
     lib.t2_talkover_step.argtypes = [C.c_void_p, C.c_float, C.c_float, C.c_bool, C.c_int, C.c_bool, C.c_int64]
+    lib.t2_talkover_room.argtypes = [C.c_void_p, C.c_float, C.c_int]
     lib.t2_talkover_init.argtypes = lib.t2_talkover_reset.argtypes = [C.c_void_p]
     return lib
 
@@ -121,3 +122,39 @@ def test_noise_between_its_words_doesnt_pass_for_echo(lib):
         t2.play(2)
         stopped += t2.play(1.4, voice=-44) is not None
     assert stopped >= 36, stopped
+
+
+def test_it_notices_when_the_echo_gets_quieter(lib):
+    """After a restart the canceller takes about 6 s to learn the room. The loud echo from before that
+    must not hide a voice from across the room for the next minute."""
+    stopped = 0
+    for seed in range(40):
+        t2 = T2(lib, seed, leak=-12.0)
+        t2.play(3)
+        t2.leak = -45.0
+        assert t2.play(8) is None
+        stopped += t2.play(1.5, voice=-50) is not None
+    assert stopped >= 36, stopped
+
+
+def test_a_noisy_room_doesnt_stop_it_but_a_louder_person_does(lib):
+    """Other people talking across the room at -56 dB, before and during the reply."""
+    cut_off = heard = 0
+    for seed in range(30):
+        t2 = T2(lib, seed, leak=-45.0)
+        for _ in range(int(60 * 1000 / FRAME_MS)):
+            lib.t2_talkover_room(t2.t, -56 + t2.rng.gauss(0, 4), FRAME_MS)
+        cut_off += t2.play(20, voice=-56) is not None
+        heard += t2.play(1.5, voice=-42) is not None
+    assert cut_off <= 1 and heard >= 28, (cut_off, heard)
+
+
+def test_a_quiet_room_lets_a_distant_voice_in(lib):
+    heard = 0
+    for seed in range(40):
+        t2 = T2(lib, seed, leak=-45.0)
+        for _ in range(int(60 * 1000 / FRAME_MS)):
+            lib.t2_talkover_room(t2.t, -73 + t2.rng.gauss(0, 1.5), FRAME_MS)
+        assert t2.play(8) is None
+        heard += t2.play(1.8, voice=-56) is not None
+    assert heard >= 36, heard

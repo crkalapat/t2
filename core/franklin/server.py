@@ -1782,9 +1782,9 @@ class T2DeviceSession:
                      str(msg.get("how", "?"))[:20], self.volume_pct)
         elif what == "talk_over":
             log.info("Talk-over check: leak %.0f dB below the speaker, volume %d%%, dips %d, stops %d, "
-                     "speaker %.0f dB, loud %d ms, voice %d ms, over the echo %d ms, last dip heard %d ms",
+                     "speaker %.0f dB, room %.0f dB, loud %d ms, voice %d ms, over the echo %d ms, last dip heard %d ms",
                      -float(msg.get("leak_db", 0.0)), self.volume_pct,
-                     int(msg.get("dips", 0)), int(msg.get("stops", 0)), float(msg.get("ref_db", 0.0)),
+                     int(msg.get("dips", 0)), int(msg.get("stops", 0)), float(msg.get("ref_db", 0.0)), float(msg.get("room_db", 0.0)),
                      int(msg.get("loud_ms", 0)), int(msg.get("voice_ms", 0)), int(msg.get("over_ms", 0)),
                      int(msg.get("dip_talk_ms", 0)))
 

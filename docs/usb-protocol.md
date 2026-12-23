@@ -100,7 +100,7 @@ talking: a voice one is only turned down until Core sends `wake_accept` (stop) o
 `timing` reports what only T2 can see, for `core/t2_bench.py --timings`: `wake_to_light` (`how`: `instant` or
 `checked`) and `interrupt_to_silence` (`how`: `talking` or `name`), both with `ms`; and after each reply
 `talk_over`, with `leak_db` (its own voice in the mic, next to the speaker signal) and the number of `dips` and
-`stops` since it started. `ref_db` (T2 at its loudest), `loud_ms`, `voice_ms`, `over_ms` and
+`stops` since it started. `ref_db` (T2 at its loudest), `room_db` (the room's noise before the reply), `loud_ms`, `voice_ms`, `over_ms` and
 `dip_talk_ms` say how far talking got through each check during that reply, to explain a missed interruption.
 
 `strips` assigns agents to sides of the ring (`slots`: `{slot, r, g, b}` for slot 0=top,
