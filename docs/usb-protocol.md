@@ -70,7 +70,11 @@ prints `@T2 {"usb_link":false}`, and goes back to Mode A.
 
 T2's Wi-Fi connection to Core stays up the whole time. While Mode B is active, everything
 T2 sends goes over USB instead, and the device counts as connected to Core. When Mode B
-ends, T2 goes back to sending over Wi-Fi if that connection is up.
+ends, T2 goes back to sending over Wi-Fi if that connection is up, and sends `hello` there again.
+
+Core can still reach T2 over Wi-Fi during Mode B, for example with a reminder. T2 ignores only the
+agent-light messages from there (`task`, `strips`, `strip_state`, `strips_clear`), so its lights
+follow one Core at a time; the new `hello` brings them up to date afterwards.
 
 ### Messages
 

@@ -272,6 +272,8 @@ void t2_usb_link_run_blocking(void)
     }
 
     s_active = false;
+    /* The Wi-Fi Core takes over again: a new hello makes it send the current lights */
+    t2_link_send_hello();
     if (s_cbs.on_connected) {
         s_cbs.on_connected(false, s_cbs.ctx);
     }

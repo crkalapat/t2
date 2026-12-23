@@ -165,6 +165,7 @@ class T2DeviceSession:
         self._voice_targets: dict[str, str] = {}      # delegated jobs waiting on a Junto agent's reply
         self._finished: dict[str, Finished] = {}      # agents whose green/red glow is still showing
         self._auto_notes: dict[str, str] = {}         # each agent's latest automatic note in _held_results
+        self._greeted = False                         # T2 has said hello on this connection
         self._ring_ready = False                      # something else waits behind the whole-ring glow
         self._light_tasks: set[asyncio.Task] = set()
         self._cancelled_calls: set[str] = set()  # tool calls the voice model dropped mid-run
@@ -490,6 +491,12 @@ class T2DeviceSession:
         """Take over from the last connection: agents still working, and updates never heard."""
         if self.board is None:
             return []
+        if self._greeted:
+            # T2 was on another Core (USB Link) and is back: what finished meanwhile was shown there
+            for key in [key for key, done in self._finished.items() if not done.sticky]:
+                del self._finished[key]
+                self._drop_auto_note(key)
+        self._greeted = True
         for key, _label in self.board.working():
             self._agents_working.setdefault(key, time.monotonic())
         held, self.board.held = self.board.held, None
@@ -1488,6 +1495,7 @@ class T2DeviceSession:
             # in T2 from a session that dropped before it could be cleared.
             returning = self._restore_from_board()
             await self.send_json({"type": "task", "state": "none", "progress": 0.0})
+            await self.send_json({"type": "strips_clear"})      # T2 may still show another Core's
             await self.send_strip_config()
             if returning:
                 log.info("Showing T2 what its agents are doing: %s", ", ".join(sorted(returning)))

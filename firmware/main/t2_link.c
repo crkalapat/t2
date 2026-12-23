@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -80,6 +81,20 @@ static void deliver_pcm_bytes(const uint8_t *data, size_t len)
 static char s_txt_buf[2048];
 static size_t s_txt_len = 0;
 
+/* Agent lights follow one Core at a time. While USB Link is up, T2 answers only the computer's Core,
+ * so the Wi-Fi Core can't know which updates the user already heard. Everything else it sends
+ * (a reminder, for example) still gets through. */
+static bool is_agent_light_msg(const char *json)
+{
+    cJSON *root = cJSON_Parse(json);
+    const cJSON *type = cJSON_GetObjectItem(root, "type");
+    bool lights = cJSON_IsString(type) &&
+                  (strcmp(type->valuestring, "strips") == 0 || strcmp(type->valuestring, "strip_state") == 0 ||
+                   strcmp(type->valuestring, "strips_clear") == 0 || strcmp(type->valuestring, "task") == 0);
+    cJSON_Delete(root);
+    return lights;
+}
+
 static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)arg; (void)base;
@@ -125,7 +140,9 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
                     s_txt_buf[s_txt_len] = '\0';
                 }
                 if (d->fin && d->payload_offset + d->data_len >= d->payload_len && s_txt_len > 0) {
-                    if (s_cbs.on_json) s_cbs.on_json(s_txt_buf, s_txt_len, s_cbs.ctx);
+                    if (s_cbs.on_json && !(t2_usb_link_is_active() && is_agent_light_msg(s_txt_buf))) {
+                        s_cbs.on_json(s_txt_buf, s_txt_len, s_cbs.ctx);
+                    }
                     s_txt_len = 0;
                 }
             }

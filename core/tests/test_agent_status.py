@@ -218,6 +218,28 @@ async def test_reconnecting_t2_gets_its_lights_and_updates_back(monkeypatch):
     await dispose(second)
 
 
+@pytest.mark.asyncio
+async def test_t2_back_from_usb_drops_glows_it_showed_there(monkeypatch):
+    board = AgentBoard()
+    monkeypatch.setattr(server.T2DeviceSession, "board", board)
+    session = make_session()
+    hello = {"type": "hello", "mode": "duplex", "volume": 60}
+    await session.handle_json(hello)
+    await session.show_agent_change(board.start("claude", "Claude Code", "hook:a"))
+    change = board.finish("claude", "Claude Code", "hook:a")
+    change.elapsed = 60.0
+    await session.show_agent_change(change)
+    await session.notify_agent("done", "Codex", "fixed it")
+    await eventually(lambda: strip_states(session)[-1] == "done" and "codex" in session._finished)
+    sent = len(session.ws.sent)
+    await session.handle_json(hello)
+    again = [json.loads(m) for m in session.ws.sent[sent:]]
+    assert not [m for m in again if m["type"] == "strip_state"]             # already seen over USB
+    assert [m["state"] for m in again if m["type"] == "task"] == ["ready"]  # a message still waits
+    assert session._held_results == ["Codex is done: fixed it."]
+    await dispose(session)
+
+
 # ── The agent's side ─────────────────────────────────────────────────────────
 
 def test_hook_events_become_statuses():
