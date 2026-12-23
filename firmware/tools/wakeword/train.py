@@ -28,6 +28,8 @@ from gen import GROUPS  # noqa: E402
 TRAIN = ["pos_train", "neg_tts", "neg_noise", "neg_esc", "neg_speech", "pos_mac", "neg_mac", "pos_real", "neg_real"]
 STREAMS = ["neg_noise_eval", "neg_esc_eval", "neg_speech_eval"]       # false wakes an hour
 POS_EVAL = ["pos_eval", "pos_mac_eval", "pos_real_eval"]             # unheard Piper speakers, Mac voices, days
+MAYBE_HOLD = 3           # as in t2_neural_wake.c
+MAYBE_PER_HOUR = 120     # "maybe"s an hour of nonstop talking that Core may be asked to check (0.2 s each)
 REFRACTORY = 50          # network runs (1 s) after a wake before it can wake again, as on T2
 DW_K = 5
 N_BLOCKS = 4
@@ -217,7 +219,7 @@ def main():
     ap.add_argument("--init", default="", help="keep training this OUT.bin.pt instead of starting over")
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--real-share", type=float, default=0.35, help="part of each batch's wakes from gen_real.py")
-    ap.add_argument("--eval-only", action="store_true", help="only measure --init")
+    ap.add_argument("--eval-only", action="store_true", help="only measure --init, and export it again unless OUT is -")
     ap.add_argument("--qat-rounds", type=int, default=2, help="last rounds trained through int8 rounding")
     args = ap.parse_args()
     if not 8 <= args.hidden <= 128:
@@ -240,7 +242,7 @@ def main():
         net.load_state_dict(torch.load(args.init, map_location="cpu"))
     if args.eval_only:
         net.eval()
-        return evaluate(quantized_layers(net), mel, lab, grp, clip, "", args.hidden)
+        return evaluate(quantized_layers(net), mel, lab, grp, clip, "" if args.out == "-" else args.out, args.hidden)
     net.to(dev)
     mu_cpu = net.mu.detach().cpu()
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -337,7 +339,7 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
     print("\nheld out: " + ", ".join(f"{g} {h:.1f} h" for g, h in hours.items()))
     print("thr  hold | caught: Piper  Mac  real | median after word end | false wakes/h: noise  ESC  speech | "
           "Mac sound-alikes that woke it")
-    best = None
+    best, maybe = None, 0.0
     for hold in (2, 3, 4):
         for thr in (0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
             cp, lat_p = caught("pos_eval", thr, hold)
@@ -353,6 +355,8 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
             print(f"{thr:.2f}  {hold}    |        {cp:5.1f}%  {cm:5.1f}% {cr:5.1f}% | {np.median(lat) if lat else float('nan'):5.0f} ms"
                   f"              | {fw['neg_noise_eval']:6.1f} {fw['neg_esc_eval']:5.1f} {fw['neg_speech_eval']:6.1f}  | {sa}",
                   flush=True)
+            if hold == MAYBE_HOLD and not maybe and max(fw.values()) <= MAYBE_PER_HOUR:
+                maybe = thr                                      # the lowest one that's quiet enough
             score = np.nansum([cp, cm, cr])
             if sum(fw[g] for g in STREAMS if g in res) <= 3.0 and (best is None or score > best[0]):
                 best = (score, thr, hold)
@@ -362,8 +366,8 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
         best = (0, 0.9, 4)
         print("nothing stays under 3 false wakes/h; exporting the strictest setting")
     _, thr, hold = best
-    export_t2mw(ql, out, hidden, thr, hold)
-    print(f"\nexported {out}: threshold {thr}, {hold} in a row")
+    export_t2mw(ql, out, hidden, thr, hold, maybe if maybe < thr else 0.0)
+    print(f"\nexported {out}: threshold {thr}, {hold} in a row; maybe from {maybe}")
 
 
 if __name__ == "__main__":

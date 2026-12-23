@@ -11,6 +11,7 @@ or the slower MultiNet catches the word, T2 sends the last 1.4 s to Franklin Cor
 | --- | --- |
 | `features.py` | T2's 40-band log-mel frames, exactly as the C computes them while it streams |
 | `gen.py` | Makes the training data: Piper speech (904 speakers) saying "Franklin" and sound-alikes, made-up empty rooms, ESC-50, LibriSpeech. Adapted from Tesseract's `tools/wakeword/gen.py`, which made the data for `franklin.onnx` |
+| `gen_real.py` | Turns the real "Franklin"s Core saved into training data, and holds some days out to measure on |
 | `train.py` | Trains the network, exports it as int8, and measures it on held-out sets the way T2 runs it |
 | `parity.py` | Runs the same audio through the C (built for the Mac) and the Python and compares every score |
 | `host/` | `harness.c` and stub ESP-IDF headers, to build `t2_neural_wake.c` on a Mac |
@@ -31,6 +32,22 @@ $D/.venv/bin/python train.py $D/t2_data.npz franklin_mww.bin
 clang -O2 -I host/stubs -I ../../main -o host/harness host/harness.c ../../main/t2_neural_wake.c -lm
 $D/.venv/bin/python parity.py franklin_mww.bin
 ```
+
+T2 improves most from being used. With `[wake] save_clips_dir` set, Core keeps the 1.4 s around every wake;
+those go in next to the made-up speech, and training carries on from the last model (about 30 minutes):
+
+```bash
+$D/.venv/bin/python gen_real.py $D/real.npz --clips CLIPS_DIR --models ../../../core/models \
+    --speech $D/dl-librispeech/LibriSpeech/dev-clean --hold-out YYYYMMDD,YYYYMMDD
+$D/.venv/bin/python train.py $D/t2_data.npz,$D/real.npz new.bin --init old.bin.pt --lr 1e-3 --rounds 4 \
+    --steps 3000 --qat-rounds 1
+```
+
+The clips only hold "Franklin"s that T2 noticed, so what it catches of them flatters it. The recordings are
+private: keep them out of git.
+
+The file carries two thresholds. Over the higher one T2 lights up at once; over the lower one ("maybe") it
+stays dark and asks Core first. `train.py` sets the lower one to about 120 checks an hour of nonstop talking.
 
 dev-clean is trained on and test-clean only measured; every 9th Piper speaker and ESC-50 fold 5 are held
 out too. `train.py` picks the threshold and the number of runs in a row that catch the most held-out
