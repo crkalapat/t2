@@ -81,7 +81,7 @@ follow one Core at a time; the new `hello` brings them up to date afterwards.
 Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
 
 - **T2 to Core:** `hello`, `wake`, `barge_in`, `vad`, `stop`, `mute`, `volume`,
-  `read_held`, `wifi_scan_result`, `config_saved`, `timing`
+  `read_held`, `wifi_scan_result`, `config_saved`, `timing`, `elsewhere`
 - **Core to T2:** `state`, `live`, `task`, `audio_stop`, `wake_reject`, `sound`,
   `wake_accept`, `set_volume`, `set_brightness`, `set_lights`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `stream_ctrl`,
   `record_ctrl`, `wifi_scan`, `config_update`, `strips`, `strip_state`, `strips_clear`
@@ -102,6 +102,10 @@ have heard one it sends `duck` with `on: true`, and T2 turns itself down 18 dB u
 or 1.5 s later. If the voice is still there, Core sends `audio_stop`. T2 says it can do this with `duck: true`
 in `hello`.
 
+T2 sends `elsewhere` over Wi-Fi as USB Link takes over. That Core stays connected, but no longer ticks or speaks
+up when an agent needs the user; the next `hello` ends it. T2 skips the `tick` sound in quiet and night mode and
+while muted. `hello` also carries `night`.
+
 `timing` reports what only T2 can see, for `core/t2_bench.py --timings`: `wake_to_light` (`how`: `instant` or
 `checked`) and `interrupt_to_silence` (`how`: `talking` or `name`), both with `ms`; and after each reply
 `talk_over`, with `leak_db` (its own voice in the mic, next to the speaker signal) and the number of `dips` and
@@ -110,9 +114,10 @@ in `hello`.
 
 `strips` assigns agents to sides of the ring (`slots`: `{slot, r, g, b}` for slot 0=top,
 1=right, 2=bottom, 3=left; missing sides clear). `strip_state` sets one side's state
-(`working`, `done`, `failed`, `idle`) and `strips_clear` returns every side to idle. Changing a
+(`working`, `done`, `failed`, `blocked`, `idle`) and `strips_clear` returns every side to idle. Changing a
 side's owner or color also returns it to idle, so Core sends its state again. A `done`
-side glows green until cleared; the others keep the normal ring scene.
+side glows green until cleared, and a `blocked` one pulses yellow while its agent waits for the user
+(`task` has the same `blocked` state for the whole ring, for an agent without a side); the others keep the normal ring scene.
 
 `wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
 port is in Mode B. `config_update` takes the same fields as `t2cfg set` except `volume`

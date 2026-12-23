@@ -81,6 +81,7 @@ static const rgb_t C_RED    = { 1.00f, 0.00f, 0.00f };
 static const rgb_t C_ORANGE = { 1.00f, 0.20f, 0.00f };
 static const rgb_t C_GREEN  = { 0.00f, 1.00f, 0.12f };
 static const rgb_t C_WARM   = { 1.00f, 0.38f, 0.06f };
+static const rgb_t C_YELLOW = { 1.00f, 0.68f, 0.00f };   /* an agent needs the user */
 static const rgb_t C_AMBER  = { 1.00f, 0.30f, 0.00f };
 /* The idle "on" glow, as the 0-255 values each LED channel gets. It sits only a few steps above
  * off, where one step of green already outshines several of red, so a fraction means that share of
@@ -164,6 +165,11 @@ static rgb_t light_color(uint8_t mode, int i)
         ch[c] = (v > 0.0f) ? powf(v / 255.0f, 1.0f / 2.2f) : 0.0f;
     }
     return (rgb_t){ ch[0], ch[1], ch[2] };
+}
+
+static float blocked_pulse(float t)
+{
+    return 0.25f + 0.75f * (0.5f - 0.5f * cosf(2.0f * (float)M_PI * t / 1.6f));     /* as in the Junto app */
 }
 
 static void render_scene(const t2_status_t *s, float t, float age, float wake_age,
@@ -311,6 +317,10 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
                 for (int i = 0; i < T2_LED_COUNT; i++) {
                     out[i] = rgb_scale(C_RED, 0.22f);
                 }
+            } else if (s->task_state == T2_TASK_BLOCKED) {
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    out[i] = rgb_scale(C_YELLOW, blocked_pulse(t));
+                }
             } else if (s->task_state == T2_TASK_WAITING) {
                 float head = fmodf(t * 0.75f, 1.0f);
                 for (int i = 0; i < T2_LED_COUNT; i++) {
@@ -413,7 +423,7 @@ static void apply_volume_overlay(const t2_status_t *s, int64_t now_us, rgb_t fra
 
 /**
  * Agent light-strip overlay: recolors the LED sides owned by agents (working = a comet cycling
- * along that side in the agent's color, done = green breathing, failed = red). Assigned sides
+ * along that side in the agent's color, done = green breathing, failed = red, blocked = yellow pulse). Assigned sides
  * at rest show the normal ring color — every side stays the same unless an agent is active.
  * Runs while idle (including muted: the mute-red ring must not cover an active strip).
  */
@@ -444,6 +454,9 @@ static void apply_strip_overlay(const t2_status_t *s, float t, rgb_t frame[T2_LE
             float breathe = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * t / 1.8f);
             col = C_GREEN;
             k = 0.30f + 0.70f * breathe;
+        } else if (state == T2_STRIP_BLOCKED) {
+            col = C_YELLOW;
+            k = blocked_pulse(t);
         } else {   /* T2_STRIP_FAILED */
             float pulse = 0.5f + 0.5f * sinf(2.0f * (float)M_PI * t / 1.2f);
             col = C_RED;
@@ -656,7 +669,7 @@ void t2_leds_set_strip_state(int slot, t2_strip_state_t state)
 {
     if (slot < 0 || slot >= 4) return;
     if (!s_strips[slot].assigned) return;
-    if ((int)state < T2_STRIP_IDLE || (int)state > T2_STRIP_FAILED) state = T2_STRIP_IDLE;
+    if ((int)state < T2_STRIP_IDLE || (int)state > T2_STRIP_BLOCKED) state = T2_STRIP_IDLE;
     s_strips[slot].state = (uint8_t)state;
     t2_leds_notify_change();
 }
@@ -672,7 +685,7 @@ void t2_leds_clear_strip_states(void)
 bool t2_leds_strip_finished(void)
 {
     for (int slot = 0; slot < 4; slot++) {
-        if (s_strips[slot].assigned && s_strips[slot].state >= T2_STRIP_DONE) return true;
+        if (s_strips[slot].assigned && (s_strips[slot].state == T2_STRIP_DONE || s_strips[slot].state == T2_STRIP_FAILED)) return true;
     }
     return false;
 }

@@ -189,6 +189,7 @@ static t2_task_state_t parse_task_state(const char *s)
     if (!s) return T2_TASK_NONE;
     if (strcmp(s, "running") == 0) return T2_TASK_RUNNING;
     if (strcmp(s, "waiting") == 0) return T2_TASK_WAITING;
+    if (strcmp(s, "blocked") == 0) return T2_TASK_BLOCKED;
     if (strcmp(s, "ready") == 0)   return T2_TASK_READY;
     if (strcmp(s, "done") == 0)    return T2_TASK_DONE;
     if (strcmp(s, "failed") == 0)  return T2_TASK_FAILED;
@@ -551,12 +552,17 @@ static void handle_core_json(const char *json_str)
             if (strcmp(state, "working") == 0) st = T2_STRIP_WORKING;
             else if (strcmp(state, "done") == 0) st = T2_STRIP_DONE;
             else if (strcmp(state, "failed") == 0) st = T2_STRIP_FAILED;
+            else if (strcmp(state, "blocked") == 0) st = T2_STRIP_BLOCKED;
             t2_leds_set_strip_state(slot->valueint, st);
         }
     } else if (strcmp(type, "strips_clear") == 0) {
         t2_leds_clear_strip_states();
     } else if (strcmp(type, "sound") == 0) {
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(root, "id"));
+        t2_status_t now;
+        t2_status_get(&now);
+        /* The tick means an agent needs the user. Quiet, night and mute mean lights only. */
+        if (id && strcmp(id, "tick") == 0 && (now.quiet_mode || now.night_mode || now.muted)) id = NULL;
         if (id) {
             if (strcmp(id, "wake") == 0)       t2_audio_play_sound(T2_SOUND_WAKE);
             else if (strcmp(id, "error") == 0) t2_audio_play_sound(T2_SOUND_ERROR);

@@ -316,12 +316,12 @@ esp_err_t t2_link_send_hello(void)
     snprintf(buf, sizeof(buf),
              "{\"type\":\"hello\",\"device\":\"t2\",\"firmware\":\"0.1.0\","
              "\"name\":\"%s\",\"sample_rate\":%d,\"mode\":\"%s\",\"transport\":\"%s\","
-             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"duck\":true}",
+             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true}",
              cfg.device_name, T2_AUDIO_SAMPLE_RATE,
              cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
              t2_usb_link_is_active() ? "usb" : "wifi",
              st.muted ? "true" : "false", st.volume_pct,
-             st.quiet_mode ? "true" : "false");
+             st.quiet_mode ? "true" : "false", st.night_mode ? "true" : "false");
     return t2_link_send_json(buf);
 }
 

@@ -41,6 +41,7 @@ typedef enum {
     T2_STRIP_WORKING = 1,
     T2_STRIP_DONE = 2,
     T2_STRIP_FAILED = 3,
+    T2_STRIP_BLOCKED = 4,   /* the agent needs the user: yellow pulse */
 } t2_strip_state_t;
 /* Assign or clear one side and its agent color (0-255 channels). */
 void t2_leds_set_strip(int slot, bool assigned, uint8_t r, uint8_t g, uint8_t b);

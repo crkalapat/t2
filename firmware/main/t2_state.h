@@ -29,7 +29,8 @@ typedef enum {
 typedef enum {
     T2_TASK_NONE = 0,
     T2_TASK_RUNNING,        /* Background agent job running */
-    T2_TASK_WAITING,        /* Agent needs yes/no or user answer (amber) */
+    T2_TASK_WAITING,        /* An agent is working (amber comet) */
+    T2_TASK_BLOCKED,        /* An agent needs the user: yellow pulse */
     T2_TASK_READY,          /* Quiet mode: result ready until tap/ask (green) */
     T2_TASK_DONE,           /* Brief green completion pulse */
     T2_TASK_FAILED,         /* Brief red failure pulse */

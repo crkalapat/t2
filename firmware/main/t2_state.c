@@ -363,6 +363,7 @@ const char *t2_task_state_name(t2_task_state_t ts)
         case T2_TASK_NONE:    return "none";
         case T2_TASK_RUNNING: return "running";
         case T2_TASK_WAITING: return "waiting";
+        case T2_TASK_BLOCKED: return "blocked";
         case T2_TASK_READY:   return "ready";
         case T2_TASK_DONE:    return "done";
         case T2_TASK_FAILED:  return "failed";

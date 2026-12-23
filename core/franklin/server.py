@@ -16,17 +16,19 @@ import time
 from pathlib import Path
 from typing import Callable
 
+import httpx
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from .agent import AgentClient
+from .approvals import Decider, Request
 from .board import AgentBoard, Change, Finished, HeldUpdates
 from .classic import ClassicSpeech
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
 from .skills import LocalSkills, SkillResult
 from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
-from .junto import JuntoClient, CODING_KINDS
+from .junto import JuntoClient, JuntoError, CODING_KINDS
 from .wake_confirm import WakeConfirmer
 
 log = logging.getLogger("franklin.server")
@@ -238,7 +240,14 @@ class T2DeviceSession:
         self._opening_buf = bytearray()
         # Interrupting: the real mic audio behind T2's own voice, and dropping the rest of a reply
         self._talk_over_buf = bytearray()
+        self._needing_shown: set[str] = set()
         self._turn = None                       # follows the user's turn, when the model lets Core end it
+        self.decider = Decider()                # what the user has said about their agents' requests
+        self._turn_began = 0.0                  # when the user started what they're saying
+        self._turn_clean = True                 # False: T2's own voice may be mixed into it
+        self._echo_sent_at = 0.0                # when audio with T2's own voice in it last went to the model
+        self._elsewhere = False                 # T2 is plugged into a computer whose Core has it
+        self.night_mode = False
         self._over_listener = None              # hears people while T2 talks, once T2 says it can "duck"
         self._play_started = 0.0
         self._duck_at = 0.0                     # >0: T2 turned down then, while Core checks for a person
@@ -493,6 +502,8 @@ class T2DeviceSession:
                 self.volume_pct = int(cmd["pct"])
             elif cmd.get("type") == "set_quiet":
                 self.quiet_mode = bool(cmd["quiet"])
+            elif cmd.get("type") == "set_night":
+                self.night_mode = bool(cmd["night"])
 
     def _strip_slot(self, source: str | None) -> int | None:
         """The T2 ring side assigned to an agent (in Junto's T2 tab), if any."""
@@ -506,7 +517,7 @@ class T2DeviceSession:
             slots.append({"slot": int(strip["slot"]), "r": r, "g": g, "b": b})
         await self.send_json({"type": "strips", "slots": slots})
         # T2 rests a side whose owner or color changed, so show again what its agent is doing
-        for key in set(self._agents_working) | set(self._finished):
+        for key in set(self._agents_working) | set(self._finished) | self._needing():
             if self._strip_slot(key) is not None:
                 await self._show_agent(key)
 
@@ -515,12 +526,102 @@ class T2DeviceSession:
 
     def _resting_task(self) -> dict:
         """What the whole ring shows between conversations: an agent without its own side is
-        working, something finished, or nothing."""
+        working, something finished, or nothing. One that needs the user comes first."""
+        if any(self._strip_slot(agent) is None for agent in self._needing()):
+            return {"type": "task", "state": "blocked", "progress": 0.0}
         if any(self._strip_slot(agent) is None for agent in self._agents_working):
             return {"type": "task", "state": "waiting", "progress": 0.0}
         if self._ring_ready or any(self._strip_slot(agent) is None for agent in self._finished):
             return {"type": "task", "state": "ready", "progress": 1.0}
         return {"type": "task", "state": "none", "progress": 0.0}
+
+    # ── Agents that need the user ────────────────────────────────────────────
+
+    def _needing(self) -> set[str]:
+        return {request.key for request in JuntoClient.waiting() if request.needs_user}
+
+    async def show_waiting(self, new: list[Request]) -> None:
+        """What Junto's agents need changed: pulse those that do, and tick once for a new one."""
+        needing = self._needing()
+        changed, self._needing_shown = needing ^ self._needing_shown, needing
+        for key in changed:
+            await self._show_agent(key)
+        busy = self._provider is not None or self._state != "idle"
+        if not new or self._elsewhere or busy or self.quiet_mode or self.night_mode or self.muted:
+            return
+        await self.send_json({"type": "sound", "id": "tick"})
+        if self.junto.speaks_up():
+            what = new[-1].described() if len(new) == 1 else f"{len(new)} of your agents need you."
+            await asyncio.sleep(0.4)
+            await self._speak_classic(f"{what} Say {self.cfg.name}, then your answer.", tint="waiting")
+
+    async def _whats_waiting(self, _args: dict) -> str:
+        waiting = await self.junto.refresh_waiting()
+        self.decider.describe([request for request in waiting if request.needs_user])
+        if not waiting:
+            return "Nothing needs the user right now."
+        return f"{len(waiting)} waiting. " + " ".join(
+            f"({i}) {request.described()}" for i, request in enumerate(waiting, 1))
+
+    async def _pick_request(self, args: dict, kind: str) -> tuple[Request | None, str]:
+        # The transcript of what the user just said can land a moment after the model acts on it
+        waiting = [request for request in await self.junto.refresh_waiting() if request.needs_user]
+        fitting = [request for request in waiting if request.kind == kind] or waiting
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and self.decider.waiting_for_words(fitting):
+            await asyncio.sleep(0.05)
+        return self.decider.pick(fitting, str(args.get("agent") or ""))
+
+    async def _decide_request(self, args: dict) -> str:
+        wanted = str(args.get("decision") or "").lower()
+        if wanted not in ("approve", "deny"):
+            return "Nothing was decided. Ask the user whether they approve or deny it."
+        request, instead = await self._pick_request(args, "approval")
+        if request is None:
+            return instead
+        decision, instead = self.decider.decide(request, wanted, JuntoClient.high_risk_ok())
+        if decision is None:
+            log.info("Not decided by voice: %s for %s", wanted, request.agent)
+            return instead
+        return await self._settle(request, {"decision": decision},
+                                  f"Approved. {request.agent} is carrying on." if decision == "approve"
+                                  else f"Denied. {request.agent} was told no.")
+
+    async def _answer_request(self, args: dict) -> str:
+        request, instead = await self._pick_request(args, "question")
+        if request is None:
+            return instead
+        answer, instead = self.decider.answer(request)
+        if answer is None:
+            return instead
+        return await self._settle(request, {"answer": answer}, f"{request.agent} got the answer: \"{answer}\"")
+
+    async def _settle(self, request: Request, body: dict, done: str) -> str:
+        if not await self.junto.settle(request, body):
+            await self.junto.refresh_waiting()
+            return f"Too late: {request.agent}'s request was already handled, or it expired. Nothing was sent."
+        log.info("%s by voice for %s", body.get("decision", "answered"), request.agent)
+        self.decider.settled(request)
+        await self.junto.refresh_waiting()
+        return done
+
+    async def _whats_everyone_doing(self, _args: dict) -> str:
+        doing = await self.junto.everyone()
+        return ". ".join(doing) + "." if doing else "The user has no agents in Junto."
+
+    async def _post_to_room(self, args: dict) -> str:
+        message = str(args.get("message") or "").strip()
+        if not message:
+            return "Ask the user what to say."
+        room = await self.junto.post_to_room(str(args.get("room") or ""), message)
+        return f"Posted to {room}: \"{message}\""
+
+    async def _last_reply(self, args: dict) -> str:
+        agent = self.junto.find_agent(str(args.get("agent") or ""))
+        if agent is None:
+            return f"No agent is called that. The user's agents: {', '.join(self.junto.agent_names()) or 'none'}."
+        text = await self.junto.last_reply(agent)
+        return f"{agent.get('name')}'s last message: \"{text[:3000]}\"" if text else f"{agent.get('name')} hasn't written anything yet."
 
     async def _show_agent(self, key: str) -> None:
         """Bring one agent's lights up to date: its own side, or the whole ring if it has none."""
@@ -528,7 +629,8 @@ class T2DeviceSession:
         if slot is not None:
             done = self._finished.get(key)
             await self._set_strip_state(
-                slot, "working" if key in self._agents_working else done.status if done else "idle")
+                slot, "blocked" if key in self._needing() else "working" if key in self._agents_working
+                else done.status if done else "idle")
         elif not self._ring_jobs:       # a request in progress owns the ring; it rests afterwards
             await self.send_json({"type": "task", "state": "none", "progress": 0.0})
 
@@ -583,10 +685,11 @@ class T2DeviceSession:
     async def _clear_strips(self) -> None:
         await self.send_json({"type": "strips_clear"})
         # Reading completed notes must not erase another agent's active working animation.
-        for source in set(self._agents_working) | set(self._strip_jobs.values()):
+        needing = self._needing()
+        for source in set(self._agents_working) | set(self._strip_jobs.values()) | needing:
             slot = self._strip_slot(source)
             if slot is not None:
-                await self._set_strip_state(slot, "working")
+                await self._set_strip_state(slot, "blocked" if source in needing else "working")
 
     async def _start_strip(self, source: str, job_key: str | None = None) -> float | None:
         """Start the cycling animation on an agent's strip; returns its start time (None if
@@ -817,7 +920,10 @@ class T2DeviceSession:
             other_agents=([self.cfg.agent.name] + self.junto.agent_names()) if self.junto.enabled else [],
             coding_agent=(self.junto.default_coding_agent() or {}).get("name") or self.junto.team_coder(),
             team_room=self.junto.team_room(),
+            can_decide=self.junto.enabled,
         )
+        self.decider = Decider()
+        self._turn_began, self._turn_clean = 0.0, True
         provider: DuplexProvider | None = None
         try:
             provider = self._duplex_factory()
@@ -997,6 +1103,7 @@ class T2DeviceSession:
                     log.info("TIMING speech_to_reply=%d ms", (now - self._speech_at) * 1000)
                     self._speech_at = 0.0
                 self._last_activity = self._model_audio_at = now
+                self.decider.spoken()
                 self._activity_src = "model audio"
                 self._model_replied = True
                 if self._state != "speaking":
@@ -1009,6 +1116,7 @@ class T2DeviceSession:
             if ev.role == "user":
                 if ev.text.strip():
                     self.memory.add("user", ev.text)
+                    self.decider.heard(ev.text, self._turn_began, self._turn_clean)
                     self._heard_words_at = self._last_activity
                     self._cut_over()
             else:
@@ -1019,6 +1127,9 @@ class T2DeviceSession:
             # speech that began before the wake (one breath: "Franklin, ask...") never shows there.
             self._user_speaking = self._model_hears_user = ev.text == "start"
             self._voice_at = time.monotonic()
+            if self._user_speaking:
+                self._turn_began = self._voice_at
+                self._turn_clean = self._voice_at > self._echo_sent_at + 0.5
             self._cut_noticed = True
             if not self._user_speaking:
                 self._cut_over()
@@ -1209,6 +1320,15 @@ class T2DeviceSession:
                     notes.append(f"Still working: {', '.join(busy)}.")
                 await provider.send_tool_result(
                     call_id, tool_name, " ".join(notes) if notes else "No new updates from the user's agents.")
+                return
+
+            if tool_name in REQUEST_TOOLS and self.junto.enabled:
+                try:
+                    result = await REQUEST_TOOLS[tool_name](self, tool_args or {})
+                except (JuntoError, httpx.HTTPError) as e:
+                    log.warning("%s failed: %s", tool_name, e)
+                    result = str(e) if isinstance(e, JuntoError) else "Couldn't reach Junto. Check that the Junto app is open."
+                await provider.send_tool_result(call_id, tool_name, result)
                 return
 
             if tool_name == "record_wake_words":
@@ -1659,6 +1779,8 @@ class T2DeviceSession:
             self.volume_pct = int(msg.get("volume", 60))
             self.quiet_mode = bool(msg.get("quiet", False))
             self.muted = bool(msg.get("muted", False))
+            self.night_mode = bool(msg.get("night", False))
+            self._elsewhere = False
             self._over_listener = None
             if msg.get("duck") and self.wake_confirmer and self.wake_confirmer.ready:
                 self._over_listener = self.wake_confirmer.speech_over_reply()
@@ -1672,6 +1794,9 @@ class T2DeviceSession:
             await self.send_json({"type": "task", "state": "none", "progress": 0.0})
             await self.send_json({"type": "strips_clear"})      # T2 may still show another Core's
             await self.send_strip_config()
+            self._needing_shown = self._needing()
+            if any(self._strip_slot(key) is None for key in self._needing_shown):
+                await self.send_json(self._resting_task())
             if returning:
                 log.info("Showing T2 what its agents are doing: %s", ", ".join(sorted(returning)))
 
@@ -1718,6 +1843,9 @@ class T2DeviceSession:
             await self._begin_confirmed_turn(
                 follow_up=follow_up, wake_generation=wake_generation
             )
+
+        elif t == "elsewhere":
+            self._elsewhere = True
 
         elif t == "barge_in":
             log.info("T2 barge-in (%s): it stopped playback", msg.get("source", "?"))
@@ -1902,6 +2030,8 @@ class T2DeviceSession:
             said = bytes(self._talk_over_buf[-int(seconds * 16000) * 2:])
             self._talk_over_buf.clear()
             if said:
+                self._echo_sent_at = time.monotonic()
+                self._turn_clean = False
                 await self._tell_model(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
 
     async def _listen_over_reply(self, pcm16: bytes) -> None:
@@ -1979,6 +2109,16 @@ class T2DeviceSession:
                 # Retrieve all cancellations/exceptions so a normal disconnect leaves no orphaned
                 # reader, watchdog, timer, wake, silence, turn, or delegated-job tasks behind.
                 await asyncio.gather(*owned_tasks, return_exceptions=True)
+
+
+REQUEST_TOOLS = {
+    "whats_waiting": T2DeviceSession._whats_waiting,
+    "decide_request": T2DeviceSession._decide_request,
+    "answer_request": T2DeviceSession._answer_request,
+    "whats_everyone_doing": T2DeviceSession._whats_everyone_doing,
+    "post_to_room": T2DeviceSession._post_to_room,
+    "last_reply": T2DeviceSession._last_reply,
+}
 
 
 async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = None,
@@ -2101,6 +2241,21 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
         await asyncio.gather(*(session.send_strip_config() for session in list(sessions)), return_exceptions=True)
 
     JuntoClient.on_settings = _settings_changed
+    known: set[str] | None = None
+
+    async def _waiting_changed() -> None:
+        """An agent in Junto started or stopped needing the user."""
+        nonlocal known
+        waiting = [request for request in JuntoClient.waiting() if request.needs_user]
+        # What was already waiting when Core started is shown, but isn't news
+        new = [request for request in waiting if known is not None and request.id not in known]
+        known = {request.id for request in waiting} | (known or set())
+        if new:
+            log.info("Needs the user: %s", ", ".join(f"{r.agent} ({r.kind}, {r.risk} risk)" if r.kind == "approval"
+                                                     else f"{r.agent} ({r.kind})" for r in new))
+        await asyncio.gather(*(session.show_waiting(new) for session in list(sessions)), return_exceptions=True)
+
+    JuntoClient.on_waiting = _waiting_changed
 
     async def junto_status(agent: dict, status: str) -> None:
         """An agent's status in Junto changed, whoever gave it the work there."""

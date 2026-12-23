@@ -28,8 +28,32 @@ GEMINI_WS_BASE = (
 )
 
 
+def _request_tools() -> list[dict]:
+    """Answering the user's agents in Junto."""
+    def tool(name: str, description: str, required: tuple = (), **fields: str) -> dict:
+        return {"name": name, "description": description, "parameters": {
+            "type": "OBJECT", "properties": {k: {"type": "STRING", "description": v} for k, v in fields.items()},
+            **({"required": list(required)} if required else {})}}
+
+    who = "The agent the user named, if any"
+    return [
+        tool("whats_waiting", "What the user's agents need from them: approvals and questions. For \"what needs me?\", "
+             "\"does anyone need me?\", \"what does it want?\" and when the user approves something you haven't described."),
+        {"name": "decide_request", "description": "The user just said to approve or deny what an agent asked for.",
+         "parameters": {"type": "OBJECT", "properties": {
+             "decision": {"type": "STRING", "enum": ["approve", "deny"]},
+             "agent": {"type": "STRING", "description": who}}, "required": ["decision"]}},
+        tool("answer_request", "The user just answered a question an agent asked them. Their own words are sent.", agent=who),
+        tool("whats_everyone_doing", "What each of the user's agents is doing right now. For \"what's everyone doing?\"."),
+        tool("post_to_room", "Post a message from the user to a group room, as in \"tell the build room to ship it\".",
+             ("room", "message"), room="The room they named", message="What to say there, in the user's words"),
+        tool("last_reply", "The last thing an agent wrote, for \"what did Codex say?\". If it's long, give the short version.",
+             ("agent",), agent="The agent they named"),
+    ]
+
+
 def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list[str] | None = None,
-                       coding_agent: str = "fx", team_room: str = "") -> list[dict]:
+                       coding_agent: str = "fx", team_room: str = "", can_decide: bool = False) -> list[dict]:
     named = ", ".join(other_agents or [])
     room = f"'{team_room}' " if team_room else ""
     coder = coding_agent or "fx"
@@ -48,7 +72,7 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
         },
     }] if junto_agent else []
     return [{
-        "functionDeclarations": extra + [
+        "functionDeclarations": extra + (_request_tools() if can_decide else []) + [
             {
                 "name": "get_weather",
                 "description": "Get current weather and today's forecast for a city (or the user's default city).",
@@ -262,7 +286,7 @@ class GeminiLiveProvider(DuplexProvider):
                         "parts": [{"text": build_system_instructions(ctx)}]
                     },
                     "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents,
-                                                ctx.coding_agent, ctx.team_room),
+                                                ctx.coding_agent, ctx.team_room, ctx.can_decide),
                     # Transcribe the user: words, unlike mic level or T2's VAD, mean they were
                     # really talking. They only arrive once the user stops.
                     "inputAudioTranscription": {},

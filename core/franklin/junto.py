@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 import httpx
 from websockets.asyncio.client import connect
 
+from .approvals import Request, speakable
 from .config import JuntoCfg
 
 
@@ -53,6 +54,10 @@ class JuntoClient:
     # Set by run_server: called when Junto's T2 settings change (e.g. light-strip assignments)
     on_settings: Callable[[], Awaitable[None]] | None = None
     _report_tasks: set = set()
+    # Everything Junto's agents are waiting on the user for, or None while Junto can't say
+    _waiting: "list[Request] | None" = None
+    # Set by run_server: called when that changes
+    on_waiting: Callable[[], Awaitable[None]] | None = None
 
     def __init__(self, cfg: JuntoCfg, transport: httpx.AsyncBaseTransport | None = None,
                  poll_s: float = 1.0, settle_s: float = 2.0):
@@ -230,6 +235,114 @@ class JuntoClient:
     def knows(cls, source: str) -> bool:
         return cls._find_known(source) is not None
 
+    # ── Requests waiting for the user ────────────────────────────────────────
+
+    @classmethod
+    def waiting(cls) -> list[Request]:
+        """What agents T2 may talk to need from the user, oldest first."""
+        return [request for request in cls._waiting or [] if cls.allows(request.key)]
+
+    async def refresh_waiting(self) -> list[Request]:
+        async with self._client() as http:
+            r = await http.get("/attention")
+        if r.status_code == 404:
+            raise JuntoError("Junto is running an older version; restart the Junto app to answer agents by voice")
+        r.raise_for_status()
+        found = [request for item in r.json() if (request := Request.from_junto(item)) is not None]
+        changed = found != JuntoClient._waiting
+        JuntoClient._waiting = found
+        if changed and JuntoClient.on_waiting is not None:
+            await JuntoClient.on_waiting()
+        return self.waiting()
+
+    async def _keep_waiting_fresh(self, changed: asyncio.Event) -> None:
+        while True:
+            await changed.wait()
+            await asyncio.sleep(0.15)           # one refresh for a burst of events
+            changed.clear()
+            try:
+                await self.refresh_waiting()
+            except Exception as e:  # noqa: BLE001 - the next event or reconnect tries again
+                log.debug("Couldn't list what Junto's agents need: %s", e)
+
+    async def settle(self, request: Request, body: dict) -> bool:
+        """Decide a request by voice. False when it was already handled or has expired."""
+        async with self._client() as http:
+            r = await http.post(f"/attention/{request.id}/resolve", json={**body, "via": "voice"})
+        if r.status_code == 404:
+            return False
+        if r.status_code == 403:
+            raise JuntoError(str(r.json().get("error") or "Junto doesn't allow that by voice"))
+        r.raise_for_status()
+        return True
+
+    @classmethod
+    def high_risk_ok(cls) -> bool:
+        return cls._t2.get("voice_high_risk") is True
+
+    @classmethod
+    def speaks_up(cls) -> bool:
+        return cls._t2.get("announce_attention") is True
+
+    async def everyone(self) -> list[str]:
+        """What each agent T2 may talk to is doing, a short phrase each."""
+        async with self._client() as http:
+            r = await http.get("/agents")
+            r.raise_for_status()
+        needs = {request.key: request for request in self.waiting() if request.needs_user}
+        out = []
+        for a in r.json():
+            key = str(a.get("handle", "")).lower()
+            if not self.allows(key):
+                continue
+            state = {"online": "is free", "working": "is working", "blocked": "needs the user",
+                     "error": "ran into a problem", "offline": "is offline"}.get(str(a.get("status")), "is offline")
+            if key in needs:
+                state = "needs the user"
+            detail = speakable(a.get("status_detail") or "", 80) if state == "is working" else ""
+            out.append(f"{a.get('name') or key} {state}" + (f" (\"{detail}\")" if detail else ""))
+        return out
+
+    async def post_to_room(self, room: str, message: str) -> str:
+        """Post the user's message to a room they named; returns the room's name."""
+        want = re.sub(r"\b(the|room|group|chat|channel)\b", " ", room.lower())
+        want = _plain(want) or _plain(room)
+        async with self._client() as http:
+            r = await http.get("/rooms")
+            r.raise_for_status()
+            rooms = [x for x in r.json() if x.get("kind") == "group" and not x.get("archived_at")]
+
+            def name_of(x: dict) -> str:
+                return _plain(re.sub(r"\b(the|room|group|chat|channel)\b", " ", str(x.get("name", "")).lower())) or _plain(x.get("name", ""))
+
+            found = [x for x in rooms if name_of(x) == want] or [
+                x for x in rooms if want and (name_of(x).startswith(want) or want.startswith(name_of(x) or "?"))]
+            if len(found) != 1:
+                names = ", ".join(str(x.get("name")) for x in (found or rooms)[:8])
+                raise JuntoError(f"{'More than one room fits' if found else 'No room is called that'}. Rooms: {names or 'none'}")
+            r = await http.post(f"/rooms/{found[0]['id']}/messages", json={"body": message.strip()})
+            r.raise_for_status()
+        return str(found[0].get("name"))
+
+    async def last_reply(self, agent: dict) -> str | None:
+        """The newest message an agent wrote, in any room."""
+        newest: dict | None = None
+        async with self._client() as http:
+            r = await http.get("/rooms")
+            r.raise_for_status()
+            rooms = [x for x in r.json() if not x.get("archived_at")
+                     and any((m.get("agent") or {}).get("id") == agent.get("id") for m in x.get("members", []))]
+            rooms.sort(key=lambda x: x.get("last_message_at") or 0, reverse=True)
+            for room in rooms[:6]:
+                r = await http.get(f"/rooms/{room['id']}/messages", params={"limit": 50})
+                r.raise_for_status()
+                for m in r.json():
+                    if (m.get("sender_agent_id") == agent.get("id") and not m.get("streaming")
+                            and m.get("kind", "text") in ("text", "message", None) and str(m.get("body", "")).strip()
+                            and (newest is None or (m.get("created_at") or 0) > (newest.get("created_at") or 0))):
+                        newest = m
+        return str(newest["body"]).strip() if newest else None
+
     async def watch_agents(self, on_status: Callable[[dict, str], Awaitable[None]],
                            on_gone: Callable[[], Awaitable[None]]) -> None:
         """Follow Junto's live events and report when its agents start and finish work:
@@ -238,15 +351,22 @@ class JuntoClient:
         headers = {"Authorization": f"Bearer {self.cfg.token}"}
         lost_at: float | None = None
         wait = 5.0
+        changed = asyncio.Event()
+        keeper = asyncio.create_task(self._keep_waiting_fresh(changed))
         while True:
             settling: dict[str, asyncio.Task] = {}
             try:
                 async with connect(url, additional_headers=headers, open_timeout=10, max_size=None) as ws:
                     log.info("Following Junto's agents")
                     lost_at, wait = None, 5.0
+                    changed.set()
                     async for raw in ws:
                         await self._follow_status(raw, settling, on_status)
+                        # A request that expires has no event of its own, but its agent's status changes
+                        if json.loads(raw).get("t") in ("attention.new", "attention.resolved", "agent.status"):
+                            changed.set()
             except asyncio.CancelledError:
+                keeper.cancel()
                 raise
             except Exception as e:  # noqa: BLE001 - Junto may be closed; keep trying
                 log.debug("Junto live events unavailable: %s", e)
@@ -256,6 +376,10 @@ class JuntoClient:
             now = time.monotonic()
             lost_at = lost_at if lost_at is not None else now
             if now - lost_at >= JUNTO_GONE_S:
+                if JuntoClient._waiting:
+                    JuntoClient._waiting = None
+                    if JuntoClient.on_waiting is not None:
+                        await JuntoClient.on_waiting()
                 await on_gone()
             await asyncio.sleep(wait)
             wait = min(30.0, wait * 1.5)

@@ -179,6 +179,8 @@ void t2_usb_link_run_blocking(void)
     /* Silence ESP_LOG so log lines never corrupt binary frames on USB-Serial/JTAG */
     esp_log_level_set("*", ESP_LOG_NONE);
 
+    /* The Wi-Fi Core stays connected but shouldn't speak up: this computer's Core has T2 now */
+    t2_link_send_json("{\"type\":\"elsewhere\"}");
     s_active = true;
     t2_link_send_hello();
     if (s_cbs.on_connected) {
