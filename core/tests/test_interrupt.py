@@ -1,5 +1,6 @@
 """Nothing the user says is lost around a wake, and an interrupted reply stays interrupted."""
 import asyncio
+import re
 import sys
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import t2_bench
 from franklin import server
 from franklin.duplex.base import DuplexEvent, SessionContext, build_system_instructions
+from franklin.duplex.gemini_live import _tool_declarations
 from test_server_regressions import FakeProvider, ImmediateConfirmer, dispose, eventually, make_session
 
 FRAME = 1024                    # 32 ms
@@ -199,6 +201,15 @@ def test_franklin_is_one_assistant():
     assert "route straight to Hermes" not in text
     assert "Never mention Hermes" in text and "Never say you can't do something" in text
     assert "someone else, believe them" in text
+
+
+def test_no_agent_is_given_a_gender():
+    """Outside the rule itself, nothing T2's models are told may call an agent he or she."""
+    ctx = SessionContext(assistant_name="Franklin", agent_name="Hermes", now_str="today", junto_agent="Dot",
+                         other_agents=["fx", "Dot"], team_room="T2")
+    text = build_system_instructions(ctx) + str(_tool_declarations("Hermes", "Dot", ["fx", "Dot"], "fx", "T2"))
+    text = text.replace("never 'he' or 'she'", "")
+    assert not re.search(r"\b(he|him|his|she|her|hers)\b", text, re.IGNORECASE)
 
 
 @pytest.mark.parametrize("error,says", [

@@ -50,14 +50,14 @@ def _context() -> SessionContext:
     return SessionContext(assistant_name="Franklin", agent_name="Hermes", now_str="Monday 3 PM")
 
 
-def test_franklin_prompts_refer_to_agents_with_male_pronouns():
+def test_franklin_prompts_give_agents_no_gender():
     ctx = SessionContext(
         assistant_name="Franklin", agent_name="Hermes", now_str="Monday 3 PM", junto_agent="Dot",
     )
     instructions = build_system_instructions(ctx)
-    assert "he knows their ChatGPT" in instructions
-    assert "his answer back" in instructions
-    rule = "always use 'he' and male pronouns (he/him/his), never 'she' or 'her'"
+    assert "it knows their ChatGPT" in instructions
+    assert "its answer back" in instructions
+    rule = "call them by name or 'it', never 'he' or 'she'"
     assert rule in instructions
     assert rule in VOICE_AGENT_SYSTEM
 

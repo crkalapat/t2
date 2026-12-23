@@ -723,7 +723,7 @@ class T2DeviceSession:
         if not note.endswith((".", "!", "?")):
             note += "."
         self._hold_note(note, change.key, change.auto)
-        if change.still_working:                # another task of his is still running
+        if change.still_working:                # another of its tasks is still running
             await self.send_json({"type": "sound", "id": "error" if failed else "done"})
             self._finished[change.key] = Finished("failed" if failed else "done", sticky=True)
             await self._show_agent(change.key)
@@ -1274,7 +1274,7 @@ class T2DeviceSession:
                     await show_working_ring()
                 await self.junto.tell(request)
                 log.info("Passed a follow-up to %s", self.cfg.junto.agent_name)
-                result = (f"Passed that along to {self.cfg.junto.agent_name}; his answer to both is "
+                result = (f"Passed that along to {self.cfg.junto.agent_name}; its answer to both is "
                           f"still on the way.")
             elif to_junto:
                 log.info("Asking %s in Junto", self.cfg.junto.agent_name)

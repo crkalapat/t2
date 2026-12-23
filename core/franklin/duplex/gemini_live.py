@@ -37,7 +37,7 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
         "name": f"ask_{junto_agent.lower()}",
         "description": (
             f"Hand a request to {junto_agent}, the user's personal ChatGPT agent, when they ask for "
-            f"{junto_agent} or ChatGPT by name. His answer takes 15 to 60 seconds."
+            f"{junto_agent} or ChatGPT by name. Its answer takes 15 to 60 seconds."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -118,7 +118,7 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
                     f"(their default coding agent) and/or a request for {junto_agent or 'their personal agent'} "
                     f"(their personal agent: calendar, email, web, personal stuff). Use it whenever the user "
                     f"mentions {coder} or 'my coding agent', or asks for {coder} and "
-                    f"{junto_agent or 'their personal agent'} together. {coder} pings T2 when his code "
+                    f"{junto_agent or 'their personal agent'} together. {coder} pings T2 when its code "
                     f"is done; the other answer comes back here in 15 to 60 seconds. Say a quick 'on it' first."
                 ),
                 "parameters": {
