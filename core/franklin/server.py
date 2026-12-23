@@ -60,7 +60,7 @@ COMMAND_SILENT_S = 4.0       # if the model never answers the command, close thi
 MIC_SPEECH_MIN_DB = -60.0
 MIC_SPEECH_OVER_FLOOR_DB = 10.0
 TALK_OVER_KEEP_S = 0.7       # real mic audio kept while T2 talks, for the words that interrupted it
-CUT_GAP_S = 1.0              # a cut-off reply is over once the model sends nothing for this long
+CUT_UNHEARD_S = 2.0          # the model hears an interruption within this, or carries on with its reply
 WORDS_HOLD_S = 2.5            # after a reply, user speech holds the session this long past their last word
 
 
@@ -218,7 +218,9 @@ class T2DeviceSession:
         # Interrupting: the real mic audio behind T2's own voice, and dropping the rest of a reply
         self._talk_over_buf = bytearray()
         self._reply_open = False                # the model is still sending the current reply
-        self._cut_at = 0.0                      # >0: drop reply audio, last dropped at this time
+        self._cut_at = 0.0                      # >0: T2 was talked over then; hold back the old reply
+        self._cut_noticed = False               # the model heard whoever talked over it
+        self._cut_audio = bytearray()           # the rest of that reply, in case it didn't
         # Timing log (see t2_bench.py --timings)
         self._wake_at = 0.0
         self._speech_at = 0.0                   # last time the user's voice was heard
@@ -809,7 +811,8 @@ class T2DeviceSession:
         self._command_turn = self._conversational = False
         self._cmd_at = 0.0
         self._reply_open = False
-        self._cut_at = self._speech_at = 0.0
+        self._cut_over()
+        self._speech_at = 0.0
         self._talk_over_buf.clear()
         await self.send_json({"type": "live", "active": True, "standby": False})
         if not wake_is_current():
@@ -928,15 +931,18 @@ class T2DeviceSession:
             if self._recording_guard:
                 return
             now = time.monotonic()
+            pcm = ev.audio_pcm16
             if self._cut_at:
-                if now - self._cut_at < CUT_GAP_S:
-                    self._cut_at = now          # still the reply the user cut off
-                    return
-                self._cut_at = 0.0
+                self._cut_audio.extend(pcm)
+                if self._cut_noticed or now - self._cut_at < CUT_UNHEARD_S:
+                    return                      # still the reply the user talked over
+                log.info("The model never heard the interruption; going on with the reply")
+                pcm = bytes(self._cut_audio)
+                self._cut_over()
             self._reply_open = getattr(provider, "marks_reply_end", False)
             starting = now >= self._play_end
-            self._play_end = max(self._play_end, now) + len(ev.audio_pcm16) / 2 / 16000
-            if ev.audio_pcm16.strip(b"\x00"):
+            self._play_end = max(self._play_end, now) + len(pcm) / 2 / 16000
+            if pcm.strip(b"\x00"):
                 if starting and self._speech_at:
                     log.info("TIMING speech_to_reply=%d ms", (now - self._speech_at) * 1000)
                     self._speech_at = 0.0
@@ -945,7 +951,7 @@ class T2DeviceSession:
                 self._model_replied = True
                 if self._state != "speaking":
                     await self.set_state("speaking")
-            await self.send_audio(ev.audio_pcm16)
+            await self.send_audio(pcm)
 
         elif ev.kind == "transcript":
             self._last_activity = time.monotonic()
@@ -954,6 +960,7 @@ class T2DeviceSession:
                 # Streamed in word-sized pieces: a sign they're talking, not a memory entry
                 if ev.text.strip():
                     self._heard_words_at = self._last_activity
+                    self._cut_over()
             else:
                 self.memory.add(ev.role or "assistant", ev.text)
 
@@ -961,6 +968,9 @@ class T2DeviceSession:
             # The model heard the user start or stop talking. T2 only reports speech edges, so
             # speech that began before the wake (one breath: "Franklin, ask...") never shows there.
             self._user_speaking = ev.text == "start"
+            self._cut_noticed = True
+            if not self._user_speaking:
+                self._cut_over()
             if self._user_speaking and self._command_turn and time.monotonic() - self._cmd_at > 1.0:
                 self._command_turn = False      # They kept talking after the command: a conversation
                 self._conversational = True
@@ -969,12 +979,20 @@ class T2DeviceSession:
 
         elif ev.kind == "reply_end":
             self._reply_open = False
-            self._cut_at = 0.0
+            if self._cut_audio and not self._cut_noticed:
+                # It finished the reply without noticing anyone: let T2 finish it too
+                rest = bytes(self._cut_audio)
+                self._cut_over()
+                await self._handle_duplex_event(
+                    provider, DuplexEvent(kind="audio", audio_pcm16=rest), speaking_ref)
+                self._reply_open = False
+            else:
+                self._cut_over()
 
         elif ev.kind == "interrupted":
             log.info("Model reply interrupted (it heard speech over its own voice)")
             self._reply_open = False
-            self._cut_at = 0.0
+            self._cut_over()
             self._last_activity = time.monotonic()
             self._play_end = 0.0
             await self.send_json({"type": "audio_stop"})
@@ -1491,11 +1509,23 @@ class T2DeviceSession:
             await self._hear(said)
 
     def _cut_reply(self) -> None:
-        """T2 stopped playing: let the mic through again, and drop what's left of this reply (the
+        """T2 stopped playing: let the mic through again, and hold back what's left of this reply (the
         model sends a reply faster than it plays, so more of it may still be on its way)."""
         self._play_end = 0.0
         if self._reply_open:
             self._cut_at = time.monotonic()
+            self._cut_noticed = False
+            self._cut_audio.clear()
+        # They have something to say: wait for it as long as after "Franklin"
+        self._model_replied = False
+        self._command_turn = False
+        self._last_activity = time.monotonic()
+
+    def _cut_over(self) -> None:
+        """What the model sends from here on is a new reply. It doesn't always say it was interrupted,
+        so having heard the user finish counts too."""
+        self._cut_at = 0.0
+        self._cut_audio.clear()
 
     async def _finalize_stage2_wake(self) -> None:
         if not self._pending_wake_active:

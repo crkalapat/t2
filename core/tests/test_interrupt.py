@@ -128,6 +128,57 @@ async def test_a_reply_already_sent_in_full_doesnt_silence_the_next(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("heard", [
+    [DuplexEvent(kind="user_activity", text="start"), DuplexEvent(kind="user_activity", text="end")],
+    [DuplexEvent(kind="transcript", role="user", text="Wait, what?")],
+    [DuplexEvent(kind="interrupted")],
+])
+async def test_a_quick_answer_to_an_interruption_is_played(heard):
+    """Gemini often doesn't say it was interrupted; its answer was taken for the old reply and dropped."""
+    provider = Provider()
+    session = await start(provider)
+    say = DuplexEvent(kind="audio", audio_pcm16=b"\x01\x02" * 1600)
+    await session._handle_duplex_event(provider, say, [False])
+    await session.handle_json({"type": "barge_in", "source": "voice"})
+    await session._handle_duplex_event(provider, say, [False])          # still the old one
+    for ev in heard:
+        await session._handle_duplex_event(provider, ev, [False])
+    played = len(session.ws.sent)
+    await session._handle_duplex_event(provider, say, [False])
+    assert sum(len(m) for m in session.ws.sent[played:] if isinstance(m, bytes)) == 3200
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [False, True])
+async def test_a_reply_goes_on_when_the_model_heard_nobody(monkeypatch, finished):
+    monkeypatch.setattr(server, "CUT_UNHEARD_S", 0.0 if not finished else 60.0)
+    provider = Provider()
+    session = await start(provider)
+    say = DuplexEvent(kind="audio", audio_pcm16=b"\x01\x02" * 1600)
+    await session._handle_duplex_event(provider, say, [False])
+    await session.handle_json({"type": "barge_in", "source": "voice"})
+    played = len(session.ws.sent)
+    await session._handle_duplex_event(provider, say, [False])
+    if finished:
+        assert len(session.ws.sent) == played           # might yet hear them
+        await session._handle_duplex_event(provider, DuplexEvent(kind="reply_end"), [False])
+    assert sum(len(m) for m in session.ws.sent[played:] if isinstance(m, bytes)) == 3200
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_after_an_interruption_it_waits_like_after_the_name():
+    provider = Provider()
+    session = await start(provider)
+    session._model_replied = True                       # which closes the session after linger_s
+    session._last_activity = 0.0
+    await session.handle_json({"type": "barge_in", "source": "voice"})
+    assert not session._model_replied and session._last_activity > 0.0
+    await dispose(session)
+
+
+@pytest.mark.asyncio
 async def test_a_rejected_name_lets_the_reply_go_on():
     provider = Provider()
     session = await start(provider, SlowConfirmer(accepted=False))
