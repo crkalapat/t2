@@ -136,6 +136,8 @@ def q_scores(ql, win):
 
 
 def export_t2mw(ql, path, ch, threshold, hold):
+    if not 8 <= ch <= 128:
+        raise ValueError("T2 accepts between 8 and 128 hidden channels")
     with open(path, "wb") as f:
         f.write(struct.pack("<4sIIIIfII", b"T2MW", 2, N_MELS, N_FRAMES, ch, threshold, hold, 0))
         f.write(ql["mu"].astype("<f4").tobytes())
@@ -213,6 +215,8 @@ def main():
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--qat-rounds", type=int, default=2, help="last rounds trained through int8 rounding")
     args = ap.parse_args()
+    if not 8 <= args.hidden <= 128:
+        ap.error("T2 accepts between 8 and 128 hidden channels")
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
     rng_t = torch.Generator().manual_seed(0)
@@ -264,6 +268,7 @@ def main():
               f"{hard.mean() * 100:.3f}% of negatives over 0.15 ({time.time() - t0:.0f} s)", flush=True)
 
     net.cpu().eval()
+    net.qat = False
     ql = quantized_layers(net)
     with torch.no_grad():
         chk = rng.choice(pos_idx, 2000)
@@ -290,6 +295,10 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
     for g in POS_EVAL:
         for f in np.flatnonzero((grp == gid[g]) & (lab == 1)):
             first_pos.setdefault(clip[f], f)
+    if not any(g in res and any(c in first_pos for c in np.unique(clip[res[g][0]])) for g in POS_EVAL):
+        raise ValueError("Model export requires labeled held-out wake clips")
+    if not any(g in res for g in STREAMS):
+        raise ValueError("Model export requires a held-out negative audio stream")
 
     def caught(g, thr, hold):
         if g not in res:
@@ -312,7 +321,7 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
         for thr in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
             cp, lat_p = caught("pos_eval", thr, hold)
             cm, lat_m = caught("pos_mac_eval", thr, hold)
-            fw = {g: (len(triggers(res[g][1], res[g][0], clip, thr, hold)) / hours[g] if g in res else 0.0) for g in STREAMS}
+            fw = {g: (len(triggers(res[g][1], res[g][0], clip, thr, hold)) / hours[g] if g in res else float("nan")) for g in STREAMS}
             sa = ""
             if "neg_mac_eval" in res:
                 pts, sc = res["neg_mac_eval"]
@@ -323,7 +332,7 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
                   f"              | {fw['neg_noise_eval']:6.1f} {fw['neg_esc_eval']:5.1f} {fw['neg_speech_eval']:6.1f}  | {sa}",
                   flush=True)
             score = np.nansum([cp, cm])
-            if sum(fw.values()) <= 3.0 and (best is None or score > best[0]):
+            if sum(fw[g] for g in STREAMS if g in res) <= 3.0 and (best is None or score > best[0]):
                 best = (score, thr, hold)
     if best is None:
         best = (0, 0.9, 4)

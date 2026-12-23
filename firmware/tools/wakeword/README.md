@@ -23,8 +23,9 @@ python3.12 -m venv $D/.venv && $D/.venv/bin/pip install torch numpy scipy soundf
 # LibriSpeech dev-clean and test-clean (openslr.org/12) and ESC-50 (github.com/karolpiczak/ESC-50) under $D,
 # and Piper's en_US-libritts_r-medium voice (huggingface.co/rhasspy/piper-voices)
 
-$D/.venv/bin/python gen.py $D/t2_data.npz 8000 6000 VOICE.onnx 4 \
-    $D/dl-esc50/ESC-50-master/audio $D/dl-librispeech/LibriSpeech/dev-clean $D/dl-librispeech/LibriSpeech/test-clean
+$D/.venv/bin/python gen.py $D/t2_data.npz --pos 8000 --neg 6000 --voice VOICE.onnx --noise-hours 4 \
+    --esc $D/dl-esc50/ESC-50-master/audio --speech $D/dl-librispeech/LibriSpeech/dev-clean \
+    --speech-eval $D/dl-librispeech/LibriSpeech/test-clean
 $D/.venv/bin/python train.py $D/t2_data.npz franklin_mww.bin
 
 clang -O2 -I host/stubs -I ../../main -o host/harness host/harness.c ../../main/t2_neural_wake.c -lm

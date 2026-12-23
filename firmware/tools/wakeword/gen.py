@@ -28,6 +28,8 @@ from scipy.signal import resample_poly
 from features import HOP, N_FRAMES, log_mel, t2_sounds
 
 RATE = 16000
+EVAL_SPEAKERS = tuple(range(0, 904, 9))
+TRAIN_SPEAKERS = tuple(s for s in range(904) if s not in EVAL_SPEAKERS)
 GROUPS = ["pos_train", "pos_eval", "neg_tts", "neg_noise", "neg_noise_eval", "neg_esc", "neg_esc_eval",
           "neg_speech", "neg_speech_eval", "pos_mac", "pos_mac_eval", "neg_mac", "neg_mac_eval"]
 
@@ -230,20 +232,20 @@ def scene(rng, n):
     return x
 
 
-def babble(rng, n):
+def babble(rng, n, speakers):
     out = np.zeros(n)
     for _ in range(3):
-        b = say(NEG[rng.integers(len(NEG))], rng, int(rng.integers(904)))
+        b = say(NEG[rng.integers(len(NEG))], rng, int(rng.choice(speakers)))
         s = int(rng.integers(0, max(1, n - len(b))))
         out[s:s + len(b)] += b[: n - s]
     return out + rng.normal(0, 0.02, n)
 
 
-def background(rng, n):
+def background(rng, n, speakers):
     """What's going on behind a spoken clip. Unit RMS."""
     r = rng.random()
     if r < 0.2 and VOICE is not None:               # (no voice loaded: negatives only, and those are speech already)
-        return _unit(babble(rng, n))
+        return _unit(babble(rng, n, speakers))
     if r < 0.3:
         return _unit(rng.normal(0, 1, n))
     x = steady(rng, n)
@@ -334,6 +336,7 @@ def _neg_labels(n):
 def make(job):
     kind, seed, arg = job
     rng = np.random.default_rng(seed)
+    speakers = EVAL_SPEAKERS if kind.endswith("_eval") else TRAIN_SPEAKERS
     if kind.startswith("neg_noise"):
         m = frames(scene(rng, int(rng.uniform(15, 30) * RATE)), rng, set_level=False)
         return kind, m, _neg_labels(len(m))
@@ -348,14 +351,18 @@ def make(job):
         parts = []
         for path in arg:
             a, sr = soundfile.read(path, dtype="float32", always_2d=True)
-            parts.append(a[:, 0] * rng.uniform(0.3, 1.0))
+            mono = a[:, 0]
+            if sr != RATE:
+                divisor = np.gcd(sr, RATE)
+                mono = resample_poly(mono, RATE // divisor, sr // divisor)
+            parts.append(mono * rng.uniform(0.3, 1.0))
             parts.append(np.zeros(int(rng.uniform(0.1, 0.8) * RATE), np.float32))
         x = np.concatenate(parts).astype(np.float64)
         if AUGMENT and rng.random() < 0.8:
             x = channel(rng, x)
         sig = np.sqrt(np.mean(x ** 2)) + 1e-9
         x = room(rng, x)[: len(x)]
-        x = x + background(rng, len(x)) * sig * 10 ** (-rng.uniform(8, 40) / 20)
+        x = x + background(rng, len(x), speakers) * sig * 10 ** (-rng.uniform(8, 40) / 20)
         m = frames(x, rng)
         return kind, m, _neg_labels(len(m))
 
@@ -401,7 +408,7 @@ def make(job):
         clip = channel(rng, clip)
     clip = room(rng, clip)[: len(clip)]
     sig = np.sqrt(np.mean(word ** 2)) + 1e-9
-    clip = clip + background(rng, len(clip)) * sig * 10 ** (-rng.uniform(3, 30) / 20)
+    clip = clip + background(rng, len(clip), speakers) * sig * 10 ** (-rng.uniform(3, 30) / 20)
     m = frames(clip, rng)
     if not pos:
         return kind, m, _neg_labels(len(m))
@@ -468,12 +475,10 @@ if __name__ == "__main__":
     args = ap.parse_args()
     AUGMENT = not args.no_augment
 
-    eval_spk = set(range(0, 904, 9))                 # every 9th Piper speaker is never trained on
-    train_spk = [sp for sp in range(904) if sp not in eval_spk]
     rng = np.random.default_rng(1 if AUGMENT else 0)
-    jobs = [("pos_train", i, int(rng.choice(train_spk))) for i in range(args.pos)]
-    jobs += [("pos_eval", 10**6 + i, int(rng.choice(sorted(eval_spk)))) for i in range(args.pos // 8)]
-    jobs += [("neg_tts", 2 * 10**6 + i, int(rng.integers(904))) for i in range(args.neg)]
+    jobs = [("pos_train", i, int(rng.choice(TRAIN_SPEAKERS))) for i in range(args.pos)]
+    jobs += [("pos_eval", 10**6 + i, int(rng.choice(EVAL_SPEAKERS))) for i in range(args.pos // 8)]
+    jobs += [("neg_tts", 2 * 10**6 + i, int(rng.choice(TRAIN_SPEAKERS))) for i in range(args.neg)]
     n_noise = int(args.noise_hours * 3600 / 22.5)
     jobs += [("neg_noise", 3 * 10**6 + i, 0) for i in range(n_noise)]
     jobs += [("neg_noise_eval", 4 * 10**6 + i, 0) for i in range(n_noise // 4)]

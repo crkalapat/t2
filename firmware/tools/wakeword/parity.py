@@ -13,7 +13,7 @@ import tempfile
 import numpy as np
 
 from features import EVAL_STRIDE, N_FRAMES, log_mel
-from train import N_BLOCKS, T_OUT, q_scores
+from train import N_BLOCKS, T_OUT, q_scores, triggers
 import struct
 
 
@@ -49,6 +49,8 @@ def main():
         import wave
         with wave.open(wav) as w:
             x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32)
+        if not len(x) or not x.any():
+            sys.exit("Speech synthesis produced no audio to compare")
     rng = np.random.default_rng(1)
     x = np.concatenate((np.zeros(8000), x, np.zeros(8000))) * 0.3 + rng.normal(0, 30, len(x) + 16000)
     pcm = np.clip(np.round(x), -32768, 32767).astype(np.int16)
@@ -62,19 +64,21 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     out = subprocess.run([os.path.join(here, "host", "harness")], input=pcm.tobytes(), capture_output=True,
                          env={**os.environ, "T2_MODEL": os.path.abspath(model)}, check=True).stdout.decode()
-    c = {}
-    for line in out.split("\n"):
-        if line:
-            f, sc, _ = line.split()
-            c[int(f)] = float(sc)
-    cs = np.array([c.get(int(p), np.nan) for p in pts])
-    ok = ~np.isnan(cs)
-    d = np.abs(cs[ok] - py[ok])
-    print(f"{ok.sum()} of {len(pts)} runs compared; max |C - Python| = {d.max():.2e}, mean {d.mean():.2e}; "
-          f"peak score C {np.nanmax(cs):.3f}, Python {py.max():.3f}")
-    # also the features alone, through the score's sensitivity: report the worst run
-    i = np.argmax(np.where(ok, np.abs(np.nan_to_num(cs) - py), 0))
+    rows = [line.split() for line in out.splitlines()]
+    actual_frames = [int(frame) for frame, _, _ in rows]
+    if not len(pts) or not np.array_equal(actual_frames, pts):
+        sys.exit(f"Inference frames differ: expected {len(pts)} runs, received {len(rows)}")
+    cs = np.array([float(value) for _, value, _ in rows])
+    actual_hits = [int(frame) for frame, _, hit in rows if int(hit)]
+    expected_hits = triggers(py, pts, np.zeros(len(mel), dtype=int), thr, hold)
+    if not np.array_equal(actual_hits, expected_hits):
+        sys.exit(f"Trigger frames differ: C {actual_hits}, Python {expected_hits.tolist()}")
+    d = np.abs(cs - py)
+    print(f"{len(pts)} runs compared; max |C - Python| = {d.max():.2e}, mean {d.mean():.2e}")
+    i = np.argmax(d)
     print(f"worst at frame {pts[i]}: C {cs[i]:.5f} Python {py[i]:.5f}")
+    if not np.all(d <= 1e-4):
+        sys.exit("Inference scores differ by more than 0.0001")
 
 
 if __name__ == "__main__":
