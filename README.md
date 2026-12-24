@@ -16,6 +16,8 @@ one custom board in its own enclosure.
 - **Works anywhere it gets power.** Plug it into a wall outlet and it talks over Wi-Fi to Franklin
   Core in the cloud. Plug it into a laptop and it talks to Core on that laptop over the USB-C
   cable, using the agents that run there.
+- **A USB speaker and microphone.** Plugged into a computer, T2 shows up as "T2" in its sound
+  settings, so calls and music can use it. No driver needed.
 - **Device controls by voice.** Timers, alarms and reminders (kept on T2, so they survive a power cut), weather, volume, brightness, a night
   light, and "good night" (the lights fade out).
 - **Privacy switch.** A hardware mute latch physically cuts power to the microphones.

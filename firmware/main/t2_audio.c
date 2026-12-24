@@ -24,6 +24,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "model_path.h"
 
@@ -119,6 +120,32 @@ static t2_talkover_t s_talkover;
 static volatile int s_talkover_ms = 0;
 static t2_audio_meters_t s_meters = { -96.0f, -96.0f, -96.0f, -96.0f, false };
 
+/* A computer using T2 as its USB speaker and microphone. USB delivers 1 ms packets and the AFE
+ * 32 ms frames, so each direction buffers a little before it starts, and trims itself when the
+ * two clocks drift apart. */
+#define HOST_RING_BYTES         (T2_AUDIO_SAMPLE_RATE * 2)              /* 1 s each way */
+/* Start after 160 ms, as Core's voice does: when playback starts, the I2S DMA (6 x 16 ms) swallows
+ * 96 ms at once, and with 80 ms buffered the start of every sound ran dry */
+#define HOST_PLAY_PREBUF        (T2_AUDIO_SAMPLE_RATE * 160 / 1000)
+#define HOST_PLAY_MAX           (T2_AUDIO_SAMPLE_RATE * 400 / 1000)     /* trim back above 400 ms */
+/* Two AFE frames. While T2 plays speech from the computer, the AFE falls behind and drops about 7% of
+ * its output (14.9k samples/s, measured 2026-12-24; room speech and test tones don't do it), so the
+ * microphone stream gets gaps then. A deeper buffer only adds latency: the audio is gone. */
+#define HOST_MIC_PREBUF         (T2_AUDIO_SAMPLE_RATE * 64 / 1000)
+#define HOST_MIC_MAX            (T2_AUDIO_SAMPLE_RATE * 160 / 1000)
+#define HOST_MIC_IDLE_US        300000LL    /* the computer stopped recording */
+#define HOST_DUCK               0.25f       /* the computer's sound while T2 talks or chimes */
+static StreamBufferHandle_t s_host_play = NULL;
+static StreamBufferHandle_t s_host_mic = NULL;
+static volatile float s_host_gain = 1.0f;
+static volatile int64_t s_host_mic_read_us = 0;
+static volatile bool s_host_mic_primed = false;
+static volatile uint32_t s_host_dry = 0;    /* the computer's sound ran out mid-stream */
+static volatile uint32_t s_host_trims = 0;  /* skipped ahead because it piled up */
+static volatile uint32_t s_afe_out_samples = 0; /* clean samples out of the AFE since boot */
+static volatile uint32_t s_feed_short = 0;      /* mic reads that came up short (not fed to the AFE) */
+static volatile uint32_t s_afe_gap_max_ms = 0;  /* longest wait between AFE frames since last asked */
+
 static float rms_to_dbfs(float sum_sq, size_t n)
 {
     if (n == 0) return -96.0f;
@@ -207,6 +234,7 @@ static void audio_feed_task(void *arg)
         size_t got = 0;
         esp_err_t err = t2_codec_read_tdm(tdm_buf, chunk, &got, 100);
         if (err != ESP_OK || got < chunk) {
+            s_feed_short++;
             continue; /* AFE feed() always consumes exactly `chunk` frames: never feed stale data */
         }
 
@@ -281,6 +309,16 @@ static void audio_fetch_task(void *arg)
 
         const int16_t *pcm = res->data;
         const size_t samples = (size_t)(res->data_size / sizeof(int16_t));
+        s_afe_out_samples += samples;
+        {
+            static int64_t last_frame_us = 0;
+            const int64_t frame_us = esp_timer_get_time();
+            if (last_frame_us != 0) {
+                uint32_t gap_ms = (uint32_t)((frame_us - last_frame_us) / 1000);
+                if (gap_ms > s_afe_gap_max_ms) s_afe_gap_max_ms = gap_ms;
+            }
+            last_frame_us = frame_us;
+        }
         const int64_t now_us = esp_timer_get_time();
 
         /* Update clean speech meter & reactive mic level for LED ring */
@@ -309,6 +347,20 @@ static void audio_fetch_task(void *arg)
 
         /* Always keep 1.5 s clean post-AEC preroll rolling */
         preroll_push(pcm, samples);
+
+        /* A computer recording from T2 over USB gets the same clean audio (silence when muted:
+         * the feed task already zeroed the mics) */
+        if (s_host_mic) {
+            if (s_host_mic_read_us != 0 && now_us - s_host_mic_read_us < HOST_MIC_IDLE_US) {
+                size_t bytes = samples * sizeof(int16_t);
+                if (xStreamBufferSpacesAvailable(s_host_mic) >= bytes) {
+                    xStreamBufferSend(s_host_mic, pcm, bytes, 0);
+                }
+            } else if (xStreamBufferBytesAvailable(s_host_mic) > 0) {
+                xStreamBufferReset(s_host_mic);     /* stale: the next recording starts fresh */
+                s_host_mic_primed = false;
+            }
+        }
 
         const bool recording = s_recording;
         if (recording != rec_state) {
@@ -430,6 +482,11 @@ static void audio_play_task(void *arg)
     bool voice_fade_in = false;    /* Next voice frame starts from silence */
     int64_t prebuf_since_us = 0;   /* When the unprimed ring first held voice */
     int64_t dry_since_us = 0;      /* When the ring ran dry while voice was flowing (0 = not dry) */
+    static int16_t host_frame[PLAY_FRAME_SAMPLES];  /* static: keeps the 4 KB stack as it was */
+    bool host_primed = false;      /* The computer's sound has buffered enough to play */
+    bool host_fade_in = false;
+    float host_duck = 1.0f;
+    int host_quiet_frames = 1000;  /* Frames of digital silence from the computer in a row */
 
     while (true) {
         if (!t2_codec_is_ready()) {
@@ -565,8 +622,68 @@ static void audio_play_task(void *arg)
             }
         }
 
+        /* 4. Mix a computer's sound (T2 as its USB speaker) under T2's own, turned down while T2
+         * talks or chimes. It's not T2's voice: it doesn't make T2 "playing" (barge-in, speaking
+         * lights), only keeps the amp on. */
+        const bool own_audio = has_audio;
+        if (s_host_play) {
+            size_t avail = xStreamBufferBytesAvailable(s_host_play) / sizeof(int16_t);
+            if (avail > HOST_PLAY_MAX) {
+                /* The computer's clock runs a little fast: skip back to the target depth */
+                size_t drop = (avail - HOST_PLAY_PREBUF) * sizeof(int16_t);
+                while (drop > 0) {
+                    size_t n = (drop > sizeof(host_frame)) ? sizeof(host_frame) : drop;
+                    xStreamBufferReceive(s_host_play, host_frame, n, 0);
+                    drop -= n;
+                }
+                avail = HOST_PLAY_PREBUF;
+                s_host_trims++;
+            }
+            if (!host_primed && avail >= HOST_PLAY_PREBUF) {
+                host_primed = true;
+                host_fade_in = true;
+            }
+            if (host_primed) {
+                size_t n = xStreamBufferReceive(s_host_play, host_frame, sizeof(host_frame), 0) / sizeof(int16_t);
+                const bool dry = n < PLAY_FRAME_SAMPLES;
+                if (dry) {
+                    host_primed = false;        /* ran dry: rebuffer before playing on */
+                    if (host_quiet_frames == 0) s_host_dry++;   /* mid-sound, not the end of one */
+                }
+                const float duck_to = own_audio ? HOST_DUCK : 1.0f;
+                const float gain = s_host_gain;
+                /* An app holding T2 open streams digital silence: that mustn't keep the amp on */
+                bool audible = false;
+                for (size_t i = 0; i < n; i++) {
+                    if (host_frame[i] > 8 || host_frame[i] < -8) {
+                        audible = true;
+                        break;
+                    }
+                }
+                if (audible) host_quiet_frames = 0;
+                else if (host_quiet_frames < 1000) host_quiet_frames++;
+                for (size_t i = 0; i < n; i++) {
+                    /* ramp the duck across the frame so it doesn't click */
+                    float duck = host_duck + (duck_to - host_duck) * ((float)(i + 1) / (float)n);
+                    float k = gain * duck;
+                    if (host_fade_in && i < VOICE_FADE_SAMPLES) k *= (float)i / (float)VOICE_FADE_SAMPLES;
+                    if (dry && n - i <= VOICE_FADE_SAMPLES) k *= (float)(n - i - 1) / (float)VOICE_FADE_SAMPLES;
+                    int32_t mixed = (int32_t)frame[i] + (int32_t)((float)host_frame[i] * k);
+                    if (mixed > 32767) mixed = 32767;
+                    if (mixed < -32768) mixed = -32768;
+                    frame[i] = (int16_t)mixed;
+                }
+                if (n > 0) {
+                    host_duck = duck_to;
+                    host_fade_in = false;
+                    /* ~1 s of silence before the amp may idle, so pauses between sounds stay seamless */
+                    if (host_quiet_frames < 60) has_audio = true;
+                }
+            }
+        }
+
         if (has_audio) {
-            s_playing = true;
+            s_playing = own_audio;
             last_active_us = now_us;
 
             /* Pop-free amp wake: enable PAM8302A just before sending non-silent audio */
@@ -586,7 +703,7 @@ static void audio_play_task(void *arg)
             float spk_rms = t2_dsp_process_pcm16(&s_dsp, frame, PLAY_FRAME_SAMPLES);
             t2_status_t st;
             t2_status_get(&st);
-            t2_status_set_levels(st.mic_rms, spk_rms);
+            t2_status_set_levels(st.mic_rms, own_audio ? spk_rms : 0.0f);   /* lights follow T2's voice only */
             t2_codec_write_mono(frame, PLAY_FRAME_SAMPLES, 50);
         } else {
             if (s_playing) {
@@ -622,6 +739,10 @@ esp_err_t t2_audio_init(t2_audio_event_cb_t evt_cb, t2_audio_pcm_cb_t pcm_cb, vo
     s_preroll_buf = heap_caps_calloc(PREROLL_SAMPLES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_play_ring   = heap_caps_calloc(PLAY_RING_SAMPLES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_preroll_buf || !s_play_ring) return ESP_ERR_NO_MEM;
+    /* Only a computer using T2 as its USB speaker and microphone fills these */
+    s_host_play = xStreamBufferCreateWithCaps(HOST_RING_BYTES, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_host_mic  = xStreamBufferCreateWithCaps(HOST_RING_BYTES, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_host_play || !s_host_mic) return ESP_ERR_NO_MEM;
 
     t2_dsp_init(&s_dsp, T2_AUDIO_SAMPLE_RATE, 200.0f);
     t2_talkover_init(&s_talkover);
@@ -837,4 +958,65 @@ void t2_audio_get_gap_stats(uint32_t *count, uint32_t *total_ms, uint32_t *max_m
 void t2_audio_get_meters(t2_audio_meters_t *out)
 {
     if (out) *out = s_meters;
+}
+
+/* ============================================================================
+ * A computer using T2 as its USB speaker and microphone (t2_usb_dev.c)
+ * ============================================================================ */
+
+size_t t2_audio_host_play_push(const int16_t *pcm16, size_t samples)
+{
+    if (!s_host_play || !pcm16 || samples == 0) return 0;
+    /* Whole samples only, and never block the USB task: a full ring drops the newest packet */
+    size_t room = xStreamBufferSpacesAvailable(s_host_play) / sizeof(int16_t);
+    if (samples > room) samples = room;
+    if (samples == 0) return 0;
+    return xStreamBufferSend(s_host_play, pcm16, samples * sizeof(int16_t), 0) / sizeof(int16_t);
+}
+
+void t2_audio_host_set_gain(float gain)
+{
+    if (gain < 0.0f) gain = 0.0f;
+    if (gain > 1.0f) gain = 1.0f;
+    s_host_gain = gain;
+}
+
+size_t t2_audio_host_mic_read(int16_t *dst, size_t samples)
+{
+    if (!s_host_mic || !dst || samples == 0) return 0;
+    s_host_mic_read_us = esp_timer_get_time();
+    size_t avail = xStreamBufferBytesAvailable(s_host_mic) / sizeof(int16_t);
+    if (avail > HOST_MIC_MAX) {
+        /* T2's clock runs a little fast: skip back to the target depth */
+        size_t drop = avail - HOST_MIC_PREBUF;
+        while (drop > 0) {
+            size_t n = (drop > samples) ? samples : drop;
+            xStreamBufferReceive(s_host_mic, dst, n * sizeof(int16_t), 0);
+            drop -= n;
+        }
+        avail = HOST_MIC_PREBUF;
+    }
+    if (!s_host_mic_primed) {
+        if (avail < HOST_MIC_PREBUF) return 0;
+        s_host_mic_primed = true;
+    }
+    size_t got = xStreamBufferReceive(s_host_mic, dst, samples * sizeof(int16_t), 0) / sizeof(int16_t);
+    if (got < samples) s_host_mic_primed = false;   /* ran dry: rebuffer */
+    return got;
+}
+
+void t2_audio_get_flow(uint32_t *afe_out_samples, uint32_t *feed_short, uint32_t *gap_max_ms)
+{
+    if (afe_out_samples) *afe_out_samples = s_afe_out_samples;
+    if (feed_short) *feed_short = s_feed_short;
+    if (gap_max_ms) {
+        *gap_max_ms = s_afe_gap_max_ms;
+        s_afe_gap_max_ms = 0;
+    }
+}
+
+void t2_audio_host_get_stats(uint32_t *dry, uint32_t *trims)
+{
+    if (dry) *dry = s_host_dry;
+    if (trims) *trims = s_host_trims;
 }

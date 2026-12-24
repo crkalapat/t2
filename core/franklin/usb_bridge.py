@@ -1,7 +1,9 @@
 """Automatic USB-C plug-in bridge for T2 (implements USB_SETUP_SPEC.md).
 
-Watches for an ESP32-S3 USB-Serial/JTAG port (VID 0x303A, PID 0x1001). When T2
-is plugged into this PC:
+Watches for T2's serial port: by default the CDC-ACM port of its composite USB
+speaker + microphone + serial device (VID 0x303A, PID 0x4001), or the ESP32-S3's
+USB-Serial/JTAG port (PID 0x1001) when T2 runs without USB audio. When T2 is
+plugged into this PC:
   1. Probes device status via `t2cfg get`
   2. Automatically discovers the best local AI agent on this PC (e.g. Hermes)
   3. Enters framed binary USB Link mode (`usb_link`)
@@ -41,6 +43,7 @@ ESPRESSIF_VID = 0x303A
 USB_AUDIO_BYTES_PER_S = 16000 * 2   # 16 kHz mono PCM16, as T2 plays it
 USB_AUDIO_LEAD_S = 0.5             # how far ahead of playback to send (fits T2's RX buffer)
 ESP32S3_JTAG_PID = 0x1001
+T2_USB_AUDIO_PID = 0x4001          # T2 as a USB speaker + microphone, with its serial port
 
 
 def crc8_smbus(data: bytes) -> int:
@@ -97,7 +100,8 @@ class FrameDecoder:
 
 
 def find_t2_serial_ports() -> list[str]:
-    """Return candidate serial device paths for ESP32-S3 USB-Serial/JTAG."""
+    """Return candidate serial device paths: any Espressif serial port, which covers T2's
+    CDC-ACM port (T2_USB_AUDIO_PID) and USB-Serial/JTAG (ESP32S3_JTAG_PID)."""
     ports: list[str] = []
     for p in list_ports.comports():
         if p.vid == ESPRESSIF_VID and (p.pid == ESP32S3_JTAG_PID or p.pid is None):

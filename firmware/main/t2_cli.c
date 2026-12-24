@@ -1,7 +1,8 @@
 /**
  * @file t2_cli.c
- * @brief USB-Serial/JTAG bring-up & configuration console (`status`, `power`, `i2c`,
- *        `mic`, `tone`, `vol`, `leds`, `wifi`, `server`, `mode`, `gain`, `reboot`).
+ * @brief Bring-up & configuration console on T2's USB serial port (`status`, `power`, `i2c`,
+ *        `mic`, `tone`, `vol`, `leds`, `wifi`, `server`, `mode`, `gain`, `usbaudio`, `reboot`).
+ *        The port is the composite device's CDC-ACM port, or USB-Serial/JTAG (t2_usb_dev.h).
  */
 
 #include "t2_cli.h"
@@ -13,6 +14,7 @@
 #include "t2_power.h"
 #include "t2_state.h"
 #include "t2_timers.h"
+#include "t2_usb_dev.h"
 #include "t2_usb_link.h"
 #include "t2_wifi.h"
 
@@ -25,9 +27,10 @@
 #include "esp_console.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
-#include "hal/usb_serial_jtag_ll.h"
+#include "linenoise/linenoise.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -99,6 +102,11 @@ static int cmd_status(int argc, char **argv)
            m.echo_ref_dbfs, m.clean_dbfs, m.vad_active);
     uint32_t gaps, gap_total, gap_max;
     t2_audio_get_gap_stats(&gaps, &gap_total, &gap_max);
+    uint32_t afe_out = 0, feed_short = 0, afe_gap = 0;
+    t2_audio_get_flow(&afe_out, &feed_short, &afe_gap);
+    printf("Capture:   %lu clean samples since boot (%lu short mic reads), longest wait %lu ms since last status, uptime %lld ms\n",
+           (unsigned long)afe_out, (unsigned long)feed_short, (unsigned long)afe_gap,
+           (long long)(esp_timer_get_time() / 1000));
     printf("Playback:  %lu gaps since boot (%lu ms total, longest %lu ms)\n",
            (unsigned long)gaps, (unsigned long)gap_total, (unsigned long)gap_max);
     printf("Free Heap: internal=%lu (lowest %lu, largest block %lu, DMA %lu) PSRAM=%lu\n",
@@ -107,6 +115,21 @@ static int cmd_status(int argc, char **argv)
            (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_DMA),
            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    t2_usb_dev_info_t usb;
+    t2_usb_dev_get_info(&usb);
+    if (usb.composite) {
+        printf("USB:       speaker+mic+serial (mounted=%d serial_open=%d playing=%d recording=%d host_vol=%d%s)\n",
+               usb.mounted, usb.serial_open, usb.speaker_active, usb.mic_active, usb.host_volume,
+               usb.host_mute ? " muted" : "");
+        uint32_t dry = 0, trims = 0;
+        t2_audio_host_get_stats(&dry, &trims);
+        printf("USB audio: %lu samples played (%lu late packets, ran dry %lu, skipped ahead %lu), "
+               "%lu sent to the computer (%lu of them padding)\n",
+               (unsigned long)usb.speaker_samples, (unsigned long)usb.speaker_late, (unsigned long)dry,
+               (unsigned long)trims, (unsigned long)usb.mic_samples, (unsigned long)usb.mic_padded);
+    } else {
+        printf("USB:       serial port only (connected=%d)\n", usb.mounted);
+    }
     return 0;
 }
 
@@ -435,6 +458,7 @@ static int cmd_t2cfg(int argc, char **argv)
         cJSON_AddStringToObject(root, "core_url", cfg.core_url);
         cJSON_AddBoolToObject(root, "core_connected", st.core_connected);
         cJSON_AddStringToObject(root, "transport", t2_usb_link_is_active() ? "usb" : "wifi");
+        cJSON_AddBoolToObject(root, "usb_audio", t2_usb_dev_is_composite());
         cJSON_AddStringToObject(root, "state", t2_state_name(st.state));
         cJSON_AddStringToObject(root, "mode", cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic");
         cJSON_AddNumberToObject(root, "volume", st.volume_pct);
@@ -602,9 +626,52 @@ static int cmd_unplug(int argc, char **argv)
     printf("USB off for %d s...\n", secs);
     fflush(stdout);
     vTaskDelay(pdMS_TO_TICKS(200));
-    usb_serial_jtag_ll_phy_enable_pad(false);
-    vTaskDelay(pdMS_TO_TICKS(secs * 1000));
-    usb_serial_jtag_ll_phy_enable_pad(true);
+    t2_usb_dev_unplug(secs);
+    return 0;
+}
+
+/* usbaudio [on|off]: whether T2 shows up as a USB speaker and microphone (saved; restarts T2) */
+static int cmd_usbaudio(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("USB speaker + microphone: %s now, %s from the next start\n",
+               t2_usb_dev_is_composite() ? "on" : "off", t2_usb_dev_audio_saved() ? "on" : "off");
+        return 0;
+    }
+    bool on;
+    if (strcmp(argv[1], "on") == 0) {
+        on = true;
+    } else if (strcmp(argv[1], "off") == 0) {
+        on = false;
+    } else {
+        printf("Usage: usbaudio [on|off]\n");
+        return 1;
+    }
+    if (t2_usb_dev_set_audio_saved(on) != ESP_OK) {
+        printf("Not saved: flash write failed\n");
+        return 1;
+    }
+    if (on == t2_usb_dev_is_composite()) {
+        printf("USB speaker + microphone %s (saved)\n", on ? "on" : "off");
+        return 0;
+    }
+    printf("USB speaker + microphone %s: restarting T2...\n", on ? "on" : "off");
+    fflush(stdout);
+    t2_leds_off();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+    return 0;
+}
+
+/* bootloader: restart into the ROM's download mode so `idf.py flash` can reach T2 */
+static int cmd_bootloader(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    printf("Restarting into the bootloader: flash on the USB-Serial/JTAG port that appears\n");
+    fflush(stdout);
+    t2_leds_off();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    t2_usb_dev_reboot_to_bootloader();
     return 0;
 }
 
@@ -621,24 +688,8 @@ static int cmd_reboot(int argc, char **argv)
     return 0;
 }
 
-esp_err_t t2_cli_init(void)
+static void register_cmds(void)
 {
-    log_keep_init();
-    esp_console_repl_t *repl = NULL;
-    esp_console_repl_config_t repl_cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
-    repl_cfg.prompt = "t2> ";
-    /* `t2cfg set {...}` with SSID + password + URL + token easily passes 256 chars */
-    repl_cfg.max_cmdline_length = 1024;
-    /* usb_link's RX loop, JSON parsing and Wi-Fi scans (16 AP records) all run on this task */
-    repl_cfg.task_stack_size = 8192;
-
-    esp_console_dev_usb_serial_jtag_config_t usb_cfg = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
-    esp_err_t err = esp_console_new_repl_usb_serial_jtag(&usb_cfg, &repl_cfg, &repl);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "USB-Serial-JTAG REPL init skipped: %s", esp_err_to_name(err));
-        return err;
-    }
-
     const esp_console_cmd_t cmds[] = {
         { .command = "status", .help = "Show full T2 status & audio meters", .func = cmd_status },
         { .command = "power",  .help = "Sample USB-C CC1/CC2 & power tier",   .func = cmd_power },
@@ -660,12 +711,80 @@ esp_err_t t2_cli_init(void)
         { .command = "top",      .help = "CPU use per task: top [secs]",       .func = cmd_top },
         { .command = "log",      .help = "Show the last of the log, kept in memory", .func = cmd_log },
         { .command = "unplug",   .help = "Turn USB off for a while, like a wall charger: unplug [secs]", .func = cmd_unplug },
+        { .command = "usbaudio", .help = "Be a USB speaker + microphone: usbaudio [on|off] (saved, restarts)", .func = cmd_usbaudio },
+        { .command = "bootloader", .help = "Restart into the ROM's download mode, for idf.py flash", .func = cmd_bootloader },
         { .command = "reboot",   .help = "Restart; reboot cold forgets the time too, like a power cut",                    .func = cmd_reboot },
     };
 
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         esp_console_cmd_register(&cmds[i]);
     }
+}
+
+/* The console on the composite device's CDC-ACM port. IDF's REPL only drives its own ports, so this
+ * is its loop on stdin/stdout (t2_usb_dev.c points them at the port). Always the simple line mode:
+ * Core is the usual reader, and at boot nobody may be there to answer the terminal probe. */
+static void cdc_repl_task(void *arg)
+{
+    (void)arg;
+    linenoiseSetDumbMode(1);
+    linenoiseSetMaxLineLen(1024);
+    while (true) {
+        char *line = linenoise("t2> ");
+        if (!line) continue;    /* empty line */
+        int ret = 0;
+        esp_err_t err = esp_console_run(line, &ret);
+        if (err == ESP_ERR_NOT_FOUND) {
+            printf("Unrecognized command\n");
+        } else if (err == ESP_OK && ret != ESP_OK) {
+            printf("Command returned non-zero error code: 0x%x (%s)\n", ret, esp_err_to_name(ret));
+        } else if (err != ESP_OK && err != ESP_ERR_INVALID_ARG) {
+            printf("Internal error: %s\n", esp_err_to_name(err));
+        }
+        linenoiseFree(line);
+    }
+}
+
+static esp_err_t cli_start_on_cdc(void)
+{
+    esp_console_config_t con_cfg = ESP_CONSOLE_CONFIG_DEFAULT();
+    /* `t2cfg set {...}` with SSID + password + URL + token easily passes 256 chars */
+    con_cfg.max_cmdline_length = 1024;
+    esp_err_t err = esp_console_init(&con_cfg);
+    if (err != ESP_OK) return err;
+    esp_console_register_help_command();
+    register_cmds();
+    /* usb_link's RX loop, JSON parsing and Wi-Fi scans (16 AP records) all run on this task */
+    if (xTaskCreate(cdc_repl_task, "console_repl", 8192, NULL, 2, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "CLI ready on the USB serial port (type 'status' or 'help')");
+    return ESP_OK;
+}
+
+esp_err_t t2_cli_init(void)
+{
+    log_keep_init();
+    if (t2_usb_dev_is_composite()) {
+        return cli_start_on_cdc();
+    }
+
+    esp_console_repl_t *repl = NULL;
+    esp_console_repl_config_t repl_cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    repl_cfg.prompt = "t2> ";
+    /* `t2cfg set {...}` with SSID + password + URL + token easily passes 256 chars */
+    repl_cfg.max_cmdline_length = 1024;
+    /* usb_link's RX loop, JSON parsing and Wi-Fi scans (16 AP records) all run on this task */
+    repl_cfg.task_stack_size = 8192;
+
+    esp_console_dev_usb_serial_jtag_config_t usb_cfg = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+    esp_err_t err = esp_console_new_repl_usb_serial_jtag(&usb_cfg, &repl_cfg, &repl);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "USB-Serial-JTAG REPL init skipped: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    register_cmds();
 
     /* The console installs the USB-Serial/JTAG driver with 256-byte rings. USB Link streams the
      * reply audio through the RX ring, and its ISR drops whatever doesn't fit: replies came out

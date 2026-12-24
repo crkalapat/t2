@@ -63,6 +63,19 @@ void t2_audio_play_sound(t2_sound_id_t id);
 void t2_audio_stop_sound(void);
 void t2_audio_play_test_tone(float freq_hz, int duration_ms, float amplitude);
 
+/* A computer using T2 as its USB speaker and microphone (t2_usb_dev.c). Its sound plays under T2's
+ * own (turned down while T2 talks or chimes) and never counts as T2 talking: no barge-in, no
+ * speaking lights. The microphone gets the same echo-cancelled audio Core hears. */
+size_t t2_audio_host_play_push(const int16_t *pcm16, size_t samples);
+void t2_audio_host_set_gain(float gain);    /* the computer's volume and mute, 0.0-1.0 */
+/* Non-blocking: returns the samples copied (0 until enough is buffered); the caller pads the rest */
+size_t t2_audio_host_mic_read(int16_t *dst, size_t samples);
+/* Since boot: times the computer's sound ran out mid-stream, and times it piled up and was skipped */
+void t2_audio_host_get_stats(uint32_t *dry, uint32_t *trims);
+/* Since boot: clean samples the AFE has put out (16 kHz when it keeps up), and mic reads that came
+ * up short and were skipped. Also the longest wait between AFE frames since the last call. */
+void t2_audio_get_flow(uint32_t *afe_out_samples, uint32_t *feed_short, uint32_t *gap_max_ms);
+
 /* Diagnostics (for `cli mic` / echo-ref calibration) */
 void t2_audio_get_meters(t2_audio_meters_t *out);
 /* Talk-over checks since boot, how much of T2's own voice leaks into the mic (dB, negative), and how

@@ -1,13 +1,14 @@
 /**
  * @file t2_usb_link.c
- * @brief Framed binary full-duplex Franklin Link over USB-Serial/JTAG.
+ * @brief Framed binary full-duplex Franklin Link over T2's USB serial port: the CDC-ACM port of
+ *        the composite USB device, or USB-Serial/JTAG (see t2_usb_dev.h).
  */
 
 #include "t2_usb_link.h"
+#include "t2_usb_dev.h"
 
 #include <stdio.h>
 #include <string.h>
-#include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -69,7 +70,7 @@ static esp_err_t send_frame(uint8_t type, const uint8_t *payload, uint16_t len)
     }
 
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
-    int w = usb_serial_jtag_write_bytes(hdr, sizeof(hdr), pdMS_TO_TICKS(30));
+    int w = t2_usb_port_write(hdr, sizeof(hdr), 30);
     if (w != (int)sizeof(hdr)) {
         w = -1; /* a partial header must not be followed by payload or CRC bytes */
     } else if (len > 0 && payload) {
@@ -80,7 +81,7 @@ static esp_err_t send_frame(uint8_t type, const uint8_t *payload, uint16_t len)
              * reached the PC. Keep pieces well under it. */
             size_t chunk = len - off;
             if (chunk > USB_TX_PIECE) chunk = USB_TX_PIECE;
-            int n = usb_serial_jtag_write_bytes(payload + off, chunk, pdMS_TO_TICKS(30));
+            int n = t2_usb_port_write(payload + off, chunk, 30);
             if (n <= 0) {
                 w = -1;
                 break;
@@ -89,7 +90,7 @@ static esp_err_t send_frame(uint8_t type, const uint8_t *payload, uint16_t len)
         }
     }
     if (w >= 0) {
-        w = usb_serial_jtag_write_bytes(&crc, 1, pdMS_TO_TICKS(20));
+        w = t2_usb_port_write(&crc, 1, 20);
     }
     xSemaphoreGive(s_tx_lock);
     return (w >= 0) ? ESP_OK : ESP_FAIL;
@@ -126,7 +127,7 @@ esp_err_t t2_usb_link_init(const t2_link_callbacks_t *cbs)
         s_txq_item = heap_caps_malloc(USB_MAX_PAYLOAD + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         s_txq = xMessageBufferCreateWithCaps(USB_TX_QUEUE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_tx_lock || !s_txq_write_lock || !s_txq_scratch || !s_txq_item || !s_txq) return ESP_ERR_NO_MEM;
-        /* Stack in PSRAM: the sender only writes to USB-Serial/JTAG, never flash */
+        /* Stack in PSRAM: the sender only writes to the USB serial port, never flash */
         if (xTaskCreatePinnedToCoreWithCaps(usb_tx_task, "t2_usb_tx", 3072, NULL, 5, NULL, 0,
                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS &&
             xTaskCreatePinnedToCore(usb_tx_task, "t2_usb_tx", 3072, NULL, 5, NULL, 0) != pdPASS) {
@@ -172,11 +173,18 @@ void t2_usb_link_run_blocking(void)
     if (!payload) payload = malloc(USB_MAX_PAYLOAD + 1);
     if (!payload) return;
 
+    /* The link runs on the console's task (priority 2). Lift it to the Wi-Fi link's level while it
+     * runs: on the composite device's CDC port the Mac waits whenever T2's 2 KB buffer is full
+     * (USB-Serial/JTAG's 32 KB ring used to hide a starved reader), and while T2 plays speech the
+     * wake detectors keep both cores busy enough to starve priority 2. */
+    const UBaseType_t prio_before = uxTaskPriorityGet(NULL);
+    vTaskPrioritySet(NULL, 5);
+
     /* Handshake line before entering raw binary framing */
     printf("@T2 {\"usb_link\":true}\n");
     fflush(stdout);
 
-    /* Silence ESP_LOG so log lines never corrupt binary frames on USB-Serial/JTAG */
+    /* Silence ESP_LOG so log lines never corrupt binary frames on the serial port */
     esp_log_level_set("*", ESP_LOG_NONE);
 
     /* The Wi-Fi Core stays connected but shouldn't speak up: this computer's Core has T2 now */
@@ -195,7 +203,7 @@ void t2_usb_link_run_blocking(void)
     int64_t last_rx_us = esp_timer_get_time();
 
     while (s_active) {
-        int n = usb_serial_jtag_read_bytes(rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(50));
+        int n = t2_usb_port_read(rx_buf, sizeof(rx_buf), 50);
         int64_t now_us = esp_timer_get_time();
 
         if (n <= 0) {
@@ -281,6 +289,7 @@ void t2_usb_link_run_blocking(void)
     }
 
     free(payload);
+    vTaskPrioritySet(NULL, prio_before);
     esp_log_level_set("*", ESP_LOG_INFO);
     printf("\n@T2 {\"usb_link\":false}\n");
     fflush(stdout);

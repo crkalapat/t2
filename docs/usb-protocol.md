@@ -1,7 +1,7 @@
 # T2 USB protocol
 
 How T2 talks to a computer over USB-C, and how Franklin Core uses that link. The firmware
-(`firmware/main/t2_cli.c`, `t2_usb_link.c`), Core (`core/franklin/usb_bridge.py`,
+(`firmware/main/t2_cli.c`, `t2_usb_link.c`, `t2_usb_dev.c`), Core (`core/franklin/usb_bridge.py`,
 `discover.py`, `setup_ui.py`) and Junto's setup wizard (`packages/hub/src/device/` in the
 Junto repo) all depend on this, so change them together.
 
@@ -9,9 +9,28 @@ Status: written against firmware 0.1.0. Not yet tested on a real v2.0 board.
 
 ## Overview
 
-T2 uses the ESP32-S3's built-in USB Serial/JTAG port (VID `0x303A`, PID `0x1001`). It shows
-up as a serial port with no driver needed on macOS, Linux or Windows 10+. The port has two
-modes:
+T2 is a composite USB device (VID `0x303A`, PID `0x4001`, product "T2"), with no driver needed
+on macOS, Linux or Windows 10+:
+
+- **A USB speaker and microphone** (USB Audio Class 2.0, 16 kHz, 16-bit, mono each way). It
+  shows up as "T2" in macOS Sound settings and in apps like Zoom. Sound from the computer plays
+  under T2's own voice and chimes (turned down while T2 talks) and never counts as T2 talking.
+  The microphone sends the same echo-cancelled audio Core hears, silent while the mute switch is
+  on. macOS may pick T2 as its default input when it's plugged in.
+- **A serial port** (CDC-ACM), `/dev/cu.usbmodem<serial>` on macOS, where `<serial>` is from the
+  chip's MAC address. Everything below runs on it.
+
+Without USB audio (`usbaudio off`, saved, or Volume Down held while T2 powers up, for that boot)
+T2 uses the ESP32-S3's built-in USB Serial/JTAG port (VID `0x303A`, PID `0x1001`) instead, as it
+did before. The chip has one USB PHY, so it's one or the other. The serial protocol is the same
+on both, and Core and Junto accept any Espressif serial port.
+
+Flashing needs the USB-Serial/JTAG port, which esptool can reset into the bootloader. From the
+composite device, open the serial port at 1200 baud (or run `bootloader` on the console) and T2
+restarts into the ROM's download mode on USB-Serial/JTAG. `firmware/tools/usb_bootloader.py` does
+this and prints the port to flash on. Holding Action while plugging T2 in still works too.
+
+The serial port has two modes:
 
 - **Mode A, the console** (default): a text command line. Humans use it for bring-up
   (`idf.py monitor`), and programs use its `t2cfg` commands to read and change settings.

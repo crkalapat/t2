@@ -38,6 +38,7 @@
 #include "t2_sounds.h"
 #include "t2_state.h"
 #include "t2_timers.h"
+#include "t2_usb_dev.h"
 #include "t2_usb_link.h"
 #include "t2_wifi.h"
 
@@ -951,6 +952,12 @@ void app_main(void)
     t2_config_t cfg;
     t2_config_get(&cfg);
 
+    /* 1b. USB: a USB speaker + microphone and a serial port, or the plain USB-Serial/JTAG port.
+     * Early, so the console and logs from here on reach the computer. */
+    if (t2_usb_dev_init() != ESP_OK) {
+        ESP_LOGW(TAG, "USB speaker + microphone unavailable this boot");
+    }
+
     /* 2. Sense USB-C CC1/CC2 BEFORE turning on LEDs, amp, or Wi-Fi radio */
     t2_power_info_t pwr;
     ESP_ERROR_CHECK(t2_power_init(cfg.high_power_ok));
@@ -992,7 +999,7 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(t2_usb_link_init(&usb_cbs));
 
-    /* 9. Interactive USB-Serial/JTAG bring-up console + `t2cfg` / `usb_link` */
+    /* 9. Interactive USB serial bring-up console + `t2cfg` / `usb_link` */
     t2_cli_init();
 
     /* 10. Wi-Fi STA (or stay ready for USB / SoftAP setup if no networks yet) */

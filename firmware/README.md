@@ -22,10 +22,26 @@ source ~/esp/esp-idf/export.sh
 cd firmware
 idf.py set-target esp32s3
 idf.py build
-idf.py -p /dev/cu.usbmodem* flash monitor
+# T2 runs as a USB speaker + microphone + serial port, which esptool can't reset: this restarts it
+# into the ROM bootloader and prints the bootloader's port (stop the Mac's Core first)
+idf.py -p "$(python tools/usb_bootloader.py)" app-flash
 ```
 
 *(Hold **SW1 Action** on the bottom-right corner while plugging in USB-C to enter the ROM USB bootloader if needed.)*
+
+## USB Speaker and Microphone
+
+Plugged into a computer, T2 is a USB speaker and microphone (UAC 2.0, 16 kHz mono) next to its
+serial port: pick **T2** in macOS Sound settings or in a call app. `status` shows what the
+computer is doing with it (`USB:` and `USB audio:` lines).
+
+- `usbaudio off` (saved, restarts T2) goes back to the plain USB-Serial/JTAG port, as does holding
+  **Volume Down** while T2 powers up (that boot only). `usbaudio on` turns it back on.
+- `bootloader`, or opening the serial port at 1200 baud, restarts into the ROM's download mode.
+- The audio component is Espressif's `usb_device_uac`, patched in `components/usb_device_uac/`
+  (see its `README_T2.md`); T2's descriptors and TinyUSB settings are in `main/usb/`.
+- Known limit: while T2 plays *speech* from the computer, the echo canceller falls about 7%
+  behind, so the microphone stream has gaps then (room speech and music-free use are fine).
 
 ## EVT Bring-Up Serial CLI
 
@@ -33,7 +49,9 @@ Connect via USB-C (`idf.py monitor`) and type `help` or run:
 
 | Command | Purpose |
 | --- | --- |
-| `status` | Full device state, free heap/PSRAM, network, audio meters |
+| `status` | Full device state, free heap/PSRAM, network, audio meters, USB audio |
+| `usbaudio [on\|off]` | Be a USB speaker + microphone (saved, restarts T2) |
+| `bootloader` | Restart into the ROM's download mode, for `idf.py flash` |
 | `power` | Re-sample USB-C CC1/CC2 mV & active power budget tier |
 | `i2c` | Scan I²C bus (expect `0x18` ES8311 DAC & `0x40` ES7210 ADC) |
 | `tone 1000 2000 0.5` | Play 1 kHz test tone to verify speaker & calibrate EchoRef |

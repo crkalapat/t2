@@ -80,3 +80,21 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
 # FreeRTOS code that no interrupt runs, out of internal RAM. `status` shows the lowest it has been.
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y
+
+# USB: T2 is a composite device, a serial port (CDC-ACM: console + Core's USB link) and a USB
+# speaker and microphone (UAC 2.0) a Mac can pick in Sound settings. T2 supplies the descriptors
+# (main/usb/), so the UAC component runs "as part" of them. 16 kHz mono matches the codec.
+CONFIG_USB_DEVICE_UAC_AS_PART=y
+CONFIG_UAC_SPEAKER_CHANNEL_NUM=1
+CONFIG_UAC_MIC_CHANNEL_NUM=1
+CONFIG_UAC_SAMPLE_RATE=16000
+CONFIG_UAC_BIT_RESOLUTION_16=y
+CONFIG_UAC_SUPPORT_MACOS=y
+# USB work stays on core 0 (core 1 is the real-time audio engine), at the highest priority the
+# component allows (15; Wi-Fi and lwIP sit above it, LEDs at 8, T2's tasks at 5 or less). TinyUSB's
+# task re-arms the speaker endpoint every 1 ms and now passes each packet straight to T2's buffer
+# (components/usb_device_uac/README_T2.md): at T2's usual priority 5 the Mac's sound came out garbled.
+CONFIG_UAC_TINYUSB_TASK_CORE=0
+CONFIG_UAC_TINYUSB_TASK_PRIORITY=15
+CONFIG_UAC_MIC_TASK_CORE=0
+CONFIG_UAC_MIC_TASK_PRIORITY=14

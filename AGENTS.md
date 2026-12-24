@@ -24,10 +24,16 @@ Junto's `packages/hub/src/server.ts`.
 ```sh
 core/.venv/bin/pytest core/tests                # Core
 cd firmware && idf.py build                     # firmware (ESP-IDF 5.4)
-idf.py -p <port> app-flash                      # keeps saved Wi-Fi and settings; ask first
+idf.py -p "$(python tools/usb_bootloader.py)" app-flash   # keeps saved Wi-Fi and settings; ask first
 ```
 
 Some wake-word tests use macOS `say` and are skipped elsewhere.
+
+T2 is a USB speaker + microphone + serial port (`firmware/main/t2_usb_dev.c`), so esptool can't
+reset it directly: `tools/usb_bootloader.py` restarts it into the ROM bootloader and prints that
+port. Stop the Mac's Core first, since it holds T2's serial port. To play a test sound on T2 use
+`say -a T2 "..."` (or its ID from `say -a '?'`); for the laptop, name its speakers. Never use the
+default output: the user may be wearing headphones.
 
 ## Rules
 
