@@ -29,6 +29,13 @@ static const char *TAG = "t2_timers";
 #define LABEL_MAX       80
 #define CLOCK_VALID_S   1700000000LL            /* before this, the clock was never set */
 #define RING_MAX_US     (10 * 60 * 1000000LL)   /* nobody is here to stop it */
+/* The beeps drown out everything else at the mics, so "Franklin" is only heard between them: one burst, then a
+ * gap. A voice in the gap holds the next burst, but only so long: a noisy room mustn't silence an alarm. */
+#define RING_EVERY_US   (2600 * 1000LL)
+#define RING_BURST_US   (900 * 1000LL)          /* until the beeps have died away */
+#define RING_HOLD_US    (2200 * 1000LL)         /* quiet after the last sound of a voice */
+#define RING_HOLD_MAX_US (8 * 1000000LL)
+#define RING_VOICE_DB   12.0f                   /* over the room */
 /* T2 was off when it was due. Up to this late it still rings; later than that, Core says it was missed. */
 #define LATE_ALARM_S    (30 * 60)
 #define LATE_TIMER_S    (10 * 60)
@@ -176,15 +183,17 @@ static void timers_task(void *arg)
 {
     (void)arg;
     int64_t last_chime_us = 0;
+    int64_t voice_us = -RING_HOLD_US;
+    float room_db = -50.0f;
     bool was_ringing = false;
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(250));
+        vTaskDelay(pdMS_TO_TICKS(was_ringing ? 40 : 250));
         int64_t now = esp_timer_get_time();
         int64_t wall = wall_us();
 
         float soonest_frac = -1.0f, soonest_left_s = 0.0f;
-        bool timer_ring = false, alarm_ring = false, started = false, changed = false;
+        bool timer_ring = false, alarm_ring = false, started = false, due = false, changed = false;
         struct { uint32_t id; uint8_t kind; int late_s; char label[LABEL_MAX]; } say = {0};
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -207,6 +216,7 @@ static void timers_task(void *arg)
             }
             if (!slot->ringing && !slot->saying && left <= 0) {
                 int64_t late_s = -left / 1000000LL;
+                due = true;
                 bool missed = late_s > (slot->s.kind == T2_KIND_ALARM ? LATE_ALARM_S : LATE_TIMER_S);
                 if (slot->s.kind == T2_KIND_REMINDER || missed) {
                     slot->saying = true;
@@ -241,13 +251,27 @@ static void timers_task(void *arg)
 
         t2_status_set_timer(soonest_frac, soonest_left_s, timer_ring, alarm_ring);
 
-        if (started) {
-            t2_status_set_state(T2_STATE_ALARM);
-            t2_leds_notify_change();
+        /* "Good night" and "lights off" last until something goes off */
+        if (due && t2_leds_get_light_mode() == T2_LIGHT_OFF) t2_leds_set_light_mode(T2_LIGHT_GLOW, 1.0f);
+        if (timer_ring || alarm_ring) {
+            /* Core may say "idle" meanwhile, for a wake that turned out to be the alarm's own beeps */
+            t2_status_t st;
+            t2_status_get(&st);
+            if (started || st.state == T2_STATE_IDLE) {
+                t2_status_set_state(T2_STATE_ALARM);
+                t2_leds_notify_change();
+            }
         }
         if (timer_ring || alarm_ring) {
-            int64_t interval_us = alarm_ring ? 1500000LL : 1100000LL;
-            if (now - last_chime_us >= interval_us) {
+            int64_t since_us = now - last_chime_us;
+            t2_audio_meters_t heard;
+            t2_audio_get_meters(&heard);
+            if (!started && since_us > RING_BURST_US && heard.echo_ref_dbfs < -80.0f) {
+                if (heard.clean_dbfs > room_db + RING_VOICE_DB) voice_us = now;
+                room_db += heard.clean_dbfs < room_db ? 0.3f * (heard.clean_dbfs - room_db) : 0.05f;
+            }
+            bool voice = now - voice_us < RING_HOLD_US && since_us < RING_HOLD_MAX_US;
+            if (started || (since_us >= RING_EVERY_US && !voice)) {
                 last_chime_us = now;
                 t2_audio_play_sound(alarm_ring ? T2_SOUND_ALARM : T2_SOUND_TIMER);
             }

@@ -130,7 +130,7 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
             },
             {
                 "name": "set_alarm",
-                "description": "Set an alarm on the T2 speaker. Give time or in_seconds.",
+                "description": "Set an alarm on the T2 speaker. Give time or in_seconds. For \"snooze\", set one 10 minutes from now unless they say how long.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {

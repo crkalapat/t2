@@ -280,7 +280,7 @@ static void start_quiet_turn(void)
         t2_audio_playback_duck(false);
         return;
     }
-    bool is_barge = t2_audio_is_playing() || (st.state == T2_STATE_SPEAKING);
+    bool is_barge = t2_audio_is_playing() || (st.state == T2_STATE_SPEAKING) || t2_timers_is_ringing();
     s_quiet_wake_us = esp_timer_get_time();
     /* All 1.4 s Stage-2 was made for: with 0.7 s it turned down a third of real "Franklin"s */
     const int preroll_ms = 1400;
@@ -346,6 +346,7 @@ static void confirm_quiet_turn(void)
     t2_config_get(&cfg);
     const bool was_playing = t2_audio_is_playing();
     if (was_playing) t2_audio_playback_stop(true);
+    t2_timers_dismiss_ringing();
     t2_leds_trigger_wake_instant();
     t2_link_send_timing(was_playing ? "interrupt_to_silence" : "wake_to_light",
                         was_playing ? "name" : "checked", waited_ms);
@@ -741,9 +742,10 @@ static void conductor_task(void *arg)
 
         switch (ev.type) {
             case EV_AUDIO_WAKE:
-                if (t2_timers_is_ringing()) {
-                    t2_timers_dismiss_ringing();
-                } else if (ev.flag) {
+                if (t2_timers_is_ringing() && !t2_link_is_connected()) {
+                    /* No Core to check it: a "maybe" can be the alarm's own beeps, so only a sure one counts */
+                    if (!ev.flag) t2_timers_dismiss_ringing();
+                } else if (ev.flag || t2_timers_is_ringing()) {
                     start_quiet_turn();
                 } else {
                     start_turn("voice", false);

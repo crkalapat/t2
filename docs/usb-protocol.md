@@ -133,7 +133,9 @@ answers `hello` with `time` (`unix`, and `tz`, the user's time zone as a POSIX r
   says it once no one is talking and answers `reminder_done` with the `id`. Until then T2 keeps it, asks again
   every 45 seconds, and with no Core connected chimes every 5 minutes.
 
-An alarm or timer rings for up to 10 minutes; saying T2's name or tapping Action stops it.
+An alarm or timer rings for up to 10 minutes; saying T2's name or tapping Action stops it. Its beeps can sound like
+the name, so T2 sends `wake` with `barge_in: true` and keeps ringing until `wake_accept`. Anything going off turns the
+lights back on if they were off.
 
 `wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
 port is in Mode B. `config_update` takes the same fields as `t2cfg set` except `volume`
