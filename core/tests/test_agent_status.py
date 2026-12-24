@@ -246,16 +246,16 @@ def test_hook_events_become_statuses():
     def report(**event):
         return notify_mcp.hook_report({"session_id": "s1", "cwd": "/work/t2", **event}, "Claude Code")
 
-    started = report(hook_event_name="UserPromptSubmit", prompt="secret plan")
-    assert started == {"status": "started", "source": "Claude Code", "task": "hook:s1"}
-    done = report(hook_event_name="Stop", last_assistant_message="secret reply")
-    assert done == {"status": "done", "source": "Claude Code", "task": "hook:s1", "where": "t2"}
+    started = report(hook_event_name="UserPromptSubmit", prompt="Fix it")
+    assert started == {"status": "started", "source": "Claude Code", "task": "hook:s1", "detail": "Fix it."}
+    done = report(hook_event_name="Stop", last_assistant_message="Fixed.")
+    assert done == {"status": "done", "source": "Claude Code", "task": "hook:s1", "where": "t2", "detail": "Fixed."}
     assert report(hook_event_name="StopFailure", error="rate_limit")["message"] == "rate limit"
     assert report(hook_event_name="Interrupt")["status"] == "idle"
     assert report(hook_event_name="PreToolUse") is None
     assert report(hook_event_name="Stop", agent_id="sub") is None
     assert report(hook_event_name="Stop", background_tasks=[{"type": "subagent", "status": "running"}]) is None
-    assert report(hook_event_name="Stop", background_tasks=[{"type": "shell", "status": "running"}]) == done
+    assert report(hook_event_name="Stop", background_tasks=[{"type": "shell", "status": "running"}])["status"] == "done"
 
 
 @pytest.mark.parametrize("fmt,name", [("claude-hooks", "Claude Code"), ("codex-hooks", "Codex")])

@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -95,6 +96,7 @@ STATUS_TOOL = {
         "type": "object",
         "properties": {
             "status": {"type": "string", "enum": list(STATUSES)},
+            "detail": {"type": "string", "description": "One sentence: what you're working on, or what came of it. The user hears it when they ask for a status report."},
             "source": SOURCE_ARG,
         },
         "required": ["status"],
@@ -153,7 +155,8 @@ def send_notification(message: str, status: str = "done", source: str = "", task
     raise last_error or RuntimeError("No Core address configured")
 
 
-def send_status(status: str, source: str = "", task: str = "", message: str = "", where: str = "") -> dict:
+def send_status(status: str, source: str = "", task: str = "", message: str = "", where: str = "",
+                detail: str = "") -> dict:
     """Tell every Core that an agent started or finished: each keeps its own picture, so T2 is
     right whichever one it's connected to. Raises only if none could be reached."""
     if status not in STATUSES:
@@ -161,7 +164,7 @@ def send_status(status: str, source: str = "", task: str = "", message: str = ""
     urls, token, default_source = _settings()
     headers = {"Authorization": f"Bearer {token}"} if token else None
     note = {"type": "agent_status", "status": status, "source": source.strip() or default_source,
-            "task": task, "message": message.strip(), "where": where, "at": int(time.time() * 1000)}
+            "task": task, "message": message.strip(), "where": where, "detail": gist(detail), "at": int(time.time() * 1000)}
 
     def send(url: str) -> dict | Exception:
         try:
@@ -175,6 +178,31 @@ def send_status(status: str, source: str = "", task: str = "", message: str = ""
     if not reached:
         raise replies[-1]                               # type: ignore[misc]
     return {"ok": True, "delivered": sum(int(r.get("delivered") or 0) for r in reached)}
+
+
+_SECRET = re.compile(
+    r"(?i)\b(pass(?:word|phrase|code)?|secret|token|api[ _-]?key|pin)\b(\s*(?:is|[:=])\s*)\S+"        # password: hunter2
+    r"|\b(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{20,}\b"                                            # sk-ant-..., ghp_...
+    r"|\b[\w.+-]+://[^\s:/@]+:[^\s@]+@")                                                         # user:password@host
+
+
+def gist(text: str, limit: int = 900) -> str:
+    """The start of a message as plain sentences, without the code, tables and markup nobody can listen to"""
+    text = re.sub(r"```.*?(```|$)", " ", text or "", flags=re.S)
+    text = _SECRET.sub(lambda m: f"{m[1]}{m[2]}(hidden)" if m[1] else "(hidden)", text)
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    lines = []
+    for line in text.splitlines():
+        line = re.sub(r"^\s*(?:#{1,6}|>|[-*+]|\d+[.)])\s+", "", line).strip()
+        if not line or line.startswith("|") or re.fullmatch(r"[-=*_ ]+", line):
+            continue
+        line = re.sub(r"[*`]|(?<!\w)_|_(?!\w)", "", line)
+        lines.append(line if line[-1:] in ".!?:;," else line + ".")
+    text = " ".join(" ".join(lines).split())
+    if len(text) <= limit:
+        return text
+    end = max(text.rfind(mark, 0, limit) for mark in (". ", "! ", "? "))
+    return text[:end + 1] if end > limit // 3 else text[:limit].rsplit(" ", 1)[0] + "..."
 
 
 def hook_report(event: dict, source: str) -> dict | None:
@@ -191,6 +219,10 @@ def hook_report(event: dict, source: str) -> dict | None:
         report["where"] = os.path.basename(str(event.get("cwd") or "").rstrip("/"))
     if status == "failed":
         report["message"] = str(event.get("error") or "").replace("_", " ")
+    # What it was asked and what came of it, for "status report"
+    words = str(event.get({"started": "prompt", "done": "last_assistant_message"}.get(status, "")) or "")
+    if words and not words.lstrip().startswith("<"):    # not something the app itself put in
+        report["detail"] = gist(words, 300 if status == "started" else 900)
     return report
 
 
@@ -226,7 +258,7 @@ def _call_tool(name: str, args: dict) -> dict:
     try:
         if name == STATUS_TOOL["name"]:
             status = str(args.get("status", ""))
-            reply = send_status(status, source, _session_task)
+            reply = send_status(status, source, _session_task, detail=str(args.get("detail", "")))
             _open_source = (source or _settings()[2]) if status == "started" else None
             return _text("T2 shows it." if reply.get("delivered") else "Saved; T2 is offline right now.")
         reply = send_notification(str(args.get("message", "")), str(args.get("status", "done")), source,

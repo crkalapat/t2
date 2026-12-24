@@ -21,6 +21,8 @@ HOOK_MAX_S = 2 * 60 * 60.0
 WEAK_PREFIXES = ("voice", "mcp:")
 MAX_AGENTS = 40
 MAX_CLOSED = 400
+MAX_REPORTS = 30
+REPORT_MAX_S = 12 * 60 * 60.0
 
 
 @dataclass
@@ -34,6 +36,20 @@ class Change:
     auto: bool = True               # reported automatically, not a message for the user
     elapsed: float | None = None
     still_working: bool = False     # the agent has other tasks open
+
+
+@dataclass
+class Report:
+    """What an agent was asked to do and what came of it, for a status report"""
+    key: str
+    label: str
+    status: str                     # started | done | failed
+    began: float
+    asked: str = ""
+    said: str = ""
+    where: str = ""
+    ended: float = 0.0
+    heard: bool = False
 
 
 @dataclass
@@ -76,6 +92,33 @@ class AgentBoard:
         self._labels: dict[str, str] = {}
         self._closed: dict[tuple[str, str], float] = {}     # ended tasks -> sender's time of ending
         self.held: HeldUpdates | None = None
+        self._reports: dict[tuple[str, str], Report] = {}
+
+    def note(self, key: str, label: str, task: str, status: str, detail: str = "", where: str = "") -> None:
+        """Remember what a task is about. Every task counts here, even one too quick for the lights."""
+        now = self._clock()
+        report = self._reports.pop((key, task), None)
+        if status == "started":
+            report = Report(key, label, status, now, asked=detail)
+        elif status == "idle" or (report is None and not detail):
+            return
+        else:
+            report = report or Report(key, label, status, now)
+            report.status, report.ended, report.heard = status, now, False
+            report.said, report.where = detail or report.said, where or report.where
+        self._reports[(key, task)] = report
+        while len(self._reports) > MAX_REPORTS:
+            self._reports.pop(next(iter(self._reports)))
+
+    def reports(self) -> list[Report]:
+        """Newest first. An agent that never said it finished doesn't count as working forever."""
+        now = self._clock()
+        return sorted((r for (key, task), r in self._reports.items()
+                       if now - (r.ended or r.began) < REPORT_MAX_S and (r.ended or self.is_open(key, task))),
+                      key=lambda r: r.ended or r.began, reverse=True)
+
+    def age(self, at: float) -> float:
+        return self._clock() - at
 
     def is_open(self, key: str, task: str | None = None) -> bool:
         tasks = self._open.get(key, {})

@@ -219,9 +219,10 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
             {
                 "name": "get_agent_updates",
                 "description": (
-                    "Get the waiting updates from the user's AI agents (finished or failed tasks they "
-                    "reported to T2). Call this whenever the user asks what happened, what's the status, "
-                    "for a status report, what changed, any updates, or whether an agent is done; then "
+                    "A status report: what the user's AI agents finished and what came of it, what they are "
+                    "working on, and what needs the user. Call this whenever the user asks what happened, what's the status, "
+                    "for a status report, what changed, any updates, or whether an agent is done, or for a short request that sounds like \"status report\" "
+                    "(\"crime stats report\", \"stats report\", \"status of court\"); then "
                     "tell them the updates briefly. Calling it clears T2's waiting light."
                 ),
                 "parameters": {"type": "OBJECT", "properties": {}},
