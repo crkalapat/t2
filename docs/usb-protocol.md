@@ -94,7 +94,8 @@ if the USB link drops or the window expires.
 `barge_in` means someone talked over T2 during a conversation. T2 finds that out by itself: it learns how
 much of its own voice leaks into the mic, turns itself down 18 dB when the mic is louder than that, and
 stops if someone is still talking. It then ignores reply audio until Core answers with `audio_stop` (1.5 s
-at most), which marks the end of the old reply. `wake` with `barge_in: true` means T2 heard its name while
+at most), which marks the end of the old reply. Above 65% volume its own voice is too loud in the mics to tell,
+so only its name or Action stops it. `wake` with `barge_in: true` means T2 heard its name while
 talking: a voice one is only turned down until Core sends `wake_accept` (stop) or `wake_reject` (carry on).
 
 Core listens too, with a speech model, for people too quiet for T2 to notice over its own echo. When it may

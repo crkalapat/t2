@@ -44,8 +44,10 @@ static const char *TAG = "t2_audio";
 /* Jitter buffer: voice from Core arrives in bursts, and over the internet a burst can be late.
  * Hold this much before starting a reply (and before resuming after the ring ran dry) so a
  * late burst doesn't chop a word; play anyway once the first sample has waited PREBUF_MAX_WAIT. */
-#define PREBUF_SAMPLES          (T2_AUDIO_SAMPLE_RATE * 160 / 1000)
-#define PREBUF_MAX_WAIT_US      300000LL
+#define PREBUF_SAMPLES          (T2_AUDIO_SAMPLE_RATE * 320 / 1000)
+#define PREBUF_MAX_WAIT_US      450000LL
+/* 160 ms wasn't enough: the voice model sends a reply at about the speed it's spoken, and in its first second
+ * falls up to 70 ms behind before any network or USB delay. T2 ran dry about once a reply (2026-12-24). */
 #define VOICE_FADE_SAMPLES      64      /* 4 ms fade at every start, stop and gap edge */
 #define GAP_WINDOW_US           1500000LL /* Ring ran dry and refilled within this = a gap mid-reply */
 #define CUT_US                  1500000LL
@@ -110,6 +112,10 @@ static volatile int64_t s_core_dip_until_us = 0;    /* Core heard someone and is
 static volatile int64_t s_cut_until_us = 0;
 static t2_talkover_t s_talkover;
 #define TALK_OVER_VAD_DB    -68.0f
+/* Louder than this the speaker distorts, and T2's echo is as loud as a person: in one morning's use at 80% it
+ * turned itself down 14 times, never for a person (2026-12-24). So it doesn't try: its name or Action stops
+ * it there. Core draws the line at the same volume (OVER_MAX_VOLUME). */
+#define TALK_OVER_MAX_VOL   65
 static volatile int s_talkover_ms = 0;
 static t2_audio_meters_t s_meters = { -96.0f, -96.0f, -96.0f, -96.0f, false };
 
@@ -329,7 +335,7 @@ static void audio_fetch_task(void *arg)
                  * own voice can sound like the name: turn down now, stop once Core agrees. Not for a
                  * "maybe", which is usually T2 itself: a dip for each made it sound choppy. */
                 last_wake_us = now_us;
-                if (voice_playing && wr == T2_WAKE_NEURAL) {
+                if (voice_playing && wr == T2_WAKE_NEURAL && st.volume_pct <= TALK_OVER_MAX_VOL) {
                     s_wake_dip = true;
                     apply_dip();
                 }
@@ -365,7 +371,8 @@ static void audio_fetch_task(void *arg)
             t2_talk_action_t act = !s_barge_in_voice ? T2_TALK_NONE
                 : s_core_dip_until_us != 0 ? T2_TALK_NONE    /* Core is on it */
                 : t2_talkover_step(&s_talkover, s_meters.clean_dbfs, s_meters.echo_ref_dbfs,
-                                   res->vad_state == VAD_SPEECH, (int)(samples * 1000 / T2_AUDIO_SAMPLE_RATE),
+                                   /* "no voice" when loud: it keeps learning the echo, but never dips */
+                                   res->vad_state == VAD_SPEECH && st.volume_pct <= TALK_OVER_MAX_VOL, (int)(samples * 1000 / T2_AUDIO_SAMPLE_RATE),
                                    st.live_active, now_us / 1000);
             if (act == T2_TALK_DIP || act == T2_TALK_RESUME) {
                 s_talk_dip = act == T2_TALK_DIP;
