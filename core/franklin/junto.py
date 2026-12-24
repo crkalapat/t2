@@ -128,6 +128,10 @@ class JuntoClient:
         want = re.sub(r"[^a-z0-9]", "", name.lower())
         if not want:
             return None
+        # "Claude" is the agent called Claude when there is one, not Claude Code with the handle @claude
+        for a in self._allowed_agents():
+            if re.sub(r"[^a-z0-9]", "", str(a.get("name", "")).lower()) == want:
+                return a
         for a in self._allowed_agents():
             keys = {re.sub(r"[^a-z0-9]", "", str(a.get(k, "")).lower()) for k in ("handle", "name", "kind")}
             keys.discard("")

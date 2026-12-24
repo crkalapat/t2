@@ -275,3 +275,14 @@ async def test_ask_team_falls_back_to_direct_messages_when_team_room_is_missing(
     [entry] = [e for e in JuntoClient._recent if e["kind"] == "team"]
     assert entry["room_id"] in ("dm-fx", "dm-dot")
     assert entry["message_id"] in ("m-1", "m-2")
+
+
+def test_claude_means_the_agent_called_claude_when_there_is_one(monkeypatch):
+    client = JuntoClient.__new__(JuntoClient)
+    code = {"handle": "claude", "name": "Claude Code", "kind": "claude-code"}
+    claude = {"handle": "claude-app", "name": "Claude", "kind": "claude"}
+    monkeypatch.setattr(JuntoClient, "_allowed_agents", lambda self=None: [code, claude])
+    assert client.find_agent("Claude") is claude
+    assert client.find_agent("Claude Code") is code
+    monkeypatch.setattr(JuntoClient, "_allowed_agents", lambda self=None: [code])
+    assert client.find_agent("Claude") is code
