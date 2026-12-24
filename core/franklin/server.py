@@ -106,6 +106,8 @@ def plain_failure(e: Exception) -> str:
         return "your agent refused the connection. Its key in Franklin Core's settings needs checking."
     if "timeout" in text or "timed out" in text:
         return "your agent took too long to answer. Try again, or ask for something smaller."
+    if "junto unreachable" in text:
+        return "I can't reach Junto on your computer right now. Check that the computer is awake and Junto is open, then ask again."
     if "connect" in text or "unreachable" in text:
         return "I can't reach your agent right now. Check that it's running and online."
     if "empty response" in text:

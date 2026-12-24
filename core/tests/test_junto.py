@@ -6,6 +6,7 @@ import pytest
 
 from franklin.config import JuntoCfg
 from franklin.junto import JuntoClient, JuntoError
+from franklin.server import plain_failure
 
 
 @pytest.fixture(autouse=True)
@@ -16,6 +17,7 @@ def _reset_junto_state():
     JuntoClient.status_provider = None
     JuntoClient.on_settings = None
     JuntoClient.on_late_answer = None
+    JuntoClient._waiting_in, JuntoClient._heard = {}, {}
     yield
     JuntoClient._t2 = {}
     JuntoClient._recent = []
@@ -23,6 +25,7 @@ def _reset_junto_state():
     JuntoClient.status_provider = None
     JuntoClient.on_settings = None
     JuntoClient.on_late_answer = None
+    JuntoClient._waiting_in, JuntoClient._heard = {}, {}
 
 ROOM = {"id": "r1", "kind": "dm", "archived_at": None,
         "members": [{"agent": {"id": "a-dot", "handle": "dot"}}]}
@@ -363,3 +366,90 @@ async def test_an_agent_that_never_got_to_the_message_is_not_shown_as_done(monke
         await client._follow_status(json.dumps({"t": "agent.status", "agentId": "a-in", "status": status, "detail": said}), settling, on_status)
     await asyncio.gather(*settling.values())
     assert seen == ["started", result]
+
+
+def _late_answers(monkeypatch) -> list[tuple[str, str]]:
+    late: list[tuple[str, str]] = []
+
+    async def tell(name: str, answer: str) -> None:
+        late.append((name, answer))
+
+    monkeypatch.setattr(JuntoClient, "on_late_answer", staticmethod(tell))
+    monkeypatch.setattr("franklin.junto.CHAT_PATIENCE_S", 0.05)
+    return late
+
+
+DOT = {"id": "a-dot", "handle": "dot", "name": "Dot", "kind": "dot"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["default agent", "ask_dot", "team"])
+async def test_dot_taking_minutes_is_not_a_failure(monkeypatch, how):
+    """2026-12-24: Dot checked four showings for 3 minutes; T2 said it failed at 2, and never read the answer."""
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    late = _late_answers(monkeypatch)
+    transport, _ = _hub(15, ["Six o'clock is wide open."])
+    client = JuntoClient(JuntoCfg(timeout_s=0.02), transport=transport, poll_s=0.01, settle_s=0.0)
+    said = await {"default agent": lambda: client.ask_agent_dm(DOT, "Check the seats"),
+                  "ask_dot": lambda: client.ask("Check the seats"),
+                  "team": lambda: client.ask_team("", "Check the seats")}[how]()
+    assert "still working on it" in said and late == []
+    assert JuntoClient._recent[-1]["status"] == "handoff"
+    await asyncio.gather(*JuntoClient._late)
+    assert late == [("Dot", "Six o'clock is wide open.")]
+    assert JuntoClient._recent[-1]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_read_out_to_a_second_request_is_not_told_again(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    late = _late_answers(monkeypatch)
+    transport, _ = _hub(12, ["Six o'clock."])
+    client = JuntoClient(JuntoCfg(), transport=transport, poll_s=0.01, settle_s=0.0)
+    await client.ask_agent_dm(DOT, "Check the seats")
+    monkeypatch.setattr("franklin.junto.CHAT_PATIENCE_S", 5.0)
+    assert await client.ask_agent_dm(DOT, "Well?") == "Six o'clock."
+    await asyncio.sleep(0.1)
+    assert late == []
+    for task in JuntoClient._late:
+        task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_request_waits_for_a_mac_that_just_woke_up(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    hub, _ = _hub(1, ["Friday."])
+    down = {"left": 3}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if down["left"]:
+            down["left"] -= 1
+            raise httpx.ConnectError("All connection attempts failed")
+        return hub.handler(request)
+
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.0)
+    assert await client.ask_agent_dm(DOT, "When is the show?") == "Friday."
+    down["left"] = 10**9
+    monkeypatch.setattr("franklin.junto.REACH_FOR_S", 0.03)
+    with pytest.raises(JuntoError) as failed:
+        await client.ask_agent_dm(DOT, "When is the show?")
+    assert "Junto on your computer" in plain_failure(failed.value)
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_survives_the_mac_sleeping(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    late = _late_answers(monkeypatch)
+    hub, state = _hub(12, ["Done."])
+    asleep = {"polls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if state["polls"] >= 8 and asleep["polls"] < 3:
+            asleep["polls"] += 1
+            raise httpx.ConnectError("asleep")
+        return hub.handler(request)
+
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.0)
+    assert "still working" in await client.ask_agent_dm(DOT, "Look it up")
+    await asyncio.gather(*JuntoClient._late)
+    assert late == [("Dot", "Done.")]
