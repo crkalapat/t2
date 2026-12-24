@@ -15,6 +15,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <time.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -94,6 +95,7 @@ static float s_glow_raw[3] = { 12.0f, 7.0f, 3.0f };
 static const rgb_t C_NIGHT_LIGHT = { 1.00f, 0.72f, 0.10f };
 static volatile uint8_t s_light_mode = T2_LIGHT_GLOW;
 static volatile uint8_t s_light_prev = T2_LIGHT_GLOW;
+static int64_t s_off_until = 0;     /* Unix time; 0 = not worked out yet */
 static volatile int64_t s_light_change_us = 0;
 static volatile float s_light_fade_s = 0.0f;
 
@@ -571,6 +573,7 @@ esp_err_t t2_leds_init(uint16_t max_current_ma, float user_brightness)
         if (nvs_get_u8(h, "light", &m) == ESP_OK && m <= T2_LIGHT_OFF) {
             s_light_mode = s_light_prev = m;
         }
+        nvs_get_i64(h, "until", &s_off_until);
         nvs_close(h);
     }
 
@@ -625,6 +628,36 @@ void t2_leds_set_light_mode(t2_light_mode_t mode, float fade_s)
              mode == T2_LIGHT_NIGHT ? "night light" : (mode == T2_LIGHT_OFF ? "off" : "glow"),
              s_light_fade_s);
     t2_leds_notify_change();
+}
+
+void t2_leds_set_off_until(int64_t unix_s)
+{
+    s_off_until = unix_s;
+    nvs_handle_t h;
+    if (nvs_open("t2leds", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i64(h, "until", unix_s);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+void t2_leds_check_morning(int64_t now_s)
+{
+    if (s_light_mode != T2_LIGHT_OFF) return;
+    if (s_off_until == 0) {
+        time_t now = (time_t)now_s;
+        struct tm t;
+        localtime_r(&now, &t);
+        if (t.tm_hour >= 6) t.tm_mday++;
+        t.tm_hour = 6;
+        t.tm_min = t.tm_sec = 0;
+        t.tm_isdst = -1;
+        t2_leds_set_off_until((int64_t)mktime(&t));
+    }
+    if (now_s >= s_off_until) {
+        ESP_LOGI(TAG, "Good morning");
+        t2_leds_set_light_mode(T2_LIGHT_GLOW, 20.0f);
+    }
 }
 
 t2_light_mode_t t2_leds_get_light_mode(void)

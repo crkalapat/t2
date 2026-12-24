@@ -137,6 +137,11 @@ An alarm or timer rings for up to 10 minutes; saying T2's name or tapping Action
 the name, so T2 sends `wake` with `barge_in: true` and keeps ringing until `wake_accept`. Anything going off turns the
 lights back on if they were off.
 
+`set_lights` with `mode: "off"` carries `until`, the Unix time T2 turns them back on by itself: sunrise where the user
+is, but never before 6 AM (without it, T2 uses 6 AM). After a conversation that wasn't about the lights, Core sends
+`mode: "on"` with `if_off: true`, which leaves a night light alone. `hello` says what the `lights` are: `on`, `night`
+or `off`.
+
 `wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
 port is in Mode B. `config_update` takes the same fields as `t2cfg set` except `volume`
 (use `set_volume`), and T2 answers with `config_saved` before applying a Wi-Fi or Core

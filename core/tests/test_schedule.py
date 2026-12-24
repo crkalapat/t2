@@ -130,8 +130,9 @@ def test_what_t2_says_when_its_due(at):
 async def test_a_cloud_server_on_utc_uses_the_users_time_zone(monkeypatch):
     def answer(request):
         found = request.url.params["name"] == "College Station"
-        return httpx.Response(200, json={"results": [{"timezone": "America/Chicago"}]} if found else {})
+        return httpx.Response(200, json={"results": [{"timezone": "America/Chicago", "latitude": 30.63, "longitude": -96.33}]} if found else {})
     monkeypatch.setattr(clock, "_tz", None)
+    monkeypatch.setattr(clock, "_place", None)
     monkeypatch.setattr(clock, "_computer_timezone", lambda: "Etc/UTC")
     assert not await clock.find_timezone("", "")
     assert await clock.find_timezone("", "College Station, Texas", httpx.MockTransport(answer))
@@ -214,5 +215,46 @@ async def test_older_firmware_still_counts_down(at):
         assert result.device_cmds == [{"type": "timer_add", "label": "Alarm", "seconds": 3600, "is_alarm": True}]
         await session._exec_named_skill("set_reminder", {"text": "call mom", "in_seconds": 60})
         assert session.skills.reminders[0].text == "call mom"
+    finally:
+        await dispose(session)
+
+
+@pytest.mark.parametrize("now,want", [
+    ((2026, 12, 24, 23, 30), "Fri 2026-12-25 07:2"),        # sunrise
+    ((2026, 12, 25, 1, 0), "Fri 2026-12-25 07:2"),
+    ((2026, 12, 25, 7, 0), "Sat 2026-12-26 07:2"),          # not 20 minutes later
+    ((2026, 6, 20, 23, 0), "Sun 2026-06-21 06:2"),
+    ((2026, 3, 1, 23, 0), "Mon 2026-03-02 06:5"),
+])
+def test_lights_come_back_at_sunrise(monkeypatch, at, now, want):
+    monkeypatch.setattr(clock, "_place", (30.63, -96.33))   # College Station
+    frozen = at(*now)
+    monkeypatch.setattr(clock, "local_now", lambda: frozen)
+    assert local(clock.next_morning().timestamp()).startswith(want)
+
+
+@pytest.mark.parametrize("place", [None, (51.5, -96.3), (80.0, -96.3)])
+def test_but_never_before_six(monkeypatch, at, place):
+    monkeypatch.setattr(clock, "_place", place)             # unknown, an early summer sunrise, and midnight sun
+    frozen = at(2026, 6, 20, 23, 0)
+    monkeypatch.setattr(clock, "local_now", lambda: frozen)
+    assert local(clock.next_morning().timestamp()) == "Sun 2026-06-21 06:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lights,replied,back_on", [(False, True, True), (True, True, False), (False, False, False)])
+async def test_asking_something_turns_the_lights_back_on(lights, replied, back_on):
+    ws = FakeWS()
+    session = make_session(ws)
+
+    class Provider:
+        async def close(self, reason):
+            pass
+    try:
+        await session.handle_json({"type": "hello", "lights": "off"})
+        session._provider, session._model_replied, session._lights_asked = Provider(), replied, lights
+        await session._close_duplex("idle_linger")
+        assert bool(sent(ws, "set_lights")) == back_on
+        assert not back_on or sent(ws, "set_lights")[0]["if_off"]
     finally:
         await dispose(session)

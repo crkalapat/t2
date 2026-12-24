@@ -200,6 +200,7 @@ static int cmd_lights(int argc, char **argv)
             printf("Usage: lights on|night|off [fade_s]\n");
             return 1;
         }
+        if (m == T2_LIGHT_OFF) t2_leds_set_off_until(argc >= 4 ? (int64_t)time(NULL) + atoi(argv[3]) : 0);
         t2_leds_set_light_mode((t2_light_mode_t)m, argc >= 3 ? strtof(argv[2], NULL) : 0.0f);
     }
     printf("Lights: %s\n", names[t2_leds_get_light_mode()]);
@@ -644,7 +645,7 @@ esp_err_t t2_cli_init(void)
         { .command = "i2c",    .help = "Scan I2C bus (0x18 ES8311, 0x40 ES7210)", .func = cmd_i2c },
         { .command = "mic",    .help = "Print live ES7210 R/L/EchoRef dBFS [secs]", .func = cmd_mic },
         { .command = "bright", .help = "LED brightness: bright [5-100] (saved)", .func = cmd_bright },
-        { .command = "lights", .help = "Idle lights: lights on|night|off [fade_s] (saved)", .func = cmd_lights },
+        { .command = "lights", .help = "Idle lights: lights on|night|off [fade_s] [back on after secs] (saved)", .func = cmd_lights },
         { .command = "glow",   .help = "Idle glow: glow <R> <G> <B> (0-255 steps, fractions dither)", .func = cmd_glow },
         { .command = "tone",   .help = "Play test tone [freq_hz] [ms] [amp]", .func = cmd_tone },
         { .command = "vol",    .help = "Get/set volume percentage (0-100)",   .func = cmd_vol },

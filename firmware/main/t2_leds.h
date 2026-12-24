@@ -32,6 +32,10 @@ void t2_leds_set_brightness(float user_brightness);
 typedef enum { T2_LIGHT_GLOW = 0, T2_LIGHT_NIGHT = 1, T2_LIGHT_OFF = 2 } t2_light_mode_t;
 void t2_leds_set_light_mode(t2_light_mode_t mode, float fade_s);
 t2_light_mode_t t2_leds_get_light_mode(void);
+/* Lights that are off come back at this Unix time (0: the next 6 AM). Saved. Set it before turning them off. */
+void t2_leds_set_off_until(int64_t unix_s);
+/* Call now and then with the time, once it's known, from a task that may write to flash */
+void t2_leds_check_morning(int64_t now_s);
 
 /* Agent light strips: each side of the ring (slot 0=top, 1=right, 2=bottom, 3=left) can belong
  * to one agent. An assigned side shows a faint agent-color marker when idle, pulses its color

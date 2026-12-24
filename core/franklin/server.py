@@ -24,7 +24,7 @@ from .agent import AgentClient
 from .approvals import Decider, Request
 from .board import AgentBoard, Change, Finished, HeldUpdates
 from .classic import ClassicSpeech
-from .clock import find_timezone, local_now, posix_tz
+from .clock import find_place, find_timezone, local_now, next_morning, posix_tz
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
 from .schedule import Schedule, next_time, say_due, spoken_when
@@ -199,6 +199,8 @@ class T2DeviceSession:
         self._model_hears_user = False          # the model says someone is talking right now
         self._voice_at = 0.0                    # when someone was last heard talking to T2
         self._model_replied = False             # has the model said anything yet this session?
+        self._lights_asked = False              # this conversation was about T2's light
+        self._lights_return = False             # T2 can turn its lights back on if they were off
         self._command_turn = False              # only one-shot commands so far: close right after
         self._conversational = False            # a question or agent request: normal linger
         self._cmd_at = 0.0
@@ -1031,6 +1033,7 @@ class T2DeviceSession:
         self.decider = Decider()
         self.voice_log = VoiceLog()
         self._goal_change = self._memory_asked = None
+        self._lights_asked = False
         self._turn_began, self._turn_clean = 0.0, True
         provider: DuplexProvider | None = None
         try:
@@ -1092,6 +1095,9 @@ class T2DeviceSession:
         self._linger_task = None
         if provider is not None:
             await provider.close(reason)
+            if self._lights_return and self._model_replied and not self._lights_asked:
+                # The user is up and about again: "lights off" was for before
+                await self.send_json({"type": "set_lights", "mode": "on", "fade_s": 1.5, "if_off": True})
         if self._provider_task and self._provider_task is not asyncio.current_task():
             self._provider_task.cancel()
         self._provider_task = None
@@ -1408,7 +1414,11 @@ class T2DeviceSession:
                 gentle = bool(tool_args.get("gentle", False))
                 fw_mode = {"night_light": "night", "night": "night", "off": "off"}.get(mode, "on")
                 fade_s = 12.0 if (fw_mode == "off" and gentle) else (1.5 if fw_mode != "off" else 0.3)
-                await self.send_json({"type": "set_lights", "mode": fw_mode, "fade_s": fade_s})
+                self._lights_asked = True
+                cmd = {"type": "set_lights", "mode": fw_mode, "fade_s": fade_s}
+                if fw_mode == "off":
+                    cmd["until"] = int(next_morning().timestamp())
+                await self.send_json(cmd)
                 log.info("Lights: %s (fade %.1f s) by voice", fw_mode, fade_s)
                 done = {"night": "The night light is on.",
                         "on": "The lights are back to the normal glow.",
@@ -1955,6 +1965,7 @@ class T2DeviceSession:
             log.info("T2 hello: mode=%s vol=%d%% muted=%s quiet=%s stage2=%s",
                      self.mode, self.volume_pct, self.muted, self.quiet_mode,
                      bool(self.wake_confirmer and self.wake_confirmer.ready))
+            self._lights_return = "lights" in msg
             if msg.get("schedule"):
                 self.schedule = self.schedule or Schedule()
                 await self.send_time()
@@ -2496,6 +2507,7 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
     async def learn_timezone() -> None:
         while not await find_timezone(cfg.timezone, cfg.location):
             await asyncio.sleep(300.0)
+        await find_place(cfg.location)          # for sunrise
         await asyncio.gather(*(session.send_time() for session in list(sessions)), return_exceptions=True)
 
     background = [asyncio.create_task(end_stale_tasks()), asyncio.create_task(learn_timezone())]

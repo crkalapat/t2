@@ -5,6 +5,7 @@
 
 #include "t2_link.h"
 #include "t2_board.h"
+#include "t2_leds.h"
 #include "t2_state.h"
 #include "t2_usb_link.h"
 
@@ -313,16 +314,18 @@ esp_err_t t2_link_send_hello(void)
     t2_status_t st;
     t2_config_get(&cfg);
     t2_status_get(&st);
-    char buf[330];
+    const t2_light_mode_t lights = t2_leds_get_light_mode();
+    char buf[350];
     snprintf(buf, sizeof(buf),
              "{\"type\":\"hello\",\"device\":\"t2\",\"firmware\":\"0.1.0\","
              "\"name\":\"%s\",\"sample_rate\":%d,\"mode\":\"%s\",\"transport\":\"%s\","
-             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true}",
+             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true,\"lights\":\"%s\"}",
              cfg.device_name, T2_AUDIO_SAMPLE_RATE,
              cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
              t2_usb_link_is_active() ? "usb" : "wifi",
              st.muted ? "true" : "false", st.volume_pct,
-             st.quiet_mode ? "true" : "false", st.night_mode ? "true" : "false");
+             st.quiet_mode ? "true" : "false", st.night_mode ? "true" : "false",
+             lights == T2_LIGHT_OFF ? "off" : lights == T2_LIGHT_NIGHT ? "night" : "on");
     return t2_link_send_json(buf);
 }
 

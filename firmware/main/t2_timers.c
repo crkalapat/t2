@@ -251,7 +251,8 @@ static void timers_task(void *arg)
 
         t2_status_set_timer(soonest_frac, soonest_left_s, timer_ring, alarm_ring);
 
-        /* "Good night" and "lights off" last until something goes off */
+        if (wall) t2_leds_check_morning(wall / 1000000LL);
+        /* "Good night" and "lights off" last until something goes off, or the morning */
         if (due && t2_leds_get_light_mode() == T2_LIGHT_OFF) t2_leds_set_light_mode(T2_LIGHT_GLOW, 1.0f);
         if (timer_ring || alarm_ring) {
             /* Core may say "idle" meanwhile, for a wake that turned out to be the alarm's own beeps */

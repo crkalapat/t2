@@ -638,8 +638,14 @@ static void handle_core_json(const char *json_str)
         if (fade_s < 0.0f) fade_s = 0.0f;
         if (fade_s > 60.0f) fade_s = 60.0f;
         if (mode && strcmp(mode, "night") == 0) t2_leds_set_light_mode(T2_LIGHT_NIGHT, fade_s);
-        else if (mode && strcmp(mode, "off") == 0) t2_leds_set_light_mode(T2_LIGHT_OFF, fade_s);
-        else if (mode && strcmp(mode, "on") == 0) t2_leds_set_light_mode(T2_LIGHT_GLOW, fade_s);
+        else if (mode && strcmp(mode, "off") == 0) {
+            cJSON *until = cJSON_GetObjectItem(root, "until");
+            t2_leds_set_off_until(cJSON_IsNumber(until) ? (int64_t)until->valuedouble : 0);
+            t2_leds_set_light_mode(T2_LIGHT_OFF, fade_s);
+        } else if (mode && strcmp(mode, "on") == 0 &&
+                   (!cJSON_IsTrue(cJSON_GetObjectItem(root, "if_off")) || t2_leds_get_light_mode() == T2_LIGHT_OFF)) {
+            t2_leds_set_light_mode(T2_LIGHT_GLOW, fade_s);
+        }
     } else if (strcmp(type, "set_quiet") == 0) {
         bool q = cJSON_IsTrue(cJSON_GetObjectItem(root, "quiet"));
         t2_status_set_quiet(q);
