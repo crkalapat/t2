@@ -345,3 +345,21 @@ async def test_a_slow_agent_that_answers_in_time_is_read_out_as_usual(monkeypatc
     monkeypatch.setattr(JuntoClient, "on_late_answer", staticmethod(tell))
     assert await client.ask_agent_dm(INSTINCT, "Book dinner") == "Table at 7."
     assert not JuntoClient._late
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail,result", [("Ready", "done"), ("Stopped", "idle"), ("Hasn't seen your message yet", "idle"), ("May have missed your message", "idle")])
+async def test_an_agent_that_never_got_to_the_message_is_not_shown_as_done(monkeypatch, detail, result):
+    monkeypatch.setattr("franklin.junto.STATUS_SETTLE_S", 0.0)
+    JuntoClient._t2 = {"agents": [INSTINCT]}
+    client = JuntoClient.__new__(JuntoClient)
+    seen: list[str] = []
+
+    async def on_status(agent: dict, status: str) -> None:
+        seen.append(status)
+
+    settling: dict = {}
+    for status, said in (("working", "Reading your message"), ("online", detail)):
+        await client._follow_status(json.dumps({"t": "agent.status", "agentId": "a-in", "status": status, "detail": said}), settling, on_status)
+    await asyncio.gather(*settling.values())
+    assert seen == ["started", result]

@@ -468,8 +468,9 @@ class JuntoClient:
         elif status in ("online", "error", "offline"):
             # "blocked" (it needs the user) is neither: the task is still open
             result = {"error": "failed", "offline": "idle"}.get(status, "done")
-            if status == "online" and event.get("detail") == "Stopped":
-                result = "idle"                         # the user cancelled it
+            detail = str(event.get("detail") or "")
+            if status == "online" and (detail == "Stopped" or detail.startswith(("Hasn't seen", "May have missed"))):
+                result = "idle"                         # the user cancelled it, or it never got to it
 
             async def settle() -> None:
                 await asyncio.sleep(STATUS_SETTLE_S)
