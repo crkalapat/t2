@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -14,12 +15,14 @@ def _reset_junto_state():
     JuntoClient._reporter = None
     JuntoClient.status_provider = None
     JuntoClient.on_settings = None
+    JuntoClient.on_late_answer = None
     yield
     JuntoClient._t2 = {}
     JuntoClient._recent = []
     JuntoClient._reporter = None
     JuntoClient.status_provider = None
     JuntoClient.on_settings = None
+    JuntoClient.on_late_answer = None
 
 ROOM = {"id": "r1", "kind": "dm", "archived_at": None,
         "members": [{"agent": {"id": "a-dot", "handle": "dot"}}]}
@@ -286,3 +289,59 @@ def test_claude_means_the_agent_called_claude_when_there_is_one(monkeypatch):
     assert client.find_agent("Claude Code") is code
     monkeypatch.setattr(JuntoClient, "_allowed_agents", lambda self=None: [code])
     assert client.find_agent("Claude") is code
+
+
+def _slow_hub(reach: str, answer_after_polls: int):
+    state = {"polls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/rooms":
+            return httpx.Response(200, json=[{"id": "r9", "kind": "dm", "members": [{"agent": {"id": "a-in", "handle": "instinct"}}]}])
+        if path == "/api/v1/agents/a-in/chatgpt":
+            return httpx.Response(200, json={"reach": reach})
+        if request.method == "POST":
+            return httpx.Response(201, json={"seq": 5, "id": "m-5"})
+        state["polls"] += 1
+        done = state["polls"] >= answer_after_polls
+        return httpx.Response(200, json=[{"seq": 6, "sender_type": "agent", "sender_agent_id": "a-in", "body": "Table at 7."}] if done else [])
+
+    return httpx.MockTransport(handler), state
+
+
+INSTINCT = {"id": "a-in", "handle": "instinct", "name": "Instinct", "kind": "instinct"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reach,said,polls", [("wake", "hasn't answered yet", 8), ("later", "isn't looking at Junto", 2)])
+async def test_a_slow_agent_is_not_waited_for_and_its_answer_is_told_later(monkeypatch, reach, said, polls):
+    monkeypatch.setattr("franklin.junto.PATIENCE_S", 0.03)
+    transport, state = _slow_hub(reach, polls)
+    client = JuntoClient(JuntoCfg(), transport=transport, poll_s=0.01, settle_s=0.0)
+    late: list[tuple[str, str]] = []
+
+    async def tell(name: str, answer: str) -> None:
+        late.append((name, answer))
+
+    monkeypatch.setattr(JuntoClient, "on_late_answer", staticmethod(tell))
+    reply = await client.ask_agent_dm(INSTINCT, "Book dinner")
+    assert said in reply and late == []
+    assert JuntoClient._recent[-1]["status"] == "handoff"
+    if reach == "later":
+        assert state["polls"] == 0                      # not one second of waiting
+    await asyncio.gather(*JuntoClient._late)
+    assert late == [("Instinct", "Table at 7.")]
+    assert JuntoClient._recent[-1]["reply"] == "Table at 7." and JuntoClient._recent[-1]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_agent_that_answers_in_time_is_read_out_as_usual(monkeypatch):
+    transport, _ = _slow_hub("now", 1)
+    client = JuntoClient(JuntoCfg(), transport=transport, poll_s=0.01, settle_s=0.0)
+
+    async def tell(name: str, answer: str) -> None:
+        raise AssertionError("already heard")
+
+    monkeypatch.setattr(JuntoClient, "on_late_answer", staticmethod(tell))
+    assert await client.ask_agent_dm(INSTINCT, "Book dinner") == "Table at 7."
+    assert not JuntoClient._late

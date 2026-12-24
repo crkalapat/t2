@@ -174,6 +174,13 @@ because Core then owns the serial port; otherwise Junto talks to T2 directly wit
 | `GET /api/device/scan` | Wi-Fi scan from the plugged-in T2 (503 if none is attached) |
 | `POST /api/device/config` | Sends `wifi_ssid`, `wifi_pass`, `core_url`, `core_token` and `mode` to T2 (503 if none is attached) |
 
+## Core and Junto: agents that take a while
+
+Before asking a cloud agent (Claude, Duet, Grok Bot, Muse, Instinct), Core reads `GET /api/v1/agents/:id/chatgpt`. Its `reach` is
+`now` (listening), `wake` (Junto can wake it), `later` (it only looks in by itself) or `no`. For `later` Core doesn't wait; for the
+others it waits 30 seconds. After that T2 says so and Core keeps watching the chat for up to 6 hours. The answer then arrives on T2
+like any agent's note: a chime and a glow, read out when the user asks. An older Junto without `reach` is waited for as before.
+
 ## Core and Junto: T2's history
 
 Core checks in with Junto's hub every 30 s. `GET /api/v1/t2?from=core` returns T2's settings, and

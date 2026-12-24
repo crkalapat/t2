@@ -2345,6 +2345,19 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
         except ConnectionClosed:
             pass
 
+    async def late_answer(name: str, answer: str) -> None:
+        """An agent answered after T2 stopped waiting: chime and glow, and read it out when asked."""
+        message = " ".join(answer.split())[:1500]
+        key, _name = JuntoClient.identify(name)
+        change = board.finish(key, name, "", "done", message, auto=False)
+        if sessions:
+            await show(change)
+        else:
+            pending_notes.append(("done", name, message))
+            del pending_notes[:-10]
+        log.info("%s answered late (%d chars)", name, len(message))
+    JuntoClient.on_late_answer = late_answer
+
     async def deliver_pending(session: T2DeviceSession) -> None:
         await asyncio.sleep(3.0)                 # Let T2's hello land first
         while pending_notes and session in sessions:
