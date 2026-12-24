@@ -13,6 +13,7 @@
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
@@ -47,7 +48,7 @@ static char s_auth_header[140];
 /* Binary PCM reassembly: esp_websocket_client hands a large frame over in pieces of whatever size
  * the TCP reads returned, so a piece can end in the middle of a 16-bit sample. Carry the odd byte
  * into the next piece and copy into an aligned buffer before treating it as int16. */
-static int16_t s_pcm_rx[1024];
+static EXT_RAM_BSS_ATTR int16_t s_pcm_rx[1024];
 static uint8_t s_pcm_carry = 0;
 static bool s_pcm_has_carry = false;
 
@@ -78,7 +79,7 @@ static void deliver_pcm_bytes(const uint8_t *data, size_t len)
 }
 
 /* Fragment reassembly buffer for text JSON frames */
-static char s_txt_buf[2048];
+static EXT_RAM_BSS_ATTR char s_txt_buf[2048];
 static size_t s_txt_len = 0;
 
 /* Agent lights follow one Core at a time. While USB Link is up, T2 answers only the computer's Core,

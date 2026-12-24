@@ -73,3 +73,10 @@ CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
 CONFIG_LWIP_TCP_WND_DEFAULT=32768
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+
+# Encrypted Wi-Fi needs a few KB of internal RAM for every message: the AES hardware can't read PSRAM
+# directly. Only 2 KB was free, so the first reply over Wi-Fi failed with "esp-aes: Failed to allocate
+# memory" and dropped the connection (2026-12-24). Keep static data that nothing reads by DMA, and
+# FreeRTOS code that no interrupt runs, out of internal RAM. `status` shows the lowest it has been.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y

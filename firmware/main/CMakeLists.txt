@@ -19,6 +19,7 @@ idf_component_register(
         "t2_cli.c"
     INCLUDE_DIRS "."
     EMBED_FILES "wifi_connect_error.pcm"
+    LDFRAGMENTS "linker.lf"
     REQUIRES
         driver
         esp_adc

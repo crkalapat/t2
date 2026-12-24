@@ -20,6 +20,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_mn_iface.h"
 #include "esp_mn_models.h"
@@ -37,11 +38,11 @@ static const char *TAG = "t2_wake";
 static const esp_mn_iface_t *s_mn = NULL;
 static model_iface_data_t *s_mn_data = NULL;
 static int s_mn_chunksize = 480;
-static int16_t s_mn_accum[1024];
+static EXT_RAM_BSS_ATTR int16_t s_mn_accum[1024];
 static size_t s_mn_accum_len = 0;
 
 /* Pre-speech ring buffer for VAD-gated MultiNet */
-static int16_t s_pre_buf[PRE_SPEECH_SAMPLES];
+static EXT_RAM_BSS_ATTR int16_t s_pre_buf[PRE_SPEECH_SAMPLES];
 static size_t s_pre_wr = 0;
 static size_t s_pre_filled = 0;
 static bool s_mn_active = false;

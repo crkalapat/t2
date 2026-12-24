@@ -23,6 +23,7 @@
 #include "esp_console.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
+#include "hal/usb_serial_jtag_ll.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -98,8 +99,11 @@ static int cmd_status(int argc, char **argv)
     t2_audio_get_gap_stats(&gaps, &gap_total, &gap_max);
     printf("Playback:  %lu gaps since boot (%lu ms total, longest %lu ms)\n",
            (unsigned long)gaps, (unsigned long)gap_total, (unsigned long)gap_max);
-    printf("Free Heap: internal=%lu PSRAM=%lu\n",
+    printf("Free Heap: internal=%lu (lowest %lu, largest block %lu, DMA %lu) PSRAM=%lu\n",
            (unsigned long)esp_get_free_internal_heap_size(),
+           (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+           (unsigned long)heap_caps_get_free_size(MALLOC_CAP_DMA),
            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     return 0;
 }
@@ -537,6 +541,70 @@ static int cmd_usb_link(int argc, char **argv)
     return 0;
 }
 
+/* The last few KB of the log, kept in PSRAM. T2 on a wall charger has no computer to print to, so
+ * `unplug` turns USB off for a while (as a charger looks to T2) and `log` shows what happened. */
+#define LOG_KEEP    (32 * 1024)
+#define LOG_LINE    256
+static char *s_log = NULL;
+static size_t s_log_wr = 0;
+static bool s_log_wrapped = false;
+static SemaphoreHandle_t s_log_lock = NULL;
+
+static int log_keep_vprintf(const char *fmt, va_list ap)
+{
+    if (xSemaphoreTake(s_log_lock, 0) == pdTRUE) {
+        va_list copy;
+        va_copy(copy, ap);
+        if (s_log_wr + LOG_LINE > LOG_KEEP) {
+            memset(s_log + s_log_wr, 0, LOG_KEEP - s_log_wr);
+            s_log_wr = 0;
+            s_log_wrapped = true;
+        }
+        int n = vsnprintf(s_log + s_log_wr, LOG_LINE, fmt, copy);
+        va_end(copy);
+        if (n > 0) s_log_wr += (n < LOG_LINE) ? n : LOG_LINE - 1;
+        xSemaphoreGive(s_log_lock);
+    }
+    return vprintf(fmt, ap);
+}
+
+static void log_keep_init(void)
+{
+    s_log = heap_caps_calloc(1, LOG_KEEP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_log_lock = xSemaphoreCreateMutex();
+    if (s_log && s_log_lock) esp_log_set_vprintf(log_keep_vprintf);
+}
+
+static int cmd_log(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    if (!s_log || !s_log_lock) return 0;
+    xSemaphoreTake(s_log_lock, portMAX_DELAY);
+    size_t end = s_log_wr;
+    for (size_t i = s_log_wrapped ? end : 0, n = 0; n < (s_log_wrapped ? LOG_KEEP : end); n++) {
+        char c = s_log[i];
+        if (c) putchar(c);
+        i = (i + 1) % LOG_KEEP;
+    }
+    xSemaphoreGive(s_log_lock);
+    fflush(stdout);
+    return 0;
+}
+
+static int cmd_unplug(int argc, char **argv)
+{
+    int secs = (argc >= 2) ? atoi(argv[1]) : 30;
+    if (secs < 1) secs = 1;
+    if (secs > 600) secs = 600;
+    printf("USB off for %d s...\n", secs);
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    usb_serial_jtag_ll_phy_enable_pad(false);
+    vTaskDelay(pdMS_TO_TICKS(secs * 1000));
+    usb_serial_jtag_ll_phy_enable_pad(true);
+    return 0;
+}
+
 static int cmd_reboot(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -549,6 +617,7 @@ static int cmd_reboot(int argc, char **argv)
 
 esp_err_t t2_cli_init(void)
 {
+    log_keep_init();
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t repl_cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_cfg.prompt = "t2> ";
@@ -583,6 +652,8 @@ esp_err_t t2_cli_init(void)
         { .command = "t2cfg",    .help = "Machine JSON setup API: t2cfg <get|scan|set> [json] (escape quotes: {\\\"volume\\\":50})", .func = cmd_t2cfg },
         { .command = "usb_link", .help = "Enter framed binary USB Franklin Link mode", .func = cmd_usb_link },
         { .command = "top",      .help = "CPU use per task: top [secs]",       .func = cmd_top },
+        { .command = "log",      .help = "Show the last of the log, kept in memory", .func = cmd_log },
+        { .command = "unplug",   .help = "Turn USB off for a while, like a wall charger: unplug [secs]", .func = cmd_unplug },
         { .command = "reboot",   .help = "Restart ESP32-S3",                    .func = cmd_reboot },
     };
 
