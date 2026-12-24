@@ -81,9 +81,9 @@ follow one Core at a time; the new `hello` brings them up to date afterwards.
 Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
 
 - **T2 to Core:** `hello`, `wake`, `barge_in`, `vad`, `stop`, `mute`, `volume`,
-  `read_held`, `wifi_scan_result`, `config_saved`, `timing`, `elsewhere`
+  `read_held`, `wifi_scan_result`, `config_saved`, `timing`, `elsewhere`, `timers`, `reminder_due`
 - **Core to T2:** `state`, `live`, `task`, `audio_stop`, `wake_reject`, `sound`,
-  `wake_accept`, `set_volume`, `set_brightness`, `set_lights`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `stream_ctrl`,
+  `wake_accept`, `set_volume`, `set_brightness`, `set_lights`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `time`, `reminder_done`, `stream_ctrl`,
   `record_ctrl`, `wifi_scan`, `config_update`, `strips`, `strip_state`, `strips_clear`
 
 `record_ctrl` (`{"recording": true, "seconds": 30}`) is accepted only in USB Link mode. While
@@ -118,6 +118,22 @@ while muted. `hello` also carries `night`.
 side's owner or color also returns it to idle, so Core sends its state again. A `done`
 side glows green until cleared, and a `blocked` one pulses yellow while its agent waits for the user
 (`task` has the same `blocked` state for the whole ring, for an agent without a side); the others keep the normal ring scene.
+
+**Timers, alarms and reminders** live on T2, saved to its flash, so they survive a power cut and don't depend on
+which Core is connected. T2 says it keeps them with `schedule: true` in `hello`. It has no clock battery, so Core
+answers `hello` with `time` (`unix`, and `tz`, the user's time zone as a POSIX rule such as
+`CST6CDT,M3.2.0,M11.1.0`). T2 answers that, and every later change, with `timers`: `items` of `id`, `kind` (`timer`,
+`alarm` or `reminder`), `label`, `at` (Unix time), `days`, and `ringing` while it rings.
+
+- `timer_add`: `kind`, `label`, `seconds` from now, and for alarms and reminders `at` (Unix time), which wins once T2's
+  clock is set. `days` repeats it: bit 0 is Sunday. T2 keeps 16 at most. (`is_alarm` is for older firmware.)
+- `timer_cancel`: an `id`, or every one with this `kind` and `label` (either may be left out).
+- `reminder_due` (`id`, `kind`, `label`, `late_s`): time to say it out loud. T2 rings timers and alarms by itself, but
+  sends this for reminders, and for an alarm more than 30 minutes late or a timer more than 10 (T2 was off). Core
+  says it once no one is talking and answers `reminder_done` with the `id`. Until then T2 keeps it, asks again
+  every 45 seconds, and with no Core connected chimes every 5 minutes.
+
+An alarm or timer rings for up to 10 minutes; saying T2's name or tapping Action stops it.
 
 `wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
 port is in Mode B. `config_update` takes the same fields as `t2cfg set` except `volume`

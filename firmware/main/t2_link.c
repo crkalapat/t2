@@ -313,11 +313,11 @@ esp_err_t t2_link_send_hello(void)
     t2_status_t st;
     t2_config_get(&cfg);
     t2_status_get(&st);
-    char buf[300];
+    char buf[330];
     snprintf(buf, sizeof(buf),
              "{\"type\":\"hello\",\"device\":\"t2\",\"firmware\":\"0.1.0\","
              "\"name\":\"%s\",\"sample_rate\":%d,\"mode\":\"%s\",\"transport\":\"%s\","
-             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true}",
+             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true}",
              cfg.device_name, T2_AUDIO_SAMPLE_RATE,
              cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
              t2_usb_link_is_active() ? "usb" : "wifi",

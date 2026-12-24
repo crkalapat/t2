@@ -2,7 +2,7 @@
   - Weather (Open-Meteo, zero API key)
   - Timers (synced down to T2's on-device timer engine)
   - Alarms (synced to T2)
-  - Reminders (scheduled in Core, announced out loud on T2 when due)
+  - Reminders (kept by T2 too, see schedule.py; in Core only for older firmware)
   - Time / Date
   - Device controls (volume, quiet mode, night mode)
 
@@ -21,6 +21,8 @@ from decimal import Decimal
 from typing import Awaitable, Callable
 
 import httpx
+
+from .clock import local_now
 
 log = logging.getLogger("franklin.skills")
 
@@ -159,7 +161,13 @@ def parse_alarm_seconds_from_now(text: str, now: dt.datetime | None = None) -> t
     elif ampm == "am" and hour == 12:
         hour = 0
 
-    now = now or dt.datetime.now()
+    now = now or local_now()
+    tomorrow = "tomorrow" in text.lower()
+    if not ampm and 1 <= hour < 12 and (tomorrow or "wake" in text.lower()):
+        # No AM or PM: people get up in the morning, and "tomorrow at 3" is the afternoon
+        if hour < 5 and "wake" not in text.lower():
+            hour += 12
+        ampm = "said"
     target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if not ampm and target <= now and hour < 12:
         # Try 12 hours later first ("set an alarm for 7" at 2 PM -> 7 PM)
@@ -168,7 +176,9 @@ def parse_alarm_seconds_from_now(text: str, now: dt.datetime | None = None) -> t
     elif target <= now:
         target += dt.timedelta(days=1)
 
-    secs = int((target - now).total_seconds())
+    if tomorrow and target.date() == now.date():
+        target += dt.timedelta(days=1)
+    secs = int(target.timestamp() - now.timestamp())
     label_time = target.strftime("%-I:%M %p") if target.minute else target.strftime("%-I %p")
     return secs, label_time
 
@@ -339,11 +349,56 @@ class LocalSkills:
             device_cmds=[{"type": "set_night", "night": night}],
         )
 
+    @staticmethod
+    def _match_schedule(t: str, schedule) -> SkillResult | None:
+        """Timers, alarms and reminders in plain words, for a T2 that keeps them itself"""
+        m = re.search(r"\b(cancel|stop|delete|clear|turn off)\b(.*?)\b(timer|alarm|reminder)s?\b(?: (?:for|called|to) (.+))?", t)
+        if m:
+            label = re.sub(r"\b(?:all|every|the|my|a|an|of)\b", " ", m.group(2)).strip(" :'-")
+            return schedule.cancel(m.group(3), " ".join(label.split()) or (m.group(4) or ""))
+        if re.search(r"\bhow (much time|long)( is)? left\b", t):
+            return SkillResult(True, schedule.describe("timer"))
+        m = re.search(r"\b(?:what|which|any|list|show|do i have)\b.*\b(timer|alarm|reminder)s?\b"
+                      r"(?: (?:do i have|have i|are|is|set|left|running|on|for|coming|today|tomorrow|tonight)\b.*)?$", t)
+        if m:
+            return SkillResult(True, schedule.describe(m.group(1)))
+
+        days = ("daily" if re.search(r"\b(every day|daily|every morning|every night|every evening)\b", t)
+                else "weekdays" if re.search(r"\b(every weekday|weekdays)\b", t)
+                else re.findall(r"\bevery ((?:mon|tues|wednes|thurs|fri|satur|sun)day)\b", t))
+        secs = parse_duration_seconds(t) if re.search(r"\b(in|for|timer)\b", t) else None
+        if re.search(r"\b(set|start|create)\b.*\btimer\b", t) or re.match(r"^timer for\b", t):
+            if not secs:
+                return None
+            m = re.search(r"\b(?:set|start) (?:a |an )?([a-z]+) timer\b", t)
+            label = m.group(1).capitalize() if m and m.group(1) not in ("a", "an", "the", "new") else ""
+            return schedule.add("timer", label, seconds=secs)
+        alarm = re.search(r"\b(set|wake me|create)\b.*\balarm\b|\bwake me up\b", t)
+        m = re.search(r"\bremind me\b(.*)$", t)
+        if not alarm and not m:
+            return None
+        what = ""
+        if m:
+            what = re.sub(r"\b(?:in|at|for|on|every|tomorrow|today|tonight)\b\s*(?:(?:\w+[ -]){0,3}(?:hours?|minutes?|mins?|seconds?|secs?)\b|(?:week)?days?\b|\w+day\b|morning\b|night\b"
+                          r"|\d[\d:]*\s*(?:a\.?m|p\.?m)?\b)?",
+                          " ", m.group(1))
+            what = " ".join(re.sub(r"^\s*(?:to|about|that)\b", "", " ".join(what.split())).split())
+        kind = "alarm" if alarm else "reminder"
+        if secs:
+            return schedule.add(kind, what, seconds=secs)
+        parsed = parse_alarm_seconds_from_now(t)
+        if parsed is None:
+            return None                     # "remind me next Friday": the voice model or agent can work it out
+        when = local_now() + dt.timedelta(seconds=parsed[0] + 1)
+        return schedule.add(kind, what, clock=when.strftime("%H:%M"),
+                            date="" if days else when.strftime("%Y-%m-%d"), days=days)
+
     # ── Fast regex matcher for classic mode & instant device-command intercept ──
 
-    async def try_match_text(self, text: str, current_volume: int = 60) -> SkillResult:
+    async def try_match_text(self, text: str, current_volume: int = 60, schedule=None) -> SkillResult:
         """Match ONLY small, known instant tasks (weather, timer, alarm, reminder, time, volume,
         quiet/night mode). Everything else returns handled=False so it routes directly to the Agent!
+        `schedule` is T2's own list of timers, alarms and reminders (schedule.Schedule).
         """
         t = re.sub(r"[^\w\s:'-]", " ", text.lower())
         t = re.sub(r"\s+", " ", t).strip()
@@ -352,10 +407,10 @@ class LocalSkills:
 
         # Time & Date
         if re.fullmatch(r"(what )?(time is it|is the time|s the time)( right now| now)?", t):
-            now = dt.datetime.now()
+            now = local_now()
             return SkillResult(True, f"It's {now.strftime('%-I:%M %p')}.")
         if re.fullmatch(r"(what )?(day|date)( is it| is today| s today)( today)?", t):
-            now = dt.datetime.now()
+            now = local_now()
             return SkillResult(True, f"Today is {now.strftime('%A, %B %-d')}.")
 
         # Weather (local or specific city)
@@ -363,6 +418,11 @@ class LocalSkills:
             m_city = re.search(r"\bin ([a-z][a-z\s]{1,30}?)(?: today| tomorrow| right now|$)", t)
             city = m_city.group(1).strip() if m_city else ""
             return await self.get_weather(city)
+
+        if schedule is not None:
+            found = self._match_schedule(t, schedule)
+            if found is not None:
+                return found
 
         # Timers
         if re.search(r"\b(cancel|stop|delete|clear)\b.*\btimer", t):
@@ -391,7 +451,7 @@ class LocalSkills:
         if re.search(r"\b(set|wake me|create)\b.*\balarm\b|\bwake me up (at|in)\b", t):
             secs = parse_duration_seconds(t)
             if secs and " in " in f" {t} ":
-                target = dt.datetime.now() + dt.timedelta(seconds=secs)
+                target = local_now() + dt.timedelta(seconds=secs)
                 return self.set_alarm(secs, target.strftime("%-I:%M %p"))
             parsed = parse_alarm_seconds_from_now(t)
             if parsed:

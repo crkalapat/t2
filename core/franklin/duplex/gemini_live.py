@@ -110,35 +110,51 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
             },
             {
                 "name": "cancel_timer",
-                "description": "Cancel active timer(s).",
+                "description": "Cancel timers, alarms or reminders.",
                 "parameters": {
                     "type": "OBJECT",
-                    "properties": {"label": {"type": "STRING", "description": "Optional timer label; empty cancels all"}},
+                    "properties": {
+                        "kind": {"type": "STRING", "enum": ["timer", "alarm", "reminder", "all"]},
+                        "label": {"type": "STRING", "description": "Which one: its name, what it's about, or its time like 7 AM. Empty cancels every one of that kind."},
+                    },
+                    "required": ["kind"],
+                },
+            },
+            {
+                "name": "list_timers",
+                "description": "The timers, alarms and reminders that are set, with the time left or when they go off.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"kind": {"type": "STRING", "enum": ["timer", "alarm", "reminder", "all"]}},
                 },
             },
             {
                 "name": "set_alarm",
-                "description": "Set an alarm on the T2 speaker.",
+                "description": "Set an alarm on the T2 speaker. Give time or in_seconds.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "seconds_from_now": {"type": "INTEGER"},
-                        "display_time": {"type": "STRING", "description": "Human readable time like 7:30 AM"},
-                        "label": {"type": "STRING"},
+                        "time": {"type": "STRING", "description": "Clock time as 24-hour HH:MM in the user's time zone, like 07:30 or 19:00. If they don't say AM or PM, use the next one that makes sense."},
+                        "date": {"type": "STRING", "description": "YYYY-MM-DD, only if it's for a certain day"},
+                        "in_seconds": {"type": "INTEGER", "description": "Instead of time, for \"in 20 minutes\""},
+                        "repeat": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["daily", "weekdays", "weekends", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]}, "description": "Only if it should repeat"},
+                        "label": {"type": "STRING", "description": "Only if they named it"},
                     },
-                    "required": ["seconds_from_now", "display_time"],
                 },
             },
             {
                 "name": "set_reminder",
-                "description": "Schedule a spoken reminder after a delay.",
+                "description": "Say something out loud later: \"remind me to...\". Give time or in_seconds.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "text": {"type": "STRING"},
-                        "seconds_from_now": {"type": "INTEGER"},
+                        "text": {"type": "STRING", "description": "What to remind them to do, like \"check the oven\""},
+                        "time": {"type": "STRING", "description": "Clock time as 24-hour HH:MM in the user's time zone, like 07:30 or 19:00. If they don't say AM or PM, use the next one that makes sense."},
+                        "date": {"type": "STRING", "description": "YYYY-MM-DD, only if it's for a certain day"},
+                        "in_seconds": {"type": "INTEGER", "description": "Instead of time, for \"in 20 minutes\""},
+                        "repeat": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["daily", "weekdays", "weekends", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]}, "description": "Only if it should repeat"},
                     },
-                    "required": ["text", "seconds_from_now"],
+                    "required": ["text"],
                 },
             },
             {

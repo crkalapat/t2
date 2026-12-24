@@ -19,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
+#include <time.h>
 #include "cJSON.h"
 #include "esp_console.h"
 #include "driver/usb_serial_jtag.h"
@@ -381,21 +383,21 @@ static int cmd_gain(int argc, char **argv)
 
 static int cmd_timer(int argc, char **argv)
 {
-    if (argc < 2) {
-        printf("Usage: timer <seconds> [label] | timer clear\n");
-        return 0;
+    if (argc >= 2 && strcmp(argv[1], "clear") == 0) {
+        printf("Cancelled %d.\n", t2_timers_cancel(0, -1, NULL));
+    } else if (argc >= 2 && atoi(argv[1]) > 0) {
+        int kind = argc >= 3 ? t2_timers_kind_from(argv[2]) : T2_KIND_TIMER;
+        if (kind < 0 || !t2_timers_add((t2_timer_kind_t)kind, argc >= 4 ? argv[3] : NULL, atoi(argv[1]), 0, 0)) {
+            printf("Usage: timer [<secs> [timer|alarm|reminder] [label] | clear]\n");
+        }
     }
-    if (strcmp(argv[1], "clear") == 0) {
-        t2_timers_cancel_all();
-        printf("All timers cancelled.\n");
-        return 0;
-    }
-    int secs = atoi(argv[1]);
-    const char *label = (argc >= 3) ? argv[2] : "Timer";
-    if (secs > 0) {
-        t2_timers_add(label, secs, false);
-        printf("Timer '%s' set for %d s.\n", label, secs);
-    }
+    char *json = t2_timers_json();
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    printf("Clock: %04d-%02d-%02d %02d:%02d:%02d (%lld)\n%s\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+           tm.tm_hour, tm.tm_min, tm.tm_sec, (long long)now, json ? json : "");
+    free(json);
     return 0;
 }
 
@@ -607,7 +609,10 @@ static int cmd_unplug(int argc, char **argv)
 
 static int cmd_reboot(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    if (argc >= 2 && strcmp(argv[1], "cold") == 0) {     /* a power cut also loses the time */
+        struct timeval zero = { 0 };
+        settimeofday(&zero, NULL);
+    }
     printf("Rebooting T2...\n");
     t2_leds_off();
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -648,13 +653,13 @@ esp_err_t t2_cli_init(void)
         { .command = "server", .help = "Set Core URL: server <ws://...> [token]", .func = cmd_server },
         { .command = "mode",   .help = "Set voice mode: duplex | classic",    .func = cmd_mode },
         { .command = "gain",   .help = "Tune ES7210 PGA: gain <mic|echo> <dB>", .func = cmd_gain },
-        { .command = "timer",    .help = "Local timer: timer <secs> [label] | timer clear", .func = cmd_timer },
+        { .command = "timer",    .help = "Timers, alarms, reminders: timer [<secs> [kind] [label] | clear]", .func = cmd_timer },
         { .command = "t2cfg",    .help = "Machine JSON setup API: t2cfg <get|scan|set> [json] (escape quotes: {\\\"volume\\\":50})", .func = cmd_t2cfg },
         { .command = "usb_link", .help = "Enter framed binary USB Franklin Link mode", .func = cmd_usb_link },
         { .command = "top",      .help = "CPU use per task: top [secs]",       .func = cmd_top },
         { .command = "log",      .help = "Show the last of the log, kept in memory", .func = cmd_log },
         { .command = "unplug",   .help = "Turn USB off for a while, like a wall charger: unplug [secs]", .func = cmd_unplug },
-        { .command = "reboot",   .help = "Restart ESP32-S3",                    .func = cmd_reboot },
+        { .command = "reboot",   .help = "Restart; reboot cold forgets the time too, like a power cut",                    .func = cmd_reboot },
     };
 
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {

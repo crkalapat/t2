@@ -24,8 +24,10 @@ from .agent import AgentClient
 from .approvals import Decider, Request
 from .board import AgentBoard, Change, Finished, HeldUpdates
 from .classic import ClassicSpeech
+from .clock import find_timezone, local_now, posix_tz
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
+from .schedule import Schedule, next_time, say_due, spoken_when
 from .skills import LocalSkills, SkillResult
 from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
 from .junto import JuntoClient, JuntoError, CODING_KINDS
@@ -161,6 +163,8 @@ class T2DeviceSession:
         self._junto_busy = False
         self._owns_skills = not shared_skills
         self.skills = skills or LocalSkills(location=cfg.location, units=cfg.units, on_reminder=self._on_reminder)
+        self.schedule: Schedule | None = None   # what T2 has set, if it keeps its own list
+        self._saying: set[int] = set()          # reminders being said right now
         self.speech = speech or ClassicSpeech(cfg.classic)
         self._duplex_factory = duplex_factory or (lambda: create_duplex_provider(cfg.duplex))
         self.wake_confirmer = wake_confirmer
@@ -1011,7 +1015,7 @@ class T2DeviceSession:
         ctx = SessionContext(
             assistant_name=self.cfg.name,
             agent_name=(self.junto.default_agent() or {}).get("name") or self.cfg.agent.name,
-            now_str=dt.datetime.now().strftime("%A, %B %d, %Y, %I:%M %p"),
+            now_str=local_now().strftime("%A, %B %d, %Y, %I:%M %p"),
             location=self.cfg.location,
             units=self.cfg.units,
             extra_instructions=self.cfg.extra_instructions,
@@ -1468,7 +1472,7 @@ class T2DeviceSession:
                 return
 
             # 3. Check fast local skills first (weather, timer, alarm, reminder, volume, quiet/night)
-            local = SkillResult(False) if to_junto else await self.skills.try_match_text(request, current_volume=self.volume_pct)
+            local = SkillResult(False) if to_junto else await self._match_skill(request)
             if local.handled:
                 await self.apply_skill_result(local)
                 await provider.send_tool_result(call_id, tool_name or "local", local.reply)
@@ -1634,21 +1638,68 @@ class T2DeviceSession:
             self._voice_targets.pop(key, None)
             self._active_jobs.pop(key, None)
 
+    async def _match_skill(self, text: str) -> SkillResult:
+        own = {"schedule": self.schedule} if self.schedule is not None else {}
+        return await self.skills.try_match_text(text, current_volume=self.volume_pct, **own)
+
+    def _set_on_t2(self, kind: str, args: dict) -> SkillResult:
+        """set_alarm and set_reminder"""
+        label = str(args.get("text" if kind == "reminder" else "label", "") or "")
+        clock, date = str(args.get("time", "") or ""), str(args.get("date", "") or "")
+        try:
+            seconds = float(args.get("in_seconds") or args.get("seconds_from_now") or 0)
+        except (TypeError, ValueError):
+            seconds = 0
+        if self.schedule is not None:
+            return self.schedule.add(kind, label, seconds=seconds, clock=clock, date=date, days=args.get("repeat"))
+        # Older firmware only counts down
+        at = next_time(clock, date) if clock else time.time() + seconds
+        seconds = int(at - time.time() + 0.5) if at else 0
+        if kind == "reminder":
+            return self.skills.set_reminder(label, seconds)
+        return self.skills.set_alarm(seconds, str(args.get("display_time") or (spoken_when(at) if at else "")), label or "Alarm")
+
+    async def _say_due(self, item: int, kind: str, label: str, late_s: float) -> None:
+        """T2 says a reminder is due. It asks again until this answers `reminder_done`."""
+        if item in self._saying:
+            return
+        self._saying.add(item)
+        try:
+            deadline = time.monotonic() + 120.0
+            while ((self._provider is not None or self._classic_listening or self._play_end > time.monotonic())
+                    and time.monotonic() < deadline):
+                await asyncio.sleep(0.25)               # don't talk over a conversation
+            if self._elsewhere:
+                return
+            await self.send_json({"type": "sound", "id": "timer"})
+            await asyncio.sleep(0.6)
+            if await self._speak_classic(say_due(kind, label, late_s), tint="done"):
+                await self.send_json({"type": "reminder_done", "id": item})
+                log.info("Said a %s that was due (%d s late)", kind, late_s)
+        finally:
+            self._saying.discard(item)
+
+    async def send_time(self) -> None:
+        """T2 has no clock of its own after a power cut. It answers with its timers, alarms and reminders."""
+        if self.schedule is not None:
+            await self.send_json({"type": "time", "unix": round(time.time()), "tz": posix_tz()})
+
     async def _exec_named_skill(self, name: str, args: dict) -> SkillResult:
         if name == "get_weather":
             return await self.skills.get_weather(str(args.get("location", "")))
         if name == "set_timer":
-            return self.skills.set_timer(int(args.get("seconds", 0)), str(args.get("label", "Timer")))
+            seconds, label = int(args.get("seconds", 0)), str(args.get("label", "") or "")
+            return (self.schedule.add("timer", label, seconds=seconds) if self.schedule is not None
+                    else self.skills.set_timer(seconds, label or "Timer"))
         if name == "cancel_timer":
-            return self.skills.cancel_timer(str(args.get("label", "")))
-        if name == "set_alarm":
-            return self.skills.set_alarm(
-                int(args.get("seconds_from_now", 0)),
-                str(args.get("display_time", "")),
-                str(args.get("label", "Alarm")),
-            )
-        if name == "set_reminder":
-            return self.skills.set_reminder(str(args.get("text", "")), int(args.get("seconds_from_now", 0)))
+            label = str(args.get("label", "") or "")
+            return (self.schedule.cancel(str(args.get("kind") or "timer"), label) if self.schedule is not None
+                    else self.skills.cancel_timer(label))
+        if name == "list_timers":
+            return SkillResult(True, self.schedule.describe(str(args.get("kind", ""))) if self.schedule is not None
+                               else "This T2's firmware is too old to list them.")
+        if name in ("set_alarm", "set_reminder"):
+            return self._set_on_t2(name.removeprefix("set_"), args)
         if name == "set_volume":
             return self.skills.set_volume(int(args.get("pct", self.volume_pct)))
         return SkillResult(False)
@@ -1698,7 +1749,7 @@ class T2DeviceSession:
             return
 
         # 1. Small known local tasks (weather, timers, alarms, reminders, volume, time, quiet/night)
-        local = await self.skills.try_match_text(text, current_volume=self.volume_pct)
+        local = await self._match_skill(text)
         if local.handled:
             await self.apply_skill_result(local)
             self.memory.add("assistant", local.reply)
@@ -1904,6 +1955,9 @@ class T2DeviceSession:
             log.info("T2 hello: mode=%s vol=%d%% muted=%s quiet=%s stage2=%s",
                      self.mode, self.volume_pct, self.muted, self.quiet_mode,
                      bool(self.wake_confirmer and self.wake_confirmer.ready))
+            if msg.get("schedule"):
+                self.schedule = self.schedule or Schedule()
+                await self.send_time()
             await self.set_state("idle")
             # A fresh connection starts with no task state; clear any failed/ready animation left
             # in T2 from a session that dropped before it could be cleared.
@@ -1916,6 +1970,18 @@ class T2DeviceSession:
                 await self.send_json(self._resting_task())
             if returning:
                 log.info("Showing T2 what its agents are doing: %s", ", ".join(sorted(returning)))
+
+        elif t == "timers":
+            if self.schedule is not None:
+                self.schedule.update(msg.get("items", []))
+                kinds = collections.Counter(item.kind for item in self.schedule.items)
+                log.info("T2 has %s", ", ".join(f"{n} {kind}(s)" for kind, n in kinds.items()) or "no timers or alarms")
+
+        elif t == "reminder_due":
+            task = asyncio.create_task(self._say_due(int(msg.get("id", 0)), str(msg.get("kind", "reminder")),
+                                                     str(msg.get("label", "")), float(msg.get("late_s", 0))))
+            self._light_tasks.add(task)
+            task.add_done_callback(self._light_tasks.discard)
 
         elif t == "wake":
             source = str(msg.get("source", "voice"))
@@ -2427,7 +2493,12 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
                 log.info("%s never said it finished; clearing its lights", change.label)
                 await show(change)
 
-    background = [asyncio.create_task(end_stale_tasks())]
+    async def learn_timezone() -> None:
+        while not await find_timezone(cfg.timezone, cfg.location):
+            await asyncio.sleep(300.0)
+        await asyncio.gather(*(session.send_time() for session in list(sessions)), return_exceptions=True)
+
+    background = [asyncio.create_task(end_stale_tasks()), asyncio.create_task(learn_timezone())]
     if cfg.junto.live_status and cfg.junto.url and cfg.junto.token:
         background.append(asyncio.create_task(JuntoClient(cfg.junto).watch_agents(junto_status, junto_gone)))
 

@@ -160,6 +160,7 @@ class CoreConfig:
     token_env: str = "T2_CORE_TOKEN"
     name: str = "Franklin"
     location: str = ""
+    timezone: str = ""          # e.g. "America/Chicago"; empty finds it (franklin/clock.py)
     units: str = "imperial"
     extra_instructions: str = ""
     voice_mode: str = "duplex"
@@ -200,6 +201,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
         token_env=srv.get("token_env", "T2_CORE_TOKEN"),
         name=ast.get("name", "Franklin"),
         location=ast.get("location", ""),
+        timezone=ast.get("timezone", ""),
         units=ast.get("units", "imperial"),
         extra_instructions=ast.get("extra_instructions", ""),
         voice_mode=os.environ.get("VOICE_MODE", vc.get("mode", "duplex")).strip(),

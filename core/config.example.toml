@@ -9,6 +9,7 @@ token_env = "T2_CORE_TOKEN"          # required bearer token when host is not lo
 [assistant]
 name = "Franklin"
 location = "College Station, Texas"  # used for instant Open-Meteo weather & local time context
+# timezone = "America/Chicago"      # for alarms; found from this computer or the location if left out
 units = "imperial"                   # "imperial" (F, mph) or "metric" (C, km/h)
 extra_instructions = ""
 

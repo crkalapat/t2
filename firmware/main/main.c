@@ -155,10 +155,41 @@ static void on_link_audio(const int16_t *pcm16, size_t samples, void *ctx)
     t2_audio_playback_push(pcm16, samples);
 }
 
-static void on_timer_ring(const char *label, bool is_alarm, void *ctx)
+#define REMINDER_CHIME_US   (5 * 60 * 1000000LL)
+
+/* A reminder is due, or T2 was off when an alarm was. Core says it out loud and answers with
+ * `reminder_done`. Without a Core, chime now and then until there is one. */
+static bool on_timer_say(uint32_t id, t2_timer_kind_t kind, const char *label, int late_s, void *ctx)
 {
     (void)ctx;
-    ESP_LOGI(TAG, "Local %s triggered: %s", is_alarm ? "alarm" : "timer", label);
+    static int64_t s_chimed_us = 0;
+    if (!t2_link_is_connected()) {
+        int64_t now = esp_timer_get_time();
+        if (kind == T2_KIND_REMINDER && (s_chimed_us == 0 || now - s_chimed_us > REMINDER_CHIME_US)) {
+            s_chimed_us = now;
+            t2_audio_play_sound(T2_SOUND_TIMER);
+        }
+        return false;
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "reminder_due");
+    cJSON_AddNumberToObject(root, "id", id);
+    cJSON_AddStringToObject(root, "kind", t2_timers_kind_name(kind));
+    cJSON_AddStringToObject(root, "label", label);
+    cJSON_AddNumberToObject(root, "late_s", late_s);
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    bool sent = json && t2_link_send_json(json) == ESP_OK;
+    free(json);
+    return sent;
+}
+
+static void on_timers_changed(void *ctx)
+{
+    (void)ctx;
+    char *json = t2_timers_json();
+    if (json) t2_link_send_json(json);
+    free(json);
 }
 
 /* ---- Helpers ---- */
@@ -621,13 +652,26 @@ static void handle_core_json(const char *json_str)
     } else if (strcmp(type, "timer_add") == 0) {
         const char *lbl = cJSON_GetStringValue(cJSON_GetObjectItem(root, "label"));
         cJSON *sec = cJSON_GetObjectItem(root, "seconds");
-        bool is_alarm = cJSON_IsTrue(cJSON_GetObjectItem(root, "is_alarm"));
-        if (cJSON_IsNumber(sec) && sec->valueint > 0) {
-            t2_timers_add(lbl ? lbl : "Timer", sec->valueint, is_alarm);
-        }
+        cJSON *at = cJSON_GetObjectItem(root, "at");
+        cJSON *days = cJSON_GetObjectItem(root, "days");
+        int kind = t2_timers_kind_from(cJSON_GetStringValue(cJSON_GetObjectItem(root, "kind")));
+        if (kind < 0) kind = cJSON_IsTrue(cJSON_GetObjectItem(root, "is_alarm")) ? T2_KIND_ALARM : T2_KIND_TIMER;
+        t2_timers_add((t2_timer_kind_t)kind, lbl, cJSON_IsNumber(sec) ? sec->valueint : 0,
+                      cJSON_IsNumber(at) ? (int64_t)at->valuedouble : 0,
+                      cJSON_IsNumber(days) ? (uint8_t)days->valueint : 0);
     } else if (strcmp(type, "timer_cancel") == 0) {
-        const char *lbl = cJSON_GetStringValue(cJSON_GetObjectItem(root, "label"));
-        t2_timers_cancel(lbl);
+        cJSON *id = cJSON_GetObjectItem(root, "id");
+        t2_timers_cancel(cJSON_IsNumber(id) ? (uint32_t)id->valuedouble : 0,
+                         t2_timers_kind_from(cJSON_GetStringValue(cJSON_GetObjectItem(root, "kind"))),
+                         cJSON_GetStringValue(cJSON_GetObjectItem(root, "label")));
+    } else if (strcmp(type, "reminder_done") == 0) {
+        cJSON *id = cJSON_GetObjectItem(root, "id");
+        if (cJSON_IsNumber(id)) t2_timers_said((uint32_t)id->valuedouble);
+    } else if (strcmp(type, "time") == 0) {
+        cJSON *now = cJSON_GetObjectItem(root, "unix");
+        t2_timers_set_clock(cJSON_IsNumber(now) ? (int64_t)now->valuedouble : 0,
+                            cJSON_GetStringValue(cJSON_GetObjectItem(root, "tz")));
+        on_timers_changed(NULL);
     } else if (strcmp(type, "record_ctrl") == 0) {
         bool on = cJSON_IsTrue(cJSON_GetObjectItem(root, "recording"));
         cJSON *sec = cJSON_GetObjectItem(root, "seconds");
@@ -929,7 +973,7 @@ void app_main(void)
     /* 7. Buttons, hardware mute latch, and local timers */
     ESP_ERROR_CHECK(t2_buttons_init(on_button_event, NULL));
     t2_status_set_muted(t2_buttons_is_hw_muted());
-    ESP_ERROR_CHECK(t2_timers_init(on_timer_ring, NULL));
+    ESP_ERROR_CHECK(t2_timers_init(on_timer_say, on_timers_changed, NULL));
 
     /* 8. Register USB Link callbacks (takes priority over Wi-Fi whenever plugged into a PC) */
     t2_link_callbacks_t usb_cbs = {
