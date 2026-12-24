@@ -296,6 +296,21 @@ async def test_a_tv_doesnt_keep_it_open_for_minutes(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asked_db,open_", [(-24.0, True), (-10.0, False), (None, True)])
+async def test_the_user_can_explain_for_as_long_as_they_like(monkeypatch, asked_db, open_):
+    """Cut off after exactly 20 s of explaining (2026-12-24). A voice much quieter than theirs is still the TV."""
+    monkeypatch.setattr(server, "FOLLOW_UP_MAX_S", 0.8)
+    provider, session = await after_a_reply(monkeypatch)
+    session._asked_db = asked_db
+    await session._handle_duplex_event(provider, DuplexEvent(kind="user_activity", text="start"), [False])
+    for _ in range(60):
+        await session.handle_audio(b"\x00\x08\x00\xf8" * 256)          # -24 dBFS
+        await asyncio.sleep(0.04)
+    assert (session._provider is not None) == open_
+    await dispose(session)
+
+
+@pytest.mark.asyncio
 async def test_a_missed_interruption_leaves_its_reasons_in_the_log(caplog):
     session = make_session()
     with caplog.at_level("INFO", logger="franklin.server"):

@@ -90,6 +90,10 @@ CUT_UNHEARD_S = 2.0          # the model hears an interruption within this, or c
 # After a reply, someone talking keeps the session open, pauses for thought included, but only this
 # long without the model making out any words: a TV or a fan must not hold it for minutes.
 FOLLOW_UP_MAX_S = 20.0
+# ...unless it sounds like the user, as loud as when they asked: explaining something can take a while, and the
+# model only makes out the words once they stop.
+USER_TALK_MAX_S = 180.0
+USER_TALK_DB = 8.0           # a voice this much quieter than the user's is someone, or something, further away
 FOLLOW_UP_PAUSE_S = 5.0      # they've said something and the model hasn't answered: wait this long
 
 
@@ -236,6 +240,8 @@ class T2DeviceSession:
         self._cmd_at = 0.0
         self._mic_floor_db = -70.0              # running noise floor of T2's uplink
         self._play_end = 0.0                    # when T2 will finish playing the audio sent so far
+        self._asked_db: float | None = None     # how loud the user was when they asked
+        self._user_voice_at = 0.0               # when a voice that loud was last heard
         self._user_speaking = False             # T2's voice activity: never hang up mid-sentence
         self._heard_words_at = 0.0              # last time the model transcribed the user's words
         self._vad_at = 0.0
@@ -1151,7 +1157,8 @@ class T2DeviceSession:
         self._last_activity = time.monotonic()
         self._play_end = 0.0
         self._model_hears_user = False
-        self._voice_at = 0.0
+        self._voice_at = self._user_voice_at = 0.0
+        self._asked_db = None
         self._model_replied = False
         self._heard_words_at = 0.0
         self._command_turn = self._conversational = False
@@ -1237,7 +1244,8 @@ class T2DeviceSession:
                     limit = self.cfg.duplex.linger_s
                     since = max(self._play_end, self._heard_words_at)
                     speaking = False
-                    if self._voice_at > self._play_end and now - since < FOLLOW_UP_MAX_S:
+                    is_user = now - self._user_voice_at < FOLLOW_UP_PAUSE_S
+                    if self._voice_at > self._play_end and now - since < (USER_TALK_MAX_S if is_user else FOLLOW_UP_MAX_S):
                         quiet_since = max(quiet_since, self._voice_at)
                         speaking = self._model_hears_user
                         limit = max(limit, FOLLOW_UP_PAUSE_S)
@@ -1302,6 +1310,7 @@ class T2DeviceSession:
             starting = now >= self._play_end
             if starting:
                 self._play_started = now
+                self._asked_db = self._user_db
                 if self._over_listener is not None:
                     self._over_listener.reset()
             self._play_end = max(self._play_end, now) + len(pcm) / 2 / 16000
@@ -2254,6 +2263,8 @@ class T2DeviceSession:
             self._speech_at = now
             if self._user_speaking:
                 self._voice_at = now            # loud, and T2 or the model says it's a voice
+                if self._asked_db is None or db > self._asked_db - USER_TALK_DB:
+                    self._user_voice_at = now
                 self._user_db = db if self._user_db is None else self._user_db + 0.1 * (db - self._user_db)
         if self._model_replied:
             return                              # after a reply the watchdog goes by _voice_at
