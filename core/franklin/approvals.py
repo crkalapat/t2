@@ -204,7 +204,8 @@ class Decider:
             self.describe([request])
         return f"Nothing was decided. Tell the user this first, then ask {how}: {request.described()}"
 
-    def decide(self, request: Request, wanted: str, high_risk_ok: bool) -> tuple[str | None, str]:
+    def decide(self, request: Request, wanted: str, high_risk_ok: bool,
+               meaning=decision_in) -> tuple[str | None, str]:
         """(decision, "") when the user has decided, else (None, what the model should do)."""
         if request.kind != "approval":
             return None, f"That isn't an approval. {request.described()}"
@@ -212,7 +213,7 @@ class Decider:
         if at is None:
             return None, self._ask(request, "\"approve or deny?\"")
         said = self.words_since(at)
-        decision = decision_in(said.text) if said is not None and said.clean else None
+        decision = meaning(said.text) if said is not None and said.clean else None
         if decision is None or decision != wanted:
             self._last = (request.id,)
             return None, (f"Nothing was decided: the user hasn't clearly said to {wanted} it. Ask them to say \"approve\" or "

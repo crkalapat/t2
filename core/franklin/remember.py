@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from .approvals import Decider, Request, plain
+from .approvals import Decider, Request, decision_in, plain, speakable
 
 ASKED_TO_SAVE = re.compile(r"\b(remember|memorize|save|note|write (that|this|it) down|don't forget|dont forget|keep in mind|"
                            r"(add|put) .+ (to|in|on) (my|your|the) (memory|goals?|preferences|projects|people|list)|for future reference|"
@@ -44,6 +44,18 @@ def may_save(decider: Decider, line: str) -> bool:
 
 def may_forget(decider: Decider) -> bool:
     return bool(ASKED_TO_FORGET.search(plain(said_lately(decider, 2))))
+
+
+def keep_or_not(words: str) -> str | None:
+    """"approve" or "deny" for something another AI wants to add to the memory."""
+    words = re.sub(r"\b(don't|dont|do not) (keep|save|add|remember)\b|\b(dismiss|skip|toss|drop|discard|leave) ?(it|that|this)?( out)?\b", "deny", plain(words))
+    return decision_in(re.sub(r"\b(keep|save|add|remember)( it| that| this)?\b", "approve", words))
+
+
+def suggestion_request(item: dict) -> Request:
+    instead = f", instead of \"{speakable(item['replaces'])}\"" if item.get("replaces") else ""
+    return Request(id=str(item["id"]), kind="approval", key="memory", agent=str(item.get("agent") or "An agent"),
+                   what=f"\"{speakable(item['text'])}\"{instead}", risk="low")
 
 
 CHECK_IN_ID = "check-in"

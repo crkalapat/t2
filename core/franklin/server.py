@@ -29,7 +29,7 @@ from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_p
 from .skills import LocalSkills, SkillResult
 from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
 from .junto import JuntoClient, JuntoError, CODING_KINDS
-from .remember import goal_changes, goal_request, may_forget, may_save
+from .remember import goal_changes, goal_request, keep_or_not, may_forget, may_save, suggestion_request
 from .wake_confirm import WakeConfirmer
 
 log = logging.getLogger("franklin.server")
@@ -245,6 +245,7 @@ class T2DeviceSession:
         self._talk_over_buf = bytearray()
         self._needing_shown: set[str] = set()
         self._turn = None                       # follows the user's turn, when the model lets Core end it
+        self._memory_asked: Request | None = None   # the suggested memory the user was just read
         self._goal_change: tuple | None = None  # a check-in's change to the user's goals, not saved yet
         self.decider = Decider()                # what the user has said about their agents' requests
         self._turn_began = 0.0                  # when the user started what they're saying
@@ -697,6 +698,30 @@ class T2DeviceSession:
         self.decider.settled(request)
         return "Saved to their goals."
 
+    async def _review_memories(self, _args: dict) -> str:
+        waiting = [suggestion_request(item) for item in await self.junto.memory_suggestions()]
+        if not waiting:
+            return "Nothing new: the user's AIs haven't suggested any memories."
+        self._memory_asked = waiting[0]
+        self.decider.describe([waiting[0]])
+        return (f"{len(waiting)} waiting. The next is from {waiting[0].agent}: {waiting[0].what}. "
+                "Read the user this one and ask if they want to keep it.")
+
+    async def _decide_memory(self, args: dict) -> str:
+        request = self._memory_asked
+        if request is None:
+            return await self._review_memories({})
+        await self._users_words(lambda: not self.decider.waiting_for_words([request]))
+        decision, _ = self.decider.decide(request, "approve" if args.get("keep") is True else "deny", True, keep_or_not)
+        if decision is None:
+            return f"Nothing was decided. Ask the user plainly whether to keep {request.what}."
+        await self.junto.decide_suggestion(request.id, decision == "approve")
+        self._memory_asked = None
+        self.decider.settled(request)
+        done = "Kept, for all their AIs." if decision == "approve" else "Skipped."
+        more = await self._review_memories({})
+        return f"{done} {more if self._memory_asked else 'That was the last one.'}"
+
     async def _show_agent(self, key: str) -> None:
         """Bring one agent's lights up to date: its own side, or the whole ring if it has none."""
         slot = self._strip_slot(key)
@@ -998,7 +1023,7 @@ class T2DeviceSession:
             memory=JuntoClient.memory if self.junto.enabled else "",
         )
         self.decider = Decider()
-        self._goal_change = None
+        self._goal_change = self._memory_asked = None
         self._turn_began, self._turn_clean = 0.0, True
         provider: DuplexProvider | None = None
         try:
@@ -2209,6 +2234,8 @@ REQUEST_TOOLS = {
     "recall": T2DeviceSession._recall,
     "propose_goals": T2DeviceSession._propose_goals,
     "save_goals": T2DeviceSession._save_goals,
+    "review_memories": T2DeviceSession._review_memories,
+    "decide_memory": T2DeviceSession._decide_memory,
 }
 
 

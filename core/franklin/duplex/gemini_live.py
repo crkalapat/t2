@@ -60,6 +60,9 @@ def _request_tools() -> list[dict]:
          "parameters": {"type": "OBJECT", "properties": {
              "add": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "New goals, in their words"},
              "remove": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Goals to take out, as written"}}}},
+        tool("review_memories", "What the user's other AIs would like to add to that memory, one at a time. For \"any new memories?\"."),
+        {"name": "decide_memory", "description": "The user just said to keep or skip the memory you read them.",
+         "parameters": {"type": "OBJECT", "properties": {"keep": {"type": "BOOLEAN"}}, "required": ["keep"]}},
         tool("save_goals", "The user just said yes to the change propose_goals described."),
     ]
 

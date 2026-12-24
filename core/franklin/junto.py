@@ -272,6 +272,13 @@ class JuntoClient:
         await self._memory("POST", "/lines/remove", json={"file": file, "text": text, "via": "voice"})
         await self.refresh_memory()
 
+    async def memory_suggestions(self) -> list[dict]:
+        return list((await self._memory("GET", "")).get("suggestions") or [])
+
+    async def decide_suggestion(self, id_: str, keep: bool) -> None:
+        await self._memory("POST", f"/suggestions/{id_}", json={"accept": keep})
+        await self.refresh_memory()
+
     async def goals(self) -> list[str]:
         files = (await self._memory("GET", "")).get("files") or []
         return [line["text"] for f in files if f.get("name") == "goals.md" for line in f.get("lines") or []]
