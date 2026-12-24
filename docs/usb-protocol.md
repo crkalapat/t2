@@ -223,7 +223,9 @@ turns it into the `task`, `strip_state` and `sound` messages above.
 - A message for the user: `{"type":"notify","status":"done|failed","source":"Codex","message":"...","task":"...","queue":true}`.
   With `queue` true, Core keeps it until T2 connects.
 - An automatic status, lights only:
-  `{"type":"agent_status","status":"started|done|failed|idle","source":"Codex","task":"hook:<session>","where":"t2","at":<ms>}`.
+  `{"type":"agent_status","status":"started|done|failed|idle","source":"Codex","task":"hook:<session>","where":"t2","detail":"..","at":<ms>}`.
+  `detail` is the request when it starts and the outcome when it ends, for "status report". The hooks fill it in from the
+  user's prompt and the agent's final message, without code, tables or anything that looks like a password or key.
   `task` tells an agent's sessions apart, `where` is the project folder's name, and `at` is the
   sender's clock, so a late `started` can't undo a `done`.
 
