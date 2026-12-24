@@ -48,6 +48,7 @@ typedef enum {
     EV_AUDIO_WAKE = 0,
     EV_AUDIO_BARGE_IN,
     EV_AUDIO_REPLY_ENDED,
+    EV_AUDIO_NEAR_MISS,
     EV_AUDIO_VAD_START,
     EV_AUDIO_VAD_END,
     EV_BTN_ACTION_TAP,
@@ -91,6 +92,7 @@ static void on_audio_event(t2_audio_event_t evt, void *ctx)
         case T2_AUDIO_EVT_WAKE:      post_ev(EV_AUDIO_WAKE, false, NULL); break;
         case T2_AUDIO_EVT_WAKE_QUIET: post_ev(EV_AUDIO_WAKE, true, NULL); break;
         case T2_AUDIO_EVT_BARGE_IN:  post_ev(EV_AUDIO_BARGE_IN, false, NULL); break;
+        case T2_AUDIO_EVT_NEAR_MISS: post_ev(EV_AUDIO_NEAR_MISS, false, NULL); break;
         case T2_AUDIO_EVT_REPLY_ENDED: post_ev(EV_AUDIO_REPLY_ENDED, false, NULL); break;
         case T2_AUDIO_EVT_VAD_START: post_ev(EV_AUDIO_VAD_START, false, NULL); break;
         case T2_AUDIO_EVT_VAD_END:   post_ev(EV_AUDIO_VAD_END, false, NULL); break;
@@ -773,6 +775,10 @@ static void conductor_task(void *arg)
                 /* Only replay preroll if the uplink was off; in a live session those 300 ms were
                  * already streamed and replaying them makes the model hear the words twice. */
                 t2_audio_set_streaming(true, !t2_audio_is_streaming(), 300);
+                break;
+
+            case EV_AUDIO_NEAR_MISS:
+                t2_link_send_timing("near_miss", "name", t2_audio_near_miss_pct());
                 break;
 
             case EV_AUDIO_REPLY_ENDED: {

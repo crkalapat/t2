@@ -68,6 +68,7 @@ COMMAND_SILENT_S = 4.0       # if the model never answers the command, close thi
 # Uplink chunks this loud (and this far over the noise floor) count as the user talking
 MIC_SPEECH_MIN_DB = -60.0
 MIC_SPEECH_OVER_FLOOR_DB = 10.0
+MIC_VOICE_MIN_DB = -70.0     # what the speech detector calls a voice counts down to here
 TALK_OVER_KEEP_S = 0.7       # real mic audio kept while T2 talks, for the words that interrupted it
 TALK_OVER_BUF_S = 3.0        # ...and how much is held in case Core takes longer to notice
 # Core listens for people while T2 talks. When it may have heard one, it has T2 turn down 18 dB for a
@@ -244,6 +245,8 @@ class T2DeviceSession:
         self._play_end = 0.0                    # when T2 will finish playing the audio sent so far
         self._asked_db: float | None = None     # how loud the user was when they asked
         self._user_voice_at = 0.0               # when a voice that loud was last heard
+        self._mic_db = -96.0                    # the latest moment of T2's mic, and the loudest since its reply
+        self._loudest_db = -96.0
         self._user_speaking = False             # T2's voice activity: never hang up mid-sentence
         self._heard_words_at = 0.0              # last time the model transcribed the user's words
         self._vad_at = 0.0
@@ -1266,6 +1269,8 @@ class T2DeviceSession:
                 if (not self._active_jobs and not speaking
                         and (now - started) >= FIRST_ASK_S
                         and (now - quiet_since) >= limit):
+                    log.info("Nothing more for %.1f s: loudest %.0f dB, room %.0f dB",
+                             now - quiet_since, self._loudest_db, self._mic_floor_db)
                     await self._close_duplex("idle_linger", enter_standby=True)
                     return
         except asyncio.CancelledError:
@@ -1312,6 +1317,7 @@ class T2DeviceSession:
             starting = now >= self._play_end
             if starting:
                 self._play_started = now
+                self._loudest_db = -96.0
                 self._asked_db = self._user_db
                 if self._over_listener is not None:
                     self._over_listener.reset()
@@ -2256,7 +2262,8 @@ class T2DeviceSession:
         now = time.monotonic()
         if now < self._play_end + ECHO_TAIL_S:
             return                              # T2 is talking: that's its own echo
-        db = pcm16_dbfs(pcm16)
+        db = self._mic_db = pcm16_dbfs(pcm16)
+        self._loudest_db = max(self._loudest_db, db)
         floor = self._mic_floor_db
         # The floor follows quiet chunks down at once and drifts up slowly through sustained sound
         self._mic_floor_db = db if db < floor else floor + 0.002 * (db - floor)
@@ -2280,6 +2287,8 @@ class T2DeviceSession:
         if what in ("wake_to_light", "interrupt_to_silence"):
             log.info("TIMING %s=%d ms (%s, volume %d%%)", what, int(msg.get("ms", 0)),
                      str(msg.get("how", "?"))[:20], self.volume_pct)
+        elif what == "near_miss":
+            log.info("T2 nearly heard its name (%d%% sure)", int(msg.get("ms", 0)))
         elif what == "talk_over":
             self._room_db = float(msg.get("room_db") or -96.0)
             log.info("Talk-over check: leak %.0f dB below the speaker, volume %d%%, dips %d, stops %d, "
@@ -2348,6 +2357,11 @@ class T2DeviceSession:
         if turn is None:
             return
         what = turn.hear(pcm16)
+        if turn.talking and self._mic_db > MIC_VOICE_MIN_DB:
+            # A quiet voice barely stands out from the room, so going by loudness alone it got hung up on
+            self._voice_at = time.monotonic()
+            if self._asked_db is None or self._mic_db > self._asked_db - USER_TALK_DB:
+                self._user_voice_at = self._voice_at
         sure = what == "look" and await asyncio.get_running_loop().run_in_executor(None, turn.look)
         if (sure or what == "over") and provider is self._provider:
             log.info("The user is done: %.1f s of quiet, sounded %.0f%% finished", turn.quiet_s, turn.score * 100)

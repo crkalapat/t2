@@ -131,6 +131,8 @@ while muted. `hello` also carries `night`.
 `talk_over`, with `leak_db` (its own voice in the mic, next to the speaker signal) and the number of `dips` and
 `stops` since it started. `ref_db` (T2 at its loudest), `room_db` (the room's noise before the reply), `loud_ms`, `voice_ms`, `over_ms` and
 `dip_talk_ms` say how far talking got through each check during that reply, to explain a missed interruption.
+`near_miss` is a sound that came close to "Franklin" while T2 was idle and didn't wake it, with how sure T2 was in
+percent as `ms`: Core only logs it, to explain a missed wake.
 
 `strips` assigns agents to sides of the ring (`slots`: `{slot, r, g, b}` for slot 0=top,
 1=right, 2=bottom, 3=left; missing sides clear). `strip_state` sets one side's state

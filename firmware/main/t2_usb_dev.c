@@ -158,9 +158,26 @@ void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *coding)
     }
 }
 
+/* When the computer sleeps, TinyUSB can miss it waking up again, or skip getting the port ready for more
+ * data because the bus was asleep just then. Nothing retried either, so the port stayed dead both ways
+ * until T2 restarted (a closed laptop lid, 2026-12-24). The console and USB Link read all the time: */
+static void cdc_heal(void)
+{
+    static bool watching = false;
+    /* The bus only ticks while the computer is awake: the first tick ends "suspended" */
+    const bool asleep = tud_suspended();
+    if (asleep != watching) {
+        tud_sof_cb_enable(asleep);
+        watching = asleep;
+    }
+    uint8_t none;
+    tud_cdc_read(&none, 0);             /* asks for more data, unless that's already under way */
+}
+
 static int cdc_read(uint8_t *buf, size_t len, uint32_t timeout_ms)
 {
     const int64_t deadline_us = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    cdc_heal();
     while (true) {
         uint32_t avail = tud_cdc_available();
         if (avail > 0) {

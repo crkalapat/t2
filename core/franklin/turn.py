@@ -88,6 +88,7 @@ class TurnWatcher:
     SURE = 0.9                  # both looks have to say so
     UNFINISHED = 0.3
     MIN_SPEECH_S = 0.25
+    TALKING_S = 0.12
 
     def __init__(self, speech_prob, turn_end: TurnEnd, pause_s: float):
         """speech_prob(chunk, state) -> (probability, state) for 1024 bytes of audio; state None starts over."""
@@ -134,6 +135,11 @@ class TurnWatcher:
         """Judge how it sounds so far (tens of ms: not for the event loop). True when surely done."""
         self._scores.append(self._end.finished(bytes(self._said)))
         return len(self._scores) >= 2 and min(self._scores) >= self.SURE
+
+    @property
+    def talking(self) -> bool:
+        """Someone is saying something right now (more than a click)."""
+        return self.quiet_s == 0.0 and self._speech_s >= self.TALKING_S
 
     @property
     def score(self) -> float:

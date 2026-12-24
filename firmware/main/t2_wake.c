@@ -13,6 +13,7 @@
 
 #include "t2_wake.h"
 #include "t2_board.h"
+#include "t2_neural_wake.h"
 
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -34,7 +35,9 @@ static const char *TAG = "t2_wake";
 #define PRE_SPEECH_SAMPLES      (T2_AUDIO_SAMPLE_RATE * 320 / 1000)
 #define SPEECH_TRAIL_HOLD_US    650000LL    /* Keep MultiNet open 650 ms after VAD drops */
 #define MN_MIN_PROB             0.25f       /* MultiNet hits below this are ignored */
+#define MN_MIN_PROB_EAGER       0.12f       /* ...and these while eager */
 
+static volatile bool s_eager = false;
 static const esp_mn_iface_t *s_mn = NULL;
 static model_iface_data_t *s_mn_data = NULL;
 static int s_mn_chunksize = 480;
@@ -127,7 +130,7 @@ static bool mn_feed_raw(const int16_t *pcm, size_t samples)
                 s_pre_filled = 0;
                 /* In live tests every MultiNet hit under 0.25 was ordinary talk (Core threw them
                  * out, but T2 had already chimed); "Franklin" scored 0.30 and up. */
-                if (prob < MN_MIN_PROB) {
+                if (prob < (s_eager ? MN_MIN_PROB_EAGER : MN_MIN_PROB)) {
                     ESP_LOGI(TAG, "MultiNet near-miss ignored: cmd=%d prob=%.2f",
                              res ? res->command_id[0] : -1, prob);
                     continue;
@@ -333,6 +336,13 @@ void t2_wake_reset(void)
     /* Each detector resets itself on its own task before its next chunk */
     s_mn_reset_req = true;
     s_neural_reset_req = true;
+}
+
+void t2_wake_set_eager(bool eager)
+{
+    if (eager == s_eager) return;
+    s_eager = eager;
+    t2_neural_wake_set_eager(eager);
 }
 
 int t2_wake_chunk_samples(void)

@@ -46,6 +46,10 @@ esp_err_t t2_wake_register_custom_backend(const t2_wake_backend_t *backend);
 t2_wake_result_t t2_wake_feed(const int16_t *pcm16, size_t samples, bool vad_speech, bool is_speaking);
 
 void t2_wake_reset(void);
+
+/** Ask Core about less certain sounds too. For the moments after a conversation, when "Franklin" is
+ *  likely: said in a hurry, or because T2 stopped listening too soon. */
+void t2_wake_set_eager(bool eager);
 int t2_wake_chunk_samples(void);
 
 #ifdef __cplusplus

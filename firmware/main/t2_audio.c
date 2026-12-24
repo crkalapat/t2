@@ -74,6 +74,8 @@ static SemaphoreHandle_t s_preroll_lock = NULL;
 static volatile bool s_streaming = false;
 static volatile bool s_recording = false;
 static volatile bool s_barge_in_voice = true;
+#define EAGER_US    (20 * 1000000LL)        /* Listen harder for "Franklin" this long after a conversation */
+static volatile int s_near_miss_pct = 0;
 static volatile bool s_flush_requested = false;
 static volatile int s_flush_ms = 1200;
 
@@ -374,6 +376,16 @@ static void audio_fetch_task(void *arg)
             /* WakeNet only runs so the 2-mic BSS can pick its output channel. Its word is "Hi ESP",
              * not "Franklin", so it must never start a turn. */
             ESP_LOGD(TAG, "WakeNet channel select (ignored as wake)");
+        }
+        {
+            static int64_t live_us = -EAGER_US;
+            if (st.live_active) live_us = now_us;
+            t2_wake_set_eager(!st.live_active && now_us - live_us < EAGER_US);
+            const float near = t2_neural_wake_take_near_miss();
+            if (near > 0.0f && !recording && !st.muted && !st.live_active && !voice_playing && s_evt_cb) {
+                s_near_miss_pct = (int)(near * 100.0f);
+                s_evt_cb(T2_AUDIO_EVT_NEAR_MISS, s_cb_ctx);
+            }
         }
         if (!recording && !st.muted && (now_us - last_wake_us > 800000)) {
             t2_wake_result_t wr = t2_wake_feed(pcm, samples, res->vad_state == VAD_SPEECH, voice_playing);
@@ -1019,4 +1031,9 @@ void t2_audio_host_get_stats(uint32_t *dry, uint32_t *trims)
 {
     if (dry) *dry = s_host_dry;
     if (trims) *trims = s_host_trims;
+}
+
+int t2_audio_near_miss_pct(void)
+{
+    return s_near_miss_pct;
 }

@@ -23,6 +23,7 @@ typedef enum {
     T2_AUDIO_EVT_VAD_START,         /* Clean near-end speech started */
     T2_AUDIO_EVT_VAD_END,           /* Clean near-end speech ended (silence) */
     T2_AUDIO_EVT_REPLY_ENDED,       /* T2 finished (or was stopped) talking: see t2_audio_get_talkover() */
+    T2_AUDIO_EVT_NEAR_MISS,         /* Something came close to "Franklin": t2_audio_near_miss_pct() */
     T2_AUDIO_EVT_WAKE_QUIET,        /* Stage-1 wake from the less certain detector: no lights or
                                      * chime until Core confirms it ("wake_accept") */
 } t2_audio_event_t;
@@ -84,6 +85,8 @@ void t2_audio_get_talkover(float *leak_db, uint32_t *dips, uint32_t *stops, int 
 t2_talk_heard_t t2_audio_get_talk_heard(void);
 /* Playback gaps since boot: times voice ran dry mid-reply, their total and longest length */
 void t2_audio_get_gap_stats(uint32_t *count, uint32_t *total_ms, uint32_t *max_ms);
+
+int t2_audio_near_miss_pct(void);
 
 #ifdef __cplusplus
 }

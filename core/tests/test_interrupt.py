@@ -480,3 +480,39 @@ async def test_core_waits_for_t2_to_learn_its_echo_after_a_restart(monkeypatch):
     await hear(session, LOUD, 6)
     assert ducks(session) == []
     await dispose(session)
+
+
+class QuietTalker:
+    """A turn watcher that hears a voice in everything."""
+    talking, quiet_s, score = True, 0.0, 0.0
+
+    def hear(self, pcm16):
+        return ""
+
+    def reset(self):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sample,open_", [(b"\x28\x00\xd8\xff", True), (b"\x05\x00\xfb\xff", False)])
+async def test_a_quiet_follow_up_isnt_hung_up_on(monkeypatch, sample, open_):
+    """-58 dBFS in a -65 dBFS room (2026-12-24): too close to the room's noise to count by loudness alone."""
+    provider, session = await after_a_reply(monkeypatch)
+    session._mic_floor_db, session._turn = -65.0, QuietTalker()
+    for _ in range(30):
+        await session.handle_audio(sample * 256)
+        await asyncio.sleep(0.05)
+    assert (session._provider is not None) == open_
+    if open_:
+        session._turn.talking = False
+        assert not await stays_open(session, 3.0)                      # and closes once they stop
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_a_near_miss_is_logged(caplog):
+    session = make_session()
+    with caplog.at_level("INFO", logger="franklin.server"):
+        await session.handle_json({"type": "timing", "what": "near_miss", "how": "name", "ms": 41})
+    assert "nearly heard its name (41% sure)" in caplog.text
+    await dispose(session)

@@ -79,7 +79,7 @@ class GeminiLiveCfg:
 @dataclass
 class DuplexCfg:
     provider: str = "openai_live"
-    linger_s: float = 3.0
+    linger_s: float = 6.0
     standby_s: float = 0.0
     max_session_s: float = 600.0
     context_minutes: float = 10.0
@@ -207,7 +207,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
         voice_mode=os.environ.get("VOICE_MODE", vc.get("mode", "duplex")).strip(),
         duplex=DuplexCfg(
             provider=os.environ.get("DUPLEX_PROVIDER", dp.get("provider", "openai_live")).strip(),
-            linger_s=float(dp.get("linger_s", 3.0)),
+            linger_s=float(dp.get("linger_s", 6.0)),
             standby_s=float(dp.get("standby_s", 0.0)),
             max_session_s=float(dp.get("max_session_s", 600.0)),
             context_minutes=float(dp.get("context_minutes", 10.0)),

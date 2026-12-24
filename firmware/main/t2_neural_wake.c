@@ -54,6 +54,9 @@ static const char *TAG = "t2_mww";
 #define EVAL_STRIDE     2       /* Run the network every 20 ms (2 mel frames) */
 #define MAYBE_HOLD      3       /* Runs in a row over the lower "maybe" threshold */
 #define MAYBE_WAIT_RUNS 8       /* Give a maybe this long (160 ms) to become a sure one */
+#define EAGER_MAYBE     0.5f    /* A maybe this much less sure will do while eager */
+#define NEAR_MISS       0.30f   /* Came close: worth telling Core, to explain a missed "Franklin" */
+#define NEAR_MISS_RUNS  25      /* ...once it's been quiet about it for 0.5 s */
 #define REFRACTORY_RUNS 50      /* After a wake, ignore the next 1 s: one "Franklin" is one wake */
 
 typedef struct __attribute__((packed)) {
@@ -106,12 +109,16 @@ typedef struct {
     uint32_t maybe_wait;
     uint32_t cooldown;
     float last_score;
+    float near_peak;        /* Best score of a sound that hasn't woken T2 (yet) */
+    uint32_t near_quiet;
 
     float *buf_a;           /* [N_FRAMES * ch] */
     float *buf_b;           /* [N_FRAMES * ch] */
 } mww_ctx_t;
 
 static mww_ctx_t *s_mww = NULL;
+static volatile bool s_eager = false;
+static volatile float s_near_miss = 0.0f;
 
 /* ---- Minimal in-place Radix-2 Cooley-Tukey FFT (512 pts) ---- */
 static void fft512(float *re, float *im)
@@ -377,7 +384,8 @@ static int mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
                 if (m->cooldown > 0) {
                     m->maybe_runs = m->maybe_wait = 0;
                 } else if (m->maybe_threshold > 0.0f) {
-                    m->maybe_runs = score >= m->maybe_threshold ? m->maybe_runs + 1 : 0;
+                    const float maybe = s_eager ? m->maybe_threshold * EAGER_MAYBE : m->maybe_threshold;
+                    m->maybe_runs = score >= maybe ? m->maybe_runs + 1 : 0;
                     if (m->maybe_wait > 0) {
                         if (--m->maybe_wait == 0) {
                             m->maybe_runs = 0;
@@ -388,6 +396,15 @@ static int mww_feed_cb(void *ctx, const int16_t *pcm16, size_t samples)
                     } else if (m->maybe_runs >= MAYBE_HOLD) {
                         m->maybe_wait = MAYBE_WAIT_RUNS;
                     }
+                }
+                if (hit || m->cooldown > 0) {
+                    m->near_peak = 0.0f;
+                } else if (score >= NEAR_MISS) {
+                    if (score > m->near_peak) m->near_peak = score;
+                    m->near_quiet = 0;
+                } else if (m->near_peak > 0.0f && ++m->near_quiet >= NEAR_MISS_RUNS) {
+                    s_near_miss = m->near_peak;
+                    m->near_peak = 0.0f;
                 }
             }
         }
@@ -498,3 +515,11 @@ esp_err_t t2_neural_wake_try_init(void)
 
 float t2_neural_wake_last_score(void) { return s_mww ? s_mww->last_score : 0.0f; }
 bool  t2_neural_wake_is_loaded(void)  { return s_mww != NULL; }
+void  t2_neural_wake_set_eager(bool eager) { s_eager = eager; }
+
+float t2_neural_wake_take_near_miss(void)
+{
+    float near = s_near_miss;
+    if (near > 0.0f) s_near_miss = 0.0f;
+    return near;
+}

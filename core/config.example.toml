@@ -23,7 +23,7 @@ mode = "duplex"
 #   "openai_live" -> OpenAI GPT-Live (gpt-live-1.1)
 #   "gemini_live" -> Google Gemini Live (BidiGenerateContent)
 provider = "openai_live"
-linger_s = 3.0                       # close the duplex session this many seconds after T2 stops talking
+linger_s = 6.0                       # close the duplex session this many seconds after T2 stops talking
 standby_s = 0.0                      # follow-up window without the wake word (0 = say "Franklin" again)
 max_session_s = 600.0
 mic_gain_db = 18.0                   # boost T2's quiet mic for the live model (soft-limited)
