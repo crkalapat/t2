@@ -326,9 +326,10 @@ static void audio_fetch_task(void *arg)
             } else if (wake_hit && (wr != T2_WAKE_NEURAL || voice_playing)) {
                 /* MultiNet and a "maybe" also fire on "frankly", "Frank": stay dark and silent until
                  * Core's Stage-2 agrees. While T2 talks even a sure one is checked first, because its
-                 * own voice can sound like the name: turn down now, stop once Core agrees. */
+                 * own voice can sound like the name: turn down now, stop once Core agrees. Not for a
+                 * "maybe", which is usually T2 itself: a dip for each made it sound choppy. */
                 last_wake_us = now_us;
-                if (voice_playing) {
+                if (voice_playing && wr == T2_WAKE_NEURAL) {
                     s_wake_dip = true;
                     apply_dip();
                 }

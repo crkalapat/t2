@@ -18,6 +18,10 @@
 #define STALE_FALL_DB_S 8.0f
 #define SUSPECT_MS      130     /* This much of it: turn down and listen */
 #define SUSPECT_MAX_MS  260
+/* Above about 65% volume the speaker distorts and what leaks is as loud as a person, and jumps around: only
+ * someone clearly louder is worth turning down for. */
+#define LOUD_ECHO_DB    -46.0f
+#define LOUD_OVER_DB    6.0f
 #define ECHO_DROP_DB    10.0f   /* Turning down 18 dB takes echo down this much at least; a person stays as loud */
 #define ROOM_START_DB   -75.0f
 #define ROOM_MARGIN_DB  5.0f    /* In a noisy room, only someone louder than its noise stops T2 */
@@ -25,8 +29,10 @@
 #define ONSET_MS        700     /* A reply's first sound gets past the canceller; nobody interrupts it this early */
 #define VOLUME_UP_DB    6.0f    /* The volume went up: the speaker leaks differently now, so learn it again */
 #define SETTLE_MS       70      /* The turned-down echo is still arriving */
+#define LOUD_SETTLE_MS  190     /* ...for longer from high volume: T2 cut itself off on the tail of its own word */
 #define CONFIRM_MS      130     /* Talking heard while turned down: it's a person */
 #define GIVE_UP_MS      650
+#define NOBODY_MS       320     /* Not a sound since turning down: it was echo. A shorter hole in what T2 is saying */
 #define REST_MS         1200    /* Doubles with every false alarm: dipping again and again sounds choppy */
 #define MAX_REST_SHIFT  4
 #define FALSE_ALARM_DB  3.0f
@@ -96,10 +102,12 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
 
     const bool was_learned = t->learned;
     float expected = ref + t->leak_db;
+    /* (In a noisy room the noise gets learned as leak too: that isn't T2 being loud) */
+    const bool loud_echo = t->loud_db + t->leak_db > LOUD_ECHO_DB && t->loud_db + t->leak_db > t->room_db + 10.0f;
     if (t->play_ms < ONSET_MS) t->play_ms += frame_ms;
     bool over = was_learned && t->play_ms >= ONSET_MS && vad_speech && mic_db > (t->dipped ? MIN_DIPPED_DB : MIN_TALK_DB)
                 && mic_db > t->room_db + ROOM_MARGIN_DB && (!t->dipped || mic_db > t->suspect_db - ECHO_DROP_DB)
-                && mic_db > expected + OVER_LEAK_DB;
+                && mic_db > expected + (loud_echo ? LOUD_OVER_DB : OVER_LEAK_DB);
 
     if (ref_db > t->heard.ref_db) t->heard.ref_db = ref_db;
     if (mic_db > MIN_TALK_DB) {
@@ -110,17 +118,18 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
 
     if (t->dipped) {
         t->dip_ms += frame_ms;
-        if (t->dip_ms > SETTLE_MS && over) t->talk_ms += frame_ms;
+        const int settle_ms = t->dip_loud ? LOUD_SETTLE_MS : SETTLE_MS;
+        if (t->dip_ms > settle_ms && over) t->talk_ms += frame_ms;
         if (t->talk_ms >= CONFIRM_MS && can_stop) {
             t->stops++;
             t->false_alarms = t->rest_ms = 0;
             t2_talkover_reset(t);
             return T2_TALK_STOP;
         }
-        if (t->dip_ms >= GIVE_UP_MS) {
+        if (t->dip_ms >= GIVE_UP_MS || (t->dip_loud && t->dip_ms >= NOBODY_MS && t->talk_ms == 0)) {
             /* Someone is talking but may not stop T2: stay down while they do */
             if (!can_stop && t->talk_ms >= CONFIRM_MS) {
-                t->dip_ms = SETTLE_MS;
+                t->dip_ms = settle_ms;
                 t->talk_ms = 0;
                 return T2_TALK_NONE;
             }
@@ -146,6 +155,7 @@ t2_talk_action_t t2_talkover_step(t2_talkover_t *t, float mic_db, float ref_db, 
         if (t->over_ms > SUSPECT_MAX_MS) t->over_ms = SUSPECT_MAX_MS;
         if (t->over_ms >= SUSPECT_MS && t->rest_ms <= 0) {
             t->dipped = true;
+            t->dip_loud = loud_echo;
             t->dip_ms = t->talk_ms = 0;
             t->dips++;
             return T2_TALK_DIP;

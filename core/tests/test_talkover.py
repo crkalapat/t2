@@ -159,3 +159,20 @@ def test_a_quiet_room_lets_a_voice_from_a_few_feet_in(lib):
         assert t2.play(8) is None
         heard += t2.play(1.8, voice=-54) is not None
     assert heard >= 36, heard
+
+
+
+def test_a_dip_for_nobody_is_short(lib):
+    """T2's own echo, once it has been turned down, is silence: carry on, instead of leaving a hole in what it says."""
+    t = C.create_string_buffer(256)
+    lib.t2_talkover_init(t)
+    ms, down = 0, None
+    for i in range(400):
+        ms += FRAME_MS
+        loud = 60 <= i and down is None                  # the echo jumps, until T2 turns itself down
+        a = lib.t2_talkover_step(t, -22 if loud else (-62 if down else -40), -30 if down is None else -48, True, FRAME_MS, True, ms)
+        if a == DIP:
+            down = ms
+        elif a == RESUME:
+            break
+    assert down is not None and ms - down <= 360

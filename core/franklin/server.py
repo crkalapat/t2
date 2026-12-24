@@ -13,6 +13,7 @@ import json
 import re
 import logging
 import time
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable
 
@@ -21,7 +22,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from .agent import AgentClient
-from .approvals import Decider, Request
+from .approvals import APPROVE, ASKING, DENY, DOUBT, Decider, Request
 from .board import AgentBoard, Change, Finished, HeldUpdates, Report
 from .classic import ClassicSpeech
 from .clock import find_place, find_timezone, local_now, next_morning, posix_tz
@@ -106,6 +107,33 @@ def plain_failure(e: Exception) -> str:
     if "empty response" in text:
         return "your agent answered with nothing. Asking again usually works."
     return "your agent hit an error and didn't finish. Try again, and check its app if it keeps happening."
+
+
+# What a coding agent can't easily take back, however it's phrased
+DESTRUCTIVE = re.compile(
+    r"\b(delet\w*|remov\w*|eras\w*|wip(e|es|ing)|drop(ping)?|destroy\w*|discard\w*|overwrit\w*|uninstall\w*|purg\w*|trash\w*|"
+    r"get rid of|throw (out|away)|clear(ing)? (out|all)|empty|reset\w*|revert\w*|roll(ing)? back|cancel\w*|"
+    r"force[ -]push\w*|publish\w*|deploy\w*|merg(e|es|ing)|rm)\b", re.IGNORECASE)
+CODER_WORDS = ("coding agent", "coder", "code agent", "my team", "the team", "agents")
+
+
+def mentions_agent(said: str, names: set[str]) -> bool:
+    """Whether the user said an agent's name. Transcripts misspell them: "cloud code", "effects" for fx."""
+    words = re.sub(r"[^a-z0-9 ]", " ", said.lower()).split()
+    text = " ".join(words)
+    if any(phrase in text for phrase in CODER_WORDS):
+        return True
+    for name in names:
+        want = re.sub(r"[^a-z0-9]", "", name.lower())
+        if not want:
+            continue
+        sounds = {want} | ({"effects", "fex", "ffx"} if want == "fx" else set())
+        for size in (1, 2, 3):
+            for i in range(len(words) - size + 1):
+                heard = "".join(words[i:i + size])
+                if heard in sounds or (len(want) > 3 and SequenceMatcher(None, heard, want).ratio() >= 0.8):
+                    return True
+    return False
 
 
 class ConversationMemory:
@@ -200,6 +228,7 @@ class T2DeviceSession:
         self._model_hears_user = False          # the model says someone is talking right now
         self._voice_at = 0.0                    # when someone was last heard talking to T2
         self._model_replied = False             # has the model said anything yet this session?
+        self._handoff_asked: tuple[str, str, str] | None = None    # agent, request, the user's words then
         self._lights_asked = False              # this conversation was about T2's light
         self._lights_return = False             # T2 can turn its lights back on if they were off
         self._command_turn = False              # only one-shot commands so far: close right after
@@ -1422,6 +1451,11 @@ class T2DeviceSession:
                     return
                 coder = self.junto.team_coder()
                 dot = self.cfg.junto.agent_handle
+                problem = await self._handoff_problem(coder, coding, must_name=True) if coding else ""
+                problem = problem or (await self._handoff_problem(dot, dot_req, must_name=False) if dot_req else "")
+                if problem:
+                    await provider.send_tool_result(call_id, tool_name, problem)
+                    return
                 coder_strip = bool(coding) and self._strip_slot(coder) is not None
                 dot_strip = bool(dot_req) and self._strip_slot(dot) is not None
                 # An assigned side must stay visible even when the other team member is unassigned.
@@ -1569,13 +1603,21 @@ class T2DeviceSession:
                 re.sub(r"[^a-z0-9]", "", self.cfg.agent.name.lower()), "franklin"}
             default = (None if own or to_junto or not self.junto.enabled or tool_name not in ("", "ask_agent")
                        else (self.junto.find_agent(named) if named else None) or self.junto.default_agent())
+            if tool_name in ("", "ask_agent") or to_junto:
+                chosen = default is not None and default.get("handle") == (self.junto.default_agent() or {}).get("handle")
+                problem = await self._handoff_problem(
+                    default or (self.cfg.junto.agent_name if to_junto else self.cfg.agent.name), request,
+                    must_name=default is not None and default.get("kind") in CODING_KINDS and not chosen)
+                if problem:
+                    await provider.send_tool_result(call_id, tool_name or "ask_agent", problem)
+                    return
             if default or to_junto:
                 self.voice_log.leave_out()          # Junto keeps what agents were asked on its own
             if default:
                 target = str(default.get("name", "agent"))
                 agent_ref = str(default.get("handle") or target)
                 coding = default.get("kind") in CODING_KINDS
-                log.info("Asking T2's default agent %s in Junto", target)
+                log.info("Asking %s in Junto (%s)", target, "named" if named else "T2's default agent")
                 if not coding:
                     self._voice_targets[key] = JuntoClient.identify(agent_ref)[0]
                 if self._strip_slot(agent_ref) is not None:
@@ -1704,6 +1746,35 @@ class T2DeviceSession:
             self._strip_jobs.pop(key, None)
             self._voice_targets.pop(key, None)
             self._active_jobs.pop(key, None)
+
+    def _said_lately(self, turns: int = 2) -> str:
+        said = [text for role, text in self.memory.turns if role == "user" and text.strip()]
+        return " ".join(said[-turns:])
+
+    async def _handoff_problem(self, agent: dict | str, request: str, must_name: bool) -> str:
+        """Why an agent shouldn't get this yet, as the tool's answer, or "" if it should.
+
+        The voice model once sent work to Claude Code that nobody had mentioned, because a status report had. And a
+        misheard "delete" is one nobody can take back. So the user must have named a coding agent (unless they made
+        it T2's default), and said yes to anything destructive after hearing it read back."""
+        ref = str(agent.get("handle") or agent.get("name")) if isinstance(agent, dict) else agent
+        name = JuntoClient.identify(ref)[1]
+        names = {ref, name} | ({str(agent.get("kind", ""))} if isinstance(agent, dict) else set())
+        asked, self._handoff_asked = self._handoff_asked, None
+        said = lambda: self.memory.latest_user()    # noqa: E731
+        await self._users_words(lambda: bool(said()))
+        if asked is not None and asked[0] == ref:
+            answer = said()
+            if answer != asked[2] and APPROVE.search(answer.lower()) and not (DENY.search(answer.lower()) or DOUBT.search(answer.lower())):
+                if SequenceMatcher(None, asked[1].lower(), request.lower()).ratio() > 0.6:
+                    return ""
+        risky = DESTRUCTIVE.search(request) is not None and not ASKING.match(request.lower())
+        if risky or must_name and not await self._users_words(lambda: mentions_agent(self._said_lately(), names)):
+            self._handoff_asked = (ref, request, said())
+            log.info("Not sent to %s yet: %s", name, "destructive" if risky else "the user didn't name it")
+            return (f"NOT SENT. Read this back in one short sentence and ask if they want {name} to do it: \"{request}\". "
+                    "Only if they then say yes, call this again with the same request. If they say it's wrong, ask what they meant.")
+        return ""
 
     async def _match_skill(self, text: str) -> SkillResult:
         own = {"schedule": self.schedule} if self.schedule is not None else {}

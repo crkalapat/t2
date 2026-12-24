@@ -706,6 +706,7 @@ async def test_assigned_team_agents_only_use_their_strips(monkeypatch, dot_reque
     session = make_session(mode="duplex")
     monkeypatch.setattr(JuntoClient, "enabled", property(lambda self: True))
     provider = FakeProvider()
+    session.memory.add("user", "Have codex fix it")
     session._provider = provider
     session._state = "listening"
 

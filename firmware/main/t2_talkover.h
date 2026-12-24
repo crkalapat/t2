@@ -49,6 +49,7 @@ typedef struct {
     float suspect_db;           /* how loud the mic was just before turning down */
     int   over_ms;              /* how much of the last moments was louder than the leak */
     bool  dipped;
+    bool  dip_loud;             /* ...from a volume where T2's echo is as loud as a person */
     int   dip_ms;               /* time since turning down */
     int   talk_ms;              /* talking heard since then */
     int   false_alarms;         /* lately */
