@@ -46,6 +46,9 @@ $D/.venv/bin/python train.py $D/t2_data.npz,$D/real.npz new.bin --init old.bin.p
 The clips only hold "Franklin"s that T2 noticed, so what it catches of them flatters it. The recordings are
 private: keep them out of git.
 
+A model trained this way with louder noise wasn't better on T2, but it is as a second voter in Core: copy it to
+`core/models/franklin_noisy.bin` (keep it out of git, it's trained on the user's voice).
+
 The file carries two thresholds. Over the higher one T2 lights up at once; over the lower one ("maybe") it
 stays dark and asks Core first. `train.py` sets the lower one to about 120 checks an hour of nonstop talking.
 

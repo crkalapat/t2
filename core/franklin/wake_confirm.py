@@ -23,6 +23,7 @@ from pathlib import Path
 from .audio_util import apply_gain_pcm16, pcm16_to_wav
 from .config import WakeCfg
 from .turn import TurnEnd, TurnWatcher
+from .wake_net import WakeNet
 
 log = logging.getLogger("franklin.wake_confirm")
 
@@ -42,6 +43,10 @@ class WakeConfirmResult:
     reason: str = ""
 
 
+# In noise: enough for the network trained on it, when T2 heard the name too. Over 4.5 h of nonstop speech this let
+# through 0.9 false wakes an hour (0.2 without), none of 96 "frankly"s, and with someone else talking at a third of
+# the user's loudness it took "Franklin" from 38% accepted to 73%.
+NOISY_THRESHOLD = 0.98
 QUIET_OWW_THRESHOLD = 0.95    # the word model must be this sure when Silero hears nobody
 
 
@@ -62,6 +67,7 @@ class WakeConfirmer:
         self._silero = None
         self._turn_end = None
         self._kws = None
+        self._noisy: WakeNet | None = None
         self._warm = None               # WakeStream's starting state, filled in on first use
 
         if not cfg.stage2_enabled:
@@ -107,6 +113,14 @@ class WakeConfirmer:
             self._ww_in = self._ww.get_inputs()[0].name
             self._n_feats = int(self._ww.get_inputs()[0].shape[1])
             log.info("Stage-2 openWakeWord loaded: %s", ww_p.name)
+
+        noisy_p = models_dir / "franklin_noisy.bin"
+        if noisy_p.is_file():
+            try:
+                self._noisy = WakeNet(noisy_p, np)
+                log.info("Stage-2 noisy-room model loaded: %s", noisy_p.name)
+            except (ValueError, OSError) as e:
+                log.warning("Stage-2 noisy-room model skipped: %s", e)
 
         # 2. Silero VAD v6 speech check
         sil_p = models_dir / "silero_vad.onnx"
@@ -263,12 +277,16 @@ class WakeConfirmer:
             sherpa_hit = self._run_sherpa(pcm_i16)
 
         accepted = (oww_score >= thr) or sherpa_hit
+        noisy = 0.0
+        if not accepted and not barge_in and self._noisy is not None:
+            noisy = self._noisy.score(pcm_i16)
+            accepted = noisy >= NOISY_THRESHOLD
         ms = (time.monotonic() - t0) * 1000.0
-        reason = "oww" if oww_score >= thr else ("sherpa" if sherpa_hit else "below_threshold")
+        reason = "oww" if oww_score >= thr else "sherpa" if sherpa_hit else "noisy" if accepted else "below_threshold"
 
-        log.info("Stage-2 %s (%s: oww=%.2f [thr=%.2f], sherpa=%s, speech=%dms, barge=%s, %.0fms)",
+        log.info("Stage-2 %s (%s: oww=%.2f [thr=%.2f], sherpa=%s, noisy=%.2f, speech=%dms, barge=%s, %.0fms)",
                  "ACCEPTED" if accepted else "REJECTED",
-                 reason, oww_score, thr, sherpa_hit, speech_ms, barge_in, ms)
+                 reason, oww_score, thr, sherpa_hit, noisy, speech_ms, barge_in, ms)
 
         # Optional real-room clip harvesting for training future on-device T2 neural models
         # (other rejections go to "rejected", kept apart from the near misses used in training)
