@@ -30,6 +30,7 @@ from .skills import LocalSkills, SkillResult
 from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
 from .junto import JuntoClient, JuntoError, CODING_KINDS
 from .remember import goal_changes, goal_request, keep_or_not, may_forget, may_save, suggestion_request
+from .voice_log import VoiceLog
 from .wake_confirm import WakeConfirmer
 
 log = logging.getLogger("franklin.server")
@@ -165,6 +166,7 @@ class T2DeviceSession:
         self.wake_confirmer = wake_confirmer
 
         self.memory = ConversationMemory(cfg.duplex.context_minutes)
+        self.voice_log = VoiceLog()             # this conversation, for Junto's history
         self.mode = cfg.voice_mode
         self.volume_pct = 60
         self.quiet_mode = False
@@ -1023,6 +1025,7 @@ class T2DeviceSession:
             memory=JuntoClient.memory if self.junto.enabled else "",
         )
         self.decider = Decider()
+        self.voice_log = VoiceLog()
         self._goal_change = self._memory_asked = None
         self._turn_began, self._turn_clean = 0.0, True
         provider: DuplexProvider | None = None
@@ -1074,6 +1077,8 @@ class T2DeviceSession:
     async def _close_duplex(self, reason: str, enter_standby: bool = True) -> None:
         if self._provider is not None:
             log.info("Duplex session closing (%s)", reason)
+            JuntoClient.record_voice(self.voice_log.exchanges(), self.voice_log.at)
+            self.voice_log = VoiceLog()
         provider, self._provider = self._provider, None
         self._session_closed_at = time.monotonic()
         # The watchdog itself calls this on idle: cancelling the running task would abort the
@@ -1217,6 +1222,7 @@ class T2DeviceSession:
             self._last_activity = time.monotonic()
             self._activity_src = f"transcript {ev.role}: {ev.text[:40]!r}"
             if ev.role == "user":
+                self.voice_log.add("user", ev.text)
                 if ev.text.strip():
                     self.memory.add("user", ev.text)
                     self.decider.heard(ev.text, self._turn_began, self._turn_clean)
@@ -1224,6 +1230,7 @@ class T2DeviceSession:
                     self._cut_over()
             else:
                 self.memory.add(ev.role or "assistant", ev.text)
+                self.voice_log.add("assistant", ev.text)
 
         elif ev.kind == "user_activity":
             # The model heard the user start or stop talking. T2 only reports speech edges, so
@@ -1272,6 +1279,8 @@ class T2DeviceSession:
 
         elif ev.kind == "tool_call":
             # Gemini Live native function call -> local skill or ask_agent!
+            if ev.tool_name in COMMAND_TOOLS:
+                self.voice_log.leave_out()
             if ev.tool_name in COMMAND_TOOLS and not self._conversational:
                 self._command_turn = True
                 self._cmd_at = time.monotonic()
@@ -1489,6 +1498,8 @@ class T2DeviceSession:
                 re.sub(r"[^a-z0-9]", "", self.cfg.agent.name.lower()), "franklin"}
             default = (None if own or to_junto or not self.junto.enabled or tool_name not in ("", "ask_agent")
                        else (self.junto.find_agent(named) if named else None) or self.junto.default_agent())
+            if default or to_junto:
+                self.voice_log.leave_out()          # Junto keeps what agents were asked on its own
             if default:
                 target = str(default.get("name", "agent"))
                 agent_ref = str(default.get("handle") or target)

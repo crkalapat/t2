@@ -174,6 +174,16 @@ because Core then owns the serial port; otherwise Junto talks to T2 directly wit
 | `GET /api/device/scan` | Wi-Fi scan from the plugged-in T2 (503 if none is attached) |
 | `POST /api/device/config` | Sends `wifi_ssid`, `wifi_pass`, `core_url`, `core_token` and `mode` to T2 (503 if none is attached) |
 
+## Core and Junto: T2's history
+
+Core checks in with Junto's hub every 30 s. `GET /api/v1/t2?from=core` returns T2's settings, and
+`POST /api/v1/t2/core` reports `{status, conversations}`: the last 40 conversations, each with an `id`, `at`
+(ms), `kind` (`agent`, `team`, `notify` or `voice`), `request` and `reply`.
+
+`voice` is a conversation with Franklin itself. It also has `turns`: `[{you, t2}, …]`, at most 30. Core sends it
+when the voice link closes, and only while the setting `save_voice` is true (`franklin/voice_log.py` says what's
+left out). The hub keeps everything reported, by `id`; one the user deleted there stays deleted when it's reported again.
+
 ## Agent reports to Core
 
 Agents don't talk to T2 directly. `core/t2-notify-mcp` opens a WebSocket to Core's `/notify` path

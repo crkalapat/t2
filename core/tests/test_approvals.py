@@ -9,6 +9,7 @@ import pytest
 from franklin.approvals import Decider, Request, decision_in
 from franklin.config import JuntoCfg
 from franklin.duplex.base import DuplexEvent
+from franklin.voice_log import VoiceLog
 from franklin.junto import JuntoClient
 from franklin.remember import keep_or_not
 from test_server_regressions import FakeProvider, ImmediateConfirmer, dispose, make_session
@@ -429,3 +430,48 @@ async def test_going_through_new_memories_out_loud():
     assert "last one" in await tool(session, provider, "decide_memory", keep=False)
     assert hub.decided == [("s1", True), ("s2", False)]
     await dispose(session)
+
+
+# ── Conversations with Franklin itself, for Junto's history ─────────────────────
+
+async def franklin_says(session, provider, text):
+    await session._handle_duplex_event(provider, DuplexEvent(kind="transcript", role="assistant", text=text), [False])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [True, False, None])
+async def test_a_chat_with_franklin_is_kept_only_if_wanted(monkeypatch, saved):
+    monkeypatch.setattr(JuntoClient, "_recent", [])
+    if saved is not None:       # an older Junto says nothing about it
+        JuntoClient._t2["save_voice"] = saved
+    provider, session = await conversation(Hub(item()))
+    await user_says(session, provider, "Tell me about ")
+    await user_says(session, provider, "Ben Franklin.")
+    await franklin_says(session, provider, "He flew a kite ")
+    await franklin_says(session, provider, "in a storm.")
+    await user_says(session, provider, "Wait, what?")
+    await franklin_says(session, provider, "Really.")
+    # A command, whose words arrive after the model has acted on it
+    await session._handle_duplex_event(provider, DuplexEvent(kind="tool_call", call_id="v", tool_name="set_volume", tool_args={"level": 40}), [False])
+    await user_says(session, provider, "Turn it down.")
+    await franklin_says(session, provider, "Done.")
+    await user_says(session, provider, "someone else talking nearby")      # never answered
+    await session._close_duplex("idle", enter_standby=False)
+    if saved:
+        [entry] = JuntoClient._recent
+        assert entry["kind"] == "voice" and entry["request"] == "Tell me about Ben Franklin."
+        assert entry["turns"] == [{"you": "Tell me about Ben Franklin.", "t2": "He flew a kite in a storm."},
+                                  {"you": "Wait, what?", "t2": "Really."}]
+    else:
+        assert JuntoClient._recent == []
+    await dispose(session)
+
+
+def test_what_goes_to_an_agent_is_left_out():
+    log = VoiceLog()
+    log.add("user", "Ask Dot when SEEK ends")
+    log.leave_out()
+    log.add("assistant", "It ends Tuesday.")
+    log.add("user", "Thanks. Tell me a joke")
+    log.add("assistant", "Why did the kite cross the road?")
+    assert [said["you"] for said in log.exchanges()] == ["Thanks. Tell me a joke"]

@@ -502,6 +502,18 @@ class JuntoClient:
         if cls._reporter is not None:
             cls._reporter._schedule_report()
 
+    @classmethod
+    def saves_voice(cls) -> bool:
+        return cls._t2.get("save_voice") is True
+
+    @classmethod
+    def record_voice(cls, exchanges: list[dict], at: int) -> None:
+        """Remember a conversation with Franklin itself, if the user wants those kept."""
+        if not exchanges or not cls.saves_voice():
+            return
+        cls.record("voice", request=exchanges[0]["you"], reply=exchanges[0]["t2"])
+        cls._recent[-1].update(at=at, turns=exchanges)
+
     def _schedule_report(self) -> None:
         if not self.enabled or self._transport is not None:
             return
