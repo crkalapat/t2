@@ -44,7 +44,7 @@ prefix are log output and can be ignored. A command line can be at most 1024 cha
 
 | Command | Reply |
 | --- | --- |
-| `t2cfg get` | Device state: `device`, `firmware`, `name`, `wifi_ssid` (current/most recently used network), `wifi_connected`, `wifi_networks` (array of remembered SSIDs, up to 8), `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
+| `t2cfg get` | Device state: `device`, `firmware`, `name`, `state` (while it's `boot` the Wi-Fi networks aren't loaded yet, so ask again), `wifi_ssid` (current/most recently used network), `wifi_connected`, `wifi_networks` (array of remembered SSIDs, up to 8), `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
 | `t2cfg scan` | Nearby 2.4 GHz networks: `{"networks":[{"ssid":"…","rssi":-54,"auth":true}, …]}` (up to 16, duplicates removed) |
 | `t2cfg set <json>` | `{"ok":true}`, or `{"ok":false,"error":"invalid_json"\|"nvs"}` |
 | `usb_link` | `{"usb_link":true}`, then switches to Mode B |
@@ -218,10 +218,10 @@ because Core then owns the serial port; otherwise Junto talks to T2 directly wit
 | Endpoint | Does |
 | --- | --- |
 | `GET /` | The setup page |
-| `GET /api/status` | USB port, device info, link, discovered agents, the agent in use and the voice provider |
+| `GET /api/status` | USB port, device info (kept current while T2 is attached), link, discovered agents, the agent in use and the voice provider |
 | `GET /api/agents` | Runs discovery again and lists the results |
 | `POST /api/agents/select` | Pins an agent by id, or `auto` |
-| `POST /api/provider` | Switches the voice provider (`openai_live` or `gemini_live`) |
+| `POST /api/provider` | Switches the voice provider (`openai_live`, `gemini_live` or `turns`) and saves the choice |
 | `GET /api/device/scan` | Wi-Fi scan from the plugged-in T2 (503 if none is attached) |
 | `POST /api/device/config` | Sends `wifi_ssid`, `wifi_pass`, `core_url`, `core_token` and `mode` to T2 (503 if none is attached) |
 
