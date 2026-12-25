@@ -14,7 +14,7 @@ def create_duplex_provider(cfg: DuplexCfg, ws_connect=None) -> DuplexProvider:
         return OpenAILiveProvider(cfg.openai_live, ws_connect=ws_connect)
     if name in ("gemini", "gemini_live", "gemini-live"):
         return GeminiLiveProvider(cfg.gemini_live, ws_connect=ws_connect)
-    raise ValueError(f"Unknown duplex provider '{cfg.provider}'. Supported: openai_live, gemini_live")
+    raise ValueError(f"Unknown duplex provider '{cfg.provider}'. Supported: openai_live, gemini_live, turns")
 
 
 __all__ = [

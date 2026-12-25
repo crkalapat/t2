@@ -14,9 +14,10 @@ Fast, async companion server for T2 rebuilt from scratch for the ESP32-S3:
 - **Plug-and-Play Full-Duplex Realtime Models (`franklin/duplex/`):**
   - `openai_live` — OpenAI GPT-Live (`gpt-live-1.1`), with cost-saving idle session close + free follow-up standby window.
   - `gemini_live` — Google Gemini Live (`BidiGenerateContent`), with built-in 24 kHz → 16 kHz resampling, native barge-in, and function calling.
-  - Swap providers in one line in `config.toml` (`provider = "openai_live"` or `"gemini_live"`) or `--provider gemini_live`.
+  - Swap providers in one line in `config.toml` (`provider = "openai_live"`, `"gemini_live"` or `"turns"`), with `--provider gemini_live`, or in the setup page, which saves the choice in `.env`.
 - **Agent-First Routing (No "Switch to Hermes" Mode):** Small, known tasks (weather via Open-Meteo, timers synced to T2's LED ring, alarms, reminders, time/date, volume, quiet/night mode) execute instantly; practically everything else routes directly to your configured Agent (Hermes or any OpenAI-compatible `/v1/chat/completions` endpoint) with live progress pushed to T2's gold LED ring.
-- **Classic Mode Fallback:** Automatically falls back to OpenRouter Whisper STT → Skills/Agent → streamed TTS if the duplex model is unavailable or `mode = "classic"`.
+- **Classic mode, turn by turn (`franklin/duplex/turns.py`):** hears the whole request, thinks, then talks, with three small models that are free with the same `GEMINI_API_KEY`: live transcription, Flash-Lite and the live voice. It's a full conversation (follow-ups, interrupting, timers, your agents); answers start 2 to 3 s after you stop talking instead of about 1. Turn it on with `mode = "classic"`, or pick "Turn by turn" in the setup page. It also takes over by itself when the live model can't be reached or is out of quota, with what you already said, so you don't have to ask again.
+- **Reading aloud (`franklin/classic.py`):** reminders, updates and late answers go through a chain of voices: Gemini's live voice (no daily limit on the free tier), Google's speech model (10 requests a day there), then the Mac's own voice, which works offline. One that has failed is skipped for a while.
 
 ## Voice Commands
 
@@ -29,7 +30,7 @@ In full-duplex sessions (Gemini Live), T2 also understands these device and team
 - **Named timer cancel:** "cancel the pasta timer" cancels just that timer; "cancel all timers" cancels every timer.
 - **Spoken durations:** timers, alarms, and reminders accept number phrases such as "one hundred and five seconds", "1.5 minutes", or "one hour and twenty minutes".
 
-Local skills (weather, timers, alarms, reminders, time/date, volume, quiet/night mode) also work in Classic mode.
+All of this works in classic mode too.
 
 ## Quick Start
 
@@ -39,7 +40,8 @@ python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 cp config.example.toml config.toml
 cp .env.example .env
-# Edit .env with OPENAI_API_KEY / GEMINI_API_KEY / HERMES_API_KEY / OPENROUTER_API_KEY.
+# Edit .env: GEMINI_API_KEY is enough for everything T2 hears and says (it's free). OPENAI_API_KEY is for GPT-Live,
+# HERMES_API_KEY for your agent, and OPENROUTER_API_KEY only for the [classic] models below.
 # Also set a long random T2_CORE_TOKEN; it is required for the default LAN (non-loopback) listener.
 .venv/bin/franklin-core
 ```

@@ -180,8 +180,8 @@ every 1.2 seconds it looks for Espressif serial ports. For each new one it:
    sending a heartbeat every second.
 
 T2 then talks to this computer's Core and agent until it's unplugged. Voice still goes
-through the cloud model Core is set up with (GPT-Live or Gemini Live, or the classic
-speech-to-text path through OpenRouter), so T2 needs the computer to be online. USB only
+through the cloud model Core is set up with (GPT-Live, Gemini Live, or classic mode's
+smaller Gemini models), so T2 needs the computer to be online. USB only
 replaces the device's Wi-Fi hop.
 
 ### Agent discovery

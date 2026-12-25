@@ -14,14 +14,15 @@ units = "imperial"                   # "imperial" (F, mph) or "metric" (C, km/h)
 extra_instructions = ""
 
 [voice]
-# "duplex": full-duplex realtime conversation using [duplex].provider (falls back to classic on error)
-# "classic": turn-based STT -> local skills / direct Agent -> streamed TTS
+# "duplex": realtime conversation using [duplex].provider (classic takes over when that can't be reached)
+# "classic": turn by turn: hears the whole request, thinks, then talks. Free with GEMINI_API_KEY, 2 to 3 s to answer
 mode = "duplex"
 
 [duplex]
 # Plug-and-play duplex model provider:
 #   "openai_live" -> OpenAI GPT-Live (gpt-live-1.1)
 #   "gemini_live" -> Google Gemini Live (BidiGenerateContent)
+#   "turns"       -> the same as mode = "classic"
 provider = "openai_live"
 linger_s = 6.0                       # close the duplex session this many seconds after T2 stops talking
 standby_s = 0.0                      # follow-up window without the wake word (0 = say "Franklin" again)
@@ -54,7 +55,7 @@ reasoning_effort = "low"
 timeout_s = 600.0
 spoken_progress_s = 10.0
 
-# Classic turn-based fallback (OpenRouter STT + TTS)
+# Only with an OPENROUTER_API_KEY: use these for hearing recordings and reading aloud, before Gemini
 [classic]
 api_key_env = "OPENROUTER_API_KEY"
 stt_model = "openai/whisper-large-v3-turbo"

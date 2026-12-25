@@ -27,6 +27,7 @@ class SessionContext:
     team_room: str = ""          # Junto room name for ask_team, if set
     memory: str = ""             # what the user wants all their agents to know, from Junto
     can_decide: bool = False     # Junto is there: requests from its agents can be answered by voice
+    talks_while_working: bool = True    # the model can say something while a tool runs
 
 
 @dataclass
@@ -50,6 +51,11 @@ def closed_because(e) -> str:
     return f"{said.code} {said.reason}".strip() if said is not None else "the connection was lost"
 
 
+# A model that can talk while a tool runs should. One that can't would say it once the answer is there.
+WHILE_IT_RUNS = "While the tool runs say \"I'll check\" or \"I'm on it\", and give the answer as your own. "
+GIVE_IT = "Give the answer as your own. "
+
+
 def build_system_instructions(ctx: SessionContext) -> str:
     loc = f" The user is in {ctx.location}." if ctx.location else ""
     units = f" Use {ctx.units} units." if ctx.units else ""
@@ -57,8 +63,9 @@ def build_system_instructions(ctx: SessionContext) -> str:
     junto = (
         f"\n\nThe user also has {ctx.junto_agent}, their personal ChatGPT agent (it knows their ChatGPT "
         f"chats, plans and schedule). When they ask for {ctx.junto_agent} or ChatGPT by name, use "
-        f"ask_{ctx.junto_agent.lower()} with their full request; say you're asking {ctx.junto_agent}, as its "
-        f"answers take 15 to 60 seconds, then read its answer back in your own words."
+        f"ask_{ctx.junto_agent.lower()} with their full request; "
+        + (f"say you're asking {ctx.junto_agent}, as its answers take 15 to 60 seconds, " if ctx.talks_while_working else "")
+        + "then read its answer back in your own words."
     ) if ctx.junto_agent else ""
     decide = (
         "\n\nThe user's agents sometimes stop to ask for approval or an answer. For \"what needs me?\" call "
@@ -99,8 +106,7 @@ def build_system_instructions(ctx: SessionContext) -> str:
         f"Use local device tools for timers, alarms, reminders, weather, volume, quiet mode, and night mode. "
         f"For practically everything else—personal tasks, calendar, email, files, research, web lookups, coding, "
         f"multi-step actions, or anything about the user—call ask_agent right away. "
-        "You are one assistant to the people in the room. While the tool runs say \"I'll check\" or \"I'm on it\", "
-        "and give the answer as your own. Never mention "
+        f"You are one assistant to the people in the room. {WHILE_IT_RUNS if ctx.talks_while_working else GIVE_IT}Never mention "
         f"{ctx.agent_name}, or that another agent did the work, unless the user named an agent or more than one "
         "agent is involved. "
         "Never say you can't do something, such as sending an email or booking a table, before asking ask_agent: "

@@ -18,15 +18,10 @@ from websockets.exceptions import ConnectionClosed
 
 from ..audio_util import StreamingPCM16Resampler
 from ..config import GeminiLiveCfg
+from ..live_io import GEMINI_WS_BASE
 from .base import DuplexEvent, DuplexProvider, SessionContext, build_system_instructions, closed_because
 
 log = logging.getLogger("franklin.duplex.gemini_live")
-
-GEMINI_WS_BASE = (
-    "wss://generativelanguage.googleapis.com/ws/"
-    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-)
-
 
 def _request_tools() -> list[dict]:
     """Answering the user's agents in Junto."""
@@ -67,8 +62,9 @@ def _request_tools() -> list[dict]:
     ]
 
 
-def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list[str] | None = None,
-                       coding_agent: str = "fx", team_room: str = "", can_decide: bool = False) -> list[dict]:
+def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list[str] | None = None,
+                      coding_agent: str = "fx", team_room: str = "", can_decide: bool = False,
+                      talks_while_working: bool = True) -> list[dict]:
     named = ", ".join(other_agents or [])
     room = f" '{team_room}'" if team_room else ""
     coder = coding_agent or "fx"
@@ -178,7 +174,8 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
                     f"mentions {coder} or 'my coding agent', or asks for {coder} and "
                     f"{junto_agent or 'their personal agent'} together. A request for one goes to its own chat, "
                     f"for both to their team room{room}. {coder} pings T2 when its code "
-                    f"is done; the other answer comes back here in 15 to 60 seconds. Say a quick 'on it' first."
+                    f"is done; the other answer comes back here in 15 to 60 seconds."
+                    + (" Say a quick 'on it' first." if talks_while_working else "")
                 ),
                 "parameters": {
                     "type": "OBJECT",
@@ -246,8 +243,9 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
                 "name": "ask_agent",
                 "description": (
                     f"Route any personal, web-search, calendar, email, notes, to-do, smart-home, "
-                    f"coding, or multi-step task to the user's agent. Say \"I'll check\" or \"I'm on it\" "
-                    f"first, without naming who does it unless the user did."
+                    f"coding, or multi-step task to the user's agent."
+                    + (" Say \"I'll check\" or \"I'm on it\" first, without naming who does it unless the user did."
+                       if talks_while_working else "")
                     + (f" If the user names one of their agents ({named}), put that name in agent; "
                        f"otherwise leave agent empty." if named else "")
                 ),
@@ -321,8 +319,8 @@ class GeminiLiveProvider(DuplexProvider):
                     "systemInstruction": {
                         "parts": [{"text": build_system_instructions(ctx)}]
                     },
-                    "tools": _tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents,
-                                                ctx.coding_agent, ctx.team_room, ctx.can_decide),
+                    "tools": tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents,
+                                               ctx.coding_agent, ctx.team_room, ctx.can_decide),
                     # Transcribe the user: words, unlike mic level or T2's VAD, mean they were
                     # really talking. They only arrive once the user stops.
                     "inputAudioTranscription": {},

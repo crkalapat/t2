@@ -95,3 +95,18 @@ def test_dashboard_uses_safe_dom_apis_for_untrusted_values():
     assert "detail.textContent" in DASHBOARD_HTML
     assert "dl.innerHTML" not in DASHBOARD_HTML
     assert 'onclick="selectAgent' not in DASHBOARD_HTML
+
+
+@pytest.mark.asyncio
+async def test_a_chosen_voice_model_survives_a_restart(monkeypatch, tmp_path):
+    from franklin.config import load_config
+
+    monkeypatch.delenv("DUPLEX_PROVIDER", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.toml").write_text('[duplex]\nprovider = "gemini_live"\n')
+    cfg = CoreConfig()
+    ui = SetupHttpServer(cfg, UsbAutoConnector(cfg), env_path=tmp_path / ".env")
+    st, _, _ = await ui.dispatch("POST", "/api/provider", b'{"provider":"turns"}')
+    assert st == "200 OK" and cfg.duplex.provider == "turns"
+    assert load_config(tmp_path / "config.toml").duplex.provider == "turns"
+    monkeypatch.delenv("DUPLEX_PROVIDER", raising=False)

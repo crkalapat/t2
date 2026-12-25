@@ -14,6 +14,7 @@ import math
 import re
 import logging
 import time
+from contextlib import aclosing
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable
@@ -29,11 +30,13 @@ from .classic import ClassicSpeech
 from .clock import find_place, find_timezone, local_now, next_morning, posix_tz
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
+from .duplex.turns import TurnsProvider
 from .schedule import Schedule, next_time, say_due, spoken_when
 from .notify_mcp import gist
 from .skills import LocalSkills, SkillResult, spoken_duration
 from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
 from .junto import JuntoClient, JuntoError, CODING_KINDS
+from .live_io import Resting
 from .remember import goal_changes, goal_request, keep_or_not, may_forget, may_save, suggestion_request
 from .voice_log import VoiceLog
 from .wake_confirm import WakeConfirmer
@@ -52,6 +55,7 @@ TASK_FAILED_PULSE_S = 2.0    # how long T2 shows a failed task before returning 
 ANSWER_START_S = 3.0         # the voice model must start reading an agent's answer within this
 READ_AHEAD_S = 8.0           # read-aloud audio T2 gets before it's due: it holds 45 s and drops the rest
 READ_HEARD_S = 1.5           # talked over sooner than this, what was being read counts as not heard
+UNANSWERED_S = 30            # how much of a request is kept in case the live model hangs up on it
 WAKE_RECORD_SECONDS = 30.0
 # Voice requests for a 30-second wake-word recording saved on the laptop (USB Link only).
 WAKE_RECORD_RE = re.compile(
@@ -225,8 +229,11 @@ class T2DeviceSession:
         self.skills = skills or LocalSkills(location=cfg.location, units=cfg.units, on_reminder=self._on_reminder)
         self.schedule: Schedule | None = None   # what T2 has set, if it keeps its own list
         self._saying: set[int] = set()          # reminders being said right now
-        self.speech = speech or ClassicSpeech(cfg.classic)
+        self.speech = speech or ClassicSpeech(cfg.classic, gemini=cfg.duplex.gemini_live)
         self._duplex_factory = duplex_factory or (lambda: create_duplex_provider(cfg.duplex))
+        # Turn by turn, for classic mode and when the live model can't be reached (not in tests that bring their own)
+        self._turns_factory = None if duplex_factory or not cfg.duplex.gemini_live.api_key else (
+            lambda: TurnsProvider(cfg, self.speech))
         self.wake_confirmer = wake_confirmer
 
         self.memory = ConversationMemory(cfg.duplex.context_minutes)
@@ -343,6 +350,8 @@ class T2DeviceSession:
         self._reading_hushed = 0                # goes up when the user cancels everything, read or still to read
         self._reading_stopped = False           # the user stopped what was being read
         self._reading_updates = False
+        self._ctx: SessionContext | None = None
+        self._unanswered = bytearray()          # what the live model was told before its first answer
         self._reply_open = False                # the model is still sending the current reply
         self._cut_at = 0.0                      # >0: T2 was talked over then; hold back the old reply
         self._cut_noticed = False               # the model heard whoever talked over it
@@ -553,9 +562,13 @@ class T2DeviceSession:
             # Handed off to a coding agent and Franklin said so: show the working spin for the
             # moment before the session closes, not the listening lights
             want = "idle"
+        elif self._reply_open and self._state == "speaking":
+            want = "speaking"                   # between two parts of an answer
+        elif getattr(self._provider, "busy", False):
+            want = "thinking"
         else:
             want = "listening"
-        if self._state in ("speaking", "working", "listening", "idle") and self._state != want:
+        if self._state in ("speaking", "working", "listening", "thinking", "idle") and self._state != want:
             await self.set_state(want)
 
     async def request_wifi_scan(self, timeout_s: float = 8.0) -> list[dict]:
@@ -1128,16 +1141,17 @@ class T2DeviceSession:
             if not await self.set_state("speaking", tint=tint):
                 return False
             try:
-                async for pcm in self.speech.synthesize_stream(text):
-                    if gen != self._audio_gen:
-                        break
-                    now = time.monotonic()
-                    began = began or now
-                    self._play_end = max(self._play_end, now) + len(pcm) / 32000
-                    if not await self.send_audio(pcm):
-                        return False
-                    while gen == self._audio_gen and self._play_end - time.monotonic() > READ_AHEAD_S:
-                        await asyncio.sleep(0.1)
+                async with aclosing(self.speech.synthesize_stream(text)) as pieces:
+                    async for pcm in pieces:
+                        if gen != self._audio_gen:
+                            break
+                        now = time.monotonic()
+                        began = began or now
+                        self._play_end = max(self._play_end, now) + len(pcm) / 32000
+                        if not await self.send_audio(pcm):
+                            return False
+                        while gen == self._audio_gen and self._play_end - time.monotonic() > READ_AHEAD_S:
+                            await asyncio.sleep(0.1)
                 while gen == self._audio_gen and (left := self._play_end - time.monotonic()) > 0:
                     await asyncio.sleep(min(0.1, left))
             except Exception as e:
@@ -1200,6 +1214,19 @@ class T2DeviceSession:
 
     # ── Duplex Realtime Session (GPT-Live / Gemini Live) ─────────────────────
 
+    async def _connect(self, make: Callable[[], DuplexProvider], ctx: SessionContext) -> tuple[DuplexProvider, object]:
+        provider: DuplexProvider | None = None
+        try:
+            provider = make()
+            turn = self._new_turn_watcher() if getattr(provider, "can_end_turn", False) else None
+            provider.patient = turn is not None
+            await provider.connect(ctx)
+            return provider, turn
+        except asyncio.CancelledError:
+            if provider is not None:
+                await provider.close("connect_cancelled")
+            raise
+
     async def _start_duplex(self, follow_up: bool, wake_generation: int | None = None) -> bool:
         def wake_is_current() -> bool:
             return wake_generation is None or wake_generation == self._wake_generation
@@ -1234,19 +1261,20 @@ class T2DeviceSession:
         self._goal_change = self._memory_asked = None
         self._lights_asked = False
         self._turn_began, self._turn_clean = 0.0, True
+        live = [self._duplex_factory] if self.mode == "duplex" and self.cfg.duplex.provider != "turns" else []
+        if self._turns_factory is not None:
+            live = [make for make in live if Resting.awake("live")] + [self._turns_factory]
         provider: DuplexProvider | None = None
-        try:
-            provider = self._duplex_factory()
-            turn = self._new_turn_watcher() if getattr(provider, "can_end_turn", False) else None
-            provider.patient = turn is not None
-            await provider.connect(ctx)
-        except asyncio.CancelledError:
-            if provider is not None:
-                await provider.close("connect_cancelled")
-            raise
-        except Exception as e:
-            log.warning("Duplex provider (%s) failed to connect: %s — falling back to classic",
-                        self.cfg.duplex.provider, e)
+        for make in live:
+            try:
+                provider, turn = await self._connect(make, ctx)
+                break
+            except Exception as e:
+                log.warning("Couldn't start a conversation%s: %s",
+                            " with the live model" if make is self._duplex_factory else " turn by turn", e or type(e).__name__)
+                if make is self._duplex_factory:
+                    Resting.rest("live", e)
+        if provider is None:
             return False
 
         # stop/new-wake/disconnect may have arrived while connect() was awaiting network I/O.
@@ -1257,6 +1285,8 @@ class T2DeviceSession:
 
         self._provider = provider
         self._turn = turn
+        self._ctx = ctx
+        self._unanswered.clear()
         self._last_activity = time.monotonic()
         self._play_end = 0.0
         self._model_hears_user = False
@@ -1327,6 +1357,8 @@ class T2DeviceSession:
             while self._provider is not None:
                 await asyncio.sleep(0.5)
                 now = time.monotonic()
+                if getattr(self._provider, "busy", False):      # working on an answer nobody can hear yet
+                    self._last_activity, self._activity_src = now, "working on it"
                 await self._sync_live_state(now)
                 if now >= next_report:
                     next_report = now + 5.0
@@ -1394,12 +1426,43 @@ class T2DeviceSession:
             log.warning("Duplex reader error: %s", e)
         finally:
             if self._provider is provider:
-                answered = self._model_replied
+                answered = self._model_replied and self._heard_words_at <= self._model_audio_at
                 if not answered:
                     log.warning("The voice model hung up before it answered: %s", why or "it didn't say why")
-                await self._close_duplex("provider_ended", enter_standby=answered)
-                if not answered:
-                    self._run_light_task(self._speak_classic(f"Sorry, {voice_failure(why)}", tint="failed"))
+                if answered or not await self._carry_on_by_turns(provider, why):
+                    await self._close_duplex("provider_ended", enter_standby=answered)
+                    if not answered:
+                        self._run_light_task(self._speak_classic(f"Sorry, {voice_failure(why)}", tint="failed"))
+
+    async def _carry_on_by_turns(self, gone: DuplexProvider, why: str) -> bool:
+        """The live model hung up on the user (out of quota, most likely). Give what they said so far to the
+        turn-by-turn mode, so they get their answer without asking again."""
+        if self._turns_factory is None or getattr(gone, "name", "") == "turns" or self._ctx is None or self._model_replied:
+            return False
+        Resting.rest("live", RuntimeError(why))
+        self._opening = True                    # hold on to what they're saying meanwhile
+        try:
+            provider, turn = await self._connect(self._turns_factory, self._ctx)
+        except Exception as e:
+            log.warning("Couldn't carry on turn by turn either: %s", e or type(e).__name__)
+            self._opening = False
+            return False
+        if self._provider is not gone:          # they gave up waiting
+            await provider.close("too_late")
+            return True
+        log.info("Carrying on turn by turn, with the %.1f s they said so far", len(self._unanswered) / 32000)
+        self._provider, self._turn = provider, turn
+        self._provider_task = asyncio.create_task(self._duplex_reader(provider))
+        self._run_light_task(gone.close("hung_up"))
+        said, self._unanswered = bytes(self._unanswered), bytearray()
+        for i in range(0, len(said), 2048):
+            await self._tell_model(said[i:i + 2048])
+        while self._opening_buf and self._provider is provider:
+            more = bytes(self._opening_buf)
+            self._opening_buf.clear()
+            await self._tell_model(apply_gain_pcm16(more, self.cfg.duplex.mic_gain_db))
+        self._opening = False
+        return True
 
     async def _handle_duplex_event(self, provider: DuplexProvider, ev: DuplexEvent, speaking_ref: list[bool]) -> None:
         if ev.kind == "ready":
@@ -1536,7 +1599,7 @@ class T2DeviceSession:
         if call_id and call_id in self._cancelled_calls:
             self._cancelled_calls.discard(call_id)
             return False
-        while time.monotonic() - sent_at < ANSWER_START_S:
+        while time.monotonic() - sent_at < getattr(provider, "answer_start_s", ANSWER_START_S):
             if self._model_audio_at > sent_at:
                 return True
             if self._provider is not provider:
@@ -2084,8 +2147,7 @@ class T2DeviceSession:
         await self.send_json({"type": "wake_accept"})
         if wake_generation is not None and wake_generation != self._wake_generation:
             return
-        ok = self.mode == "duplex" and await self._start_duplex(
-            follow_up=follow_up, wake_generation=wake_generation)
+        ok = await self._start_duplex(follow_up=follow_up, wake_generation=wake_generation)
         if wake_generation is not None and wake_generation != self._wake_generation:
             return
         if ok and self._provider is not None:
@@ -2189,6 +2251,7 @@ class T2DeviceSession:
             # Already in a conversation: the model heard this unless T2 was talking over it
             if barge_in:
                 self._cut_reply()
+                await self._provider.interrupt()
                 preroll = preroll[-int(TALK_OVER_KEEP_S * 32000):]
             else:
                 preroll = b""
@@ -2216,7 +2279,8 @@ class T2DeviceSession:
             return
 
         if t == "hello":
-            self.mode = msg.get("mode", self.cfg.voice_mode)
+            # T2 always names a mode, so its default used to overrule config.toml
+            self.mode = "classic" if "classic" in (msg.get("mode"), self.cfg.voice_mode) else "duplex"
             self.volume_pct = int(msg.get("volume", 60))
             self.quiet_mode = bool(msg.get("quiet", False))
             self.muted = bool(msg.get("muted", False))
@@ -2298,6 +2362,8 @@ class T2DeviceSession:
 
             if barge_in:
                 self._cut_reply()       # the Action button: T2 stopped playing already
+                if self._provider is not None:
+                    await self._provider.interrupt()
             await self._begin_confirmed_turn(
                 follow_up=follow_up, wake_generation=wake_generation
             )
@@ -2465,6 +2531,8 @@ class T2DeviceSession:
         provider, turn = self._provider, self._turn
         if provider is None:
             return
+        if not self._model_replied and self._turns_factory is not None and len(self._unanswered) < UNANSWERED_S * 32000:
+            self._unanswered += pcm16
         await provider.send_audio(pcm16)
         if turn is None:
             return

@@ -20,6 +20,7 @@ from .config import CoreConfig, update_dotenv
 from .usb_bridge import UsbAutoConnector
 
 log = logging.getLogger("franklin.setup_ui")
+PROVIDERS = ("openai_live", "gemini_live", "turns")
 
 DASHBOARD_HTML = """<!doctype html>
 <html lang="en"><head>
@@ -71,7 +72,8 @@ DASHBOARD_HTML = """<!doctype html>
         <label>Duplex Provider</label>
         <select id="provider">
           <option value="openai_live">OpenAI GPT-Live (gpt-live-1.1)</option>
-          <option value="gemini_live">Google Gemini Live (BidiGenerateContent)</option>
+          <option value="gemini_live">Google Gemini Live (free)</option>
+          <option value="turns">Turn by turn (free, a second slower)</option>
         </select>
       </div>
       <div style="display:flex;align-items:flex-end">
@@ -203,7 +205,7 @@ class SetupHttpServer:
         self.usb = usb
         self.host = host
         self.port = port
-        self.env_path = env_path or Path(".env")
+        self.env_path = env_path            # None: choices last until Core restarts
 
     @staticmethod
     def _response(status: str, ctype: str, payload: bytes) -> bytes:
@@ -286,6 +288,10 @@ class SetupHttpServer:
         finally:
             writer.close()
 
+    def _save(self, settings: dict[str, str]) -> None:
+        if self.env_path is not None:
+            update_dotenv(self.env_path, settings)
+
     async def dispatch(self, method: str, path: str, body: bytes) -> tuple[str, str, bytes]:
         def ok_json(obj: Any, status: str = "200 OK") -> tuple[str, str, bytes]:
             return status, "application/json", json.dumps(obj).encode("utf-8")
@@ -320,9 +326,13 @@ class SetupHttpServer:
         if method == "POST" and path == "/api/provider":
             data = json.loads(body or b"{}")
             prov = str(data.get("provider", "")).strip()
-            if prov not in ("openai_live", "gemini_live"):
+            if prov not in PROVIDERS:
                 return ok_json({"ok": False, "error": "Unsupported provider"}, "400 Bad Request")
             self.cfg.duplex.provider = prov
+            try:
+                self._save({"DUPLEX_PROVIDER": prov})       # config.py lets this overrule config.toml
+            except OSError as e:
+                return ok_json({"ok": False, "error": f"Switched, but only until Core restarts: {e}"}, "500 Internal Server Error")
             return ok_json({"ok": True, "provider": prov})
 
         # Voice API keys: save into Core's .env and take effect on the next session. Keys are
@@ -344,12 +354,13 @@ class SetupHttpServer:
                 updates[env_name] = value
             prov = data.get("provider")
             if prov is not None:
-                if prov not in ("openai_live", "gemini_live"):
+                if prov not in PROVIDERS:
                     return ok_json({"ok": False, "error": "Unsupported provider"}, "400 Bad Request")
                 self.cfg.duplex.provider = prov
+                updates["DUPLEX_PROVIDER"] = prov
             if updates:
                 try:
-                    update_dotenv(self.env_path, updates)
+                    self._save(updates)
                 except OSError as e:
                     return ok_json({"ok": False, "error": f"Couldn't save .env: {e}"}, "500 Internal Server Error")
             return ok_json({
