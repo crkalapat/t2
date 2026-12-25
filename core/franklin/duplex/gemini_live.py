@@ -70,7 +70,7 @@ def _request_tools() -> list[dict]:
 def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list[str] | None = None,
                        coding_agent: str = "fx", team_room: str = "", can_decide: bool = False) -> list[dict]:
     named = ", ".join(other_agents or [])
-    room = f"'{team_room}' " if team_room else ""
+    room = f" '{team_room}'" if team_room else ""
     coder = coding_agent or "fx"
     extra = [{
         "name": f"ask_{junto_agent.lower()}",
@@ -169,11 +169,12 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
             {
                 "name": "ask_team",
                 "description": (
-                    f"Hand work to the user's team room {room}in Junto in one go: a coding task for {coder} "
+                    f"Hand work to the user's agents in Junto in one go: a coding task for {coder} "
                     f"(their default coding agent) and/or a request for {junto_agent or 'their personal agent'} "
                     f"(their personal agent: calendar, email, web, personal stuff). Use it whenever the user "
                     f"mentions {coder} or 'my coding agent', or asks for {coder} and "
-                    f"{junto_agent or 'their personal agent'} together. {coder} pings T2 when its code "
+                    f"{junto_agent or 'their personal agent'} together. A request for one goes to its own chat, "
+                    f"for both to their team room{room}. {coder} pings T2 when its code "
                     f"is done; the other answer comes back here in 15 to 60 seconds. Say a quick 'on it' first."
                 ),
                 "parameters": {

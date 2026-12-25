@@ -283,6 +283,39 @@ async def test_ask_team_falls_back_to_direct_messages_when_team_room_is_missing(
     assert entry["message_id"] in ("m-1", "m-2")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coding, dot, own_chats, went_to", [
+    ("fix the tests", "", True, ["dm-fx"]),
+    ("", "what is due?", True, ["dm-dot"]),
+    ("fix the tests", "what is due?", True, ["demo"]),       # for both: the room they share
+    ("fix the tests", "", False, ["demo"]),                  # no chat of its own to use
+])
+async def test_work_for_one_agent_goes_to_its_own_chat(monkeypatch, coding, dot, own_chats, went_to):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr(JuntoClient, "_t2", {"team_room": "Demo"})
+    fx, dotty = {"agent": {"id": "a-fx", "handle": "fx"}}, {"agent": {"id": "a-dot", "handle": "dot"}}
+    rooms = [{"id": "demo", "kind": "group", "name": "Demo", "archived_at": None, "members": [fx, dotty]}]
+    if own_chats:
+        rooms += [{"id": "dm-fx", "kind": "dm", "archived_at": None, "members": [fx]},
+                  {"id": "dm-dot", "kind": "dm", "archived_at": None, "members": [dotty]}]
+    posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(request.url.path.split("/")[-2])
+            return httpx.Response(201, json={"seq": 7, "id": "m-1"})
+        if request.url.path == "/api/v1/rooms":
+            return httpx.Response(200, json=rooms)
+        return httpx.Response(200, json=[{"seq": 20, "sender_type": "agent", "sender_agent_id": "a-dot",
+                                          "body": "Nothing due today.", "streaming": False}])
+
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.01)
+    answer = await client.ask_team(coding, dot)
+    assert posts == went_to
+    assert ("Nothing due today." in answer) is bool(dot)
+    assert JuntoClient._recent[-1]["room_id"] == went_to[0]
+
+
 def test_claude_means_the_agent_called_claude_when_there_is_one(monkeypatch):
     client = JuntoClient.__new__(JuntoClient)
     code = {"handle": "claude", "name": "Claude Code", "kind": "claude-code"}

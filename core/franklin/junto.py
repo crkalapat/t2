@@ -852,9 +852,9 @@ class JuntoClient:
     async def ask_team(self, coding_request: str, dot_request: str,
                        on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> str:
         """One request for the team: the coding agent gets the code task and pings T2 itself when
-        it's done; Dot's answer is waited for and returned. Uses the Junto team room when it has
-        the requested agents, otherwise falls back to each agent's direct-message room so an
-        agent (like fx) never depends on a specific room existing."""
+        it's done; Dot's answer is waited for and returned. Work for both goes to the Junto team room
+        when they're both in it. Work for one goes to its own chat, where the rest of the team
+        doesn't have to read it."""
         room_name = self.team_room()
         coder = self.team_coder()
         dot = self.cfg.agent_handle.lstrip("@").lower()
@@ -899,9 +899,8 @@ class JuntoClient:
                 rr.raise_for_status()
                 return rr.json()
 
-            # Both agents in the team room → one combined message there, as before.
-            shared_team = room is not None and (
-                (not coding_request or coder in members) and (not dot_request or dot in members))
+            # Work for both, and both in the team room → one combined message there
+            shared_team = bool(coding_request and dot_request) and coder in members and dot in members
             dot_room_id = dot_agent_id = None
             after_seq = 0
             if shared_team:
@@ -911,13 +910,13 @@ class JuntoClient:
             else:
                 primary_room, primary_posted = None, None
                 if coding_request:
-                    coder_room = room if coder in members else find_dm(coder)
+                    coder_room = find_dm(coder) or (room if coder in members else None)
                     if coder_room is None:
                         raise JuntoError(f"@{coder} has no direct-message room in Junto")
                     posted = await post(coder_room, coder_body)
                     primary_room, primary_posted = coder_room, posted
                 if dot_request:
-                    dot_room = room if dot in members else find_dm(dot)
+                    dot_room = find_dm(dot) or (room if dot in members else None)
                     if dot_room is None:
                         raise JuntoError(f"@{dot} has no direct-message room in Junto")
                     posted = await post(dot_room, dot_body)
