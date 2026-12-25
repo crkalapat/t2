@@ -314,6 +314,16 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
                 t2_status_set_task(T2_TASK_NONE, 0.0f);
             }
 
+            /* "Good night" and "lights off" mean dark. What the user's agents are up to can wait: their lights are
+             * there when T2's come back, in the morning or when the user talks to it. (Mute has an LED of its own.) */
+            if (s_light_mode == T2_LIGHT_OFF) {
+                const float p = smoothstep((float)(esp_timer_get_time() - s_light_change_us) / (s_light_fade_s * 1e6f + 1.0f));
+                for (int i = 0; i < T2_LED_COUNT; i++) {
+                    out[i] = rgb_scale(light_color(s_light_prev, i), 1.0f - p);
+                }
+                return;
+            }
+
             /* Priority 1: Hardware mic mute always wins (privacy first!) */
             if (s->muted) {
                 for (int i = 0; i < T2_LED_COUNT; i++) {
@@ -382,9 +392,8 @@ static void render_scene(const t2_status_t *s, float t, float age, float wake_ag
                 }
             }
 
-            /* Offline status dot on LED2 (top-left) when Wi-Fi or Core is disconnected
-             * (not with the lights off: a blinking dot in a dark bedroom) */
-            if ((!s->wifi_connected || !s->core_connected) && s_light_mode != T2_LIGHT_OFF) {
+            /* Offline status dot on LED2 (top-left) when Wi-Fi or Core is disconnected */
+            if (!s->wifi_connected || !s->core_connected) {
                 out[0] = rgb_scale(C_GOLD, 0.12f);
             }
             return;
@@ -431,7 +440,7 @@ static void apply_volume_overlay(const t2_status_t *s, int64_t now_us, rgb_t fra
  */
 static void apply_strip_overlay(const t2_status_t *s, float t, rgb_t frame[T2_LED_COUNT])
 {
-    if (s->state != T2_STATE_IDLE) return;
+    if (s->state != T2_STATE_IDLE || s_light_mode == T2_LIGHT_OFF) return;
     for (int slot = 0; slot < 4; slot++) {
         if (!s_strips[slot].assigned) continue;
         uint8_t state = s_strips[slot].state;

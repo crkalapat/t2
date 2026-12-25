@@ -79,7 +79,10 @@ static void post_ev(app_ev_type_t type, bool flag, char *json)
         return;
     }
     app_ev_t ev = { .type = type, .flag = flag, .json = json };
-    if (xQueueSend(s_ev_q, &ev, 0) != pdTRUE) {
+    /* The link's tasks can wait a moment while the conductor saves something to flash: a lost "wake_accept"
+     * leaves T2 deaf. The audio task can't wait. */
+    if (xQueueSend(s_ev_q, &ev, json ? pdMS_TO_TICKS(300) : 0) != pdTRUE) {
+        if (json) ESP_LOGW(TAG, "Too busy: dropped a message from Core");
         free(json);
     }
 }
@@ -332,6 +335,42 @@ static void expire_lone_listening(void)
     t2_leds_notify_change();
 }
 
+/* T2 lost the Core it was talking to, or was plugged in or unplugged and has another one now. The conversation is
+ * over: without this T2 stayed "live", sending the mic to a Core that never asked for it and ignoring half of the
+ * times it heard its name, or kept its talking lights on for good. */
+static bool s_finish_talking = false;
+static void end_conversation(void)
+{
+    t2_status_t st;
+    t2_status_get(&st);
+    s_quiet_wake_us = 0;
+    t2_audio_set_streaming(false, false, 0);
+    t2_status_set_live(false, false);
+    if (st.state == T2_STATE_SPEAKING && t2_audio_is_playing()) {
+        s_finish_talking = true;    /* let it say what it has: see below */
+    } else if (st.state == T2_STATE_LISTENING || st.state == T2_STATE_TRANSCRIBING || st.state == T2_STATE_THINKING ||
+               st.state == T2_STATE_WORKING || st.state == T2_STATE_SPEAKING) {
+        t2_status_set_state(T2_STATE_IDLE);
+    }
+}
+
+static void expire_talking(void)
+{
+    if (!s_finish_talking || t2_audio_is_playing()) return;
+    s_finish_talking = false;
+    t2_status_t st;
+    t2_status_get(&st);
+    if (st.state != T2_STATE_SPEAKING || st.live_active) return;    /* the new Core is talking */
+    t2_status_set_state(T2_STATE_IDLE);
+    t2_leds_notify_change();
+}
+
+/* "Good night", quiet mode and night mode: nothing T2 wasn't asked for makes a sound */
+static bool hush(const t2_status_t *st)
+{
+    return st->quiet_mode || st->night_mode || t2_leds_get_light_mode() == T2_LIGHT_OFF;
+}
+
 /* Core confirmed a quiet wake: now show it like any other */
 static void confirm_quiet_turn(void)
 {
@@ -410,6 +449,7 @@ static void check_wifi_failure_announcement(void)
     if (s_wifi_error_announced || (now - s_wifi_down_since_us) < WIFI_DOWN_ANNOUNCE_US) return;
     if ((st.state != T2_STATE_IDLE && st.state != T2_STATE_ERROR) || t2_timers_is_ringing()) return;
     s_wifi_error_announced = true;
+    if (hush(&st)) return;          /* the router restarting at 3 AM is no reason to talk; trying to use T2 says why */
     announce_wifi_error();
 }
 
@@ -596,8 +636,10 @@ static void handle_core_json(const char *json_str)
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(root, "id"));
         t2_status_t now;
         t2_status_get(&now);
-        /* The tick means an agent needs the user. Quiet, night and mute mean lights only. */
-        if (id && strcmp(id, "tick") == 0 && (now.quiet_mode || now.night_mode || now.muted)) id = NULL;
+        /* The tick means an agent needs the user, and "unasked" that one finished: lights only while T2 should be
+         * quiet. The user wouldn't hear about a tick with the mic muted either: they can't answer. */
+        const bool tick = id && strcmp(id, "tick") == 0;
+        if ((tick && now.muted) || ((tick || cJSON_IsTrue(cJSON_GetObjectItem(root, "unasked"))) && hush(&now))) id = NULL;
         if (id) {
             if (strcmp(id, "wake") == 0)       t2_audio_play_sound(T2_SOUND_WAKE);
             else if (strcmp(id, "error") == 0) t2_audio_play_sound(T2_SOUND_ERROR);
@@ -740,6 +782,7 @@ static void conductor_task(void *arg)
         bool got = xQueueReceive(s_ev_q, &ev, pdMS_TO_TICKS(250)) == pdTRUE;
         expire_quiet_turn();
         expire_lone_listening();
+        expire_talking();
         check_wifi_failure_announcement();
         if (s_recording && esp_timer_get_time() >= s_recording_until_us) {
             set_recording_mode(false, 0);
@@ -816,8 +859,8 @@ static void conductor_task(void *arg)
                     t2_link_send_stop(false);
                     t2_status_set_state(T2_STATE_IDLE);
                     t2_leds_notify_change();
-                } else if (st.task_state == T2_TASK_READY ||
-                           (st.state == T2_STATE_IDLE && t2_leds_strip_finished())) {
+                } else if ((st.state == T2_STATE_IDLE || st.state == T2_STATE_ERROR) &&
+                           (st.task_state == T2_TASK_READY || t2_leds_strip_finished())) {
                     /* Tap Action to hear waiting agent updates and clear the glow */
                     t2_link_send_read_held();
                 } else if (st.state == T2_STATE_LISTENING) {
@@ -915,13 +958,12 @@ static void conductor_task(void *arg)
             }
 
             case EV_LINK_CHANGED: {
+                static bool was_usb = false;
+                const bool usb = t2_usb_link_is_active();
                 bool core_up = t2_link_is_connected();
                 t2_status_set_network(t2_wifi_is_connected(), core_up);
-                if (!core_up) {
-                    s_quiet_wake_us = 0;
-                    t2_audio_set_streaming(false, false, 0);
-                    t2_status_set_live(false, false);
-                }
+                if (!core_up || usb != was_usb) end_conversation();
+                was_usb = usb;
                 if (s_recording && !t2_usb_link_is_active()) {
                     set_recording_mode(false, 0);
                     ESP_LOGW(TAG, "USB Link lost; recording stopped");

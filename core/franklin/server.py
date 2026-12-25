@@ -979,9 +979,9 @@ class T2DeviceSession:
             await self._chime(status == "failed")
 
     async def _chime(self, failed: bool) -> None:
-        """An agent finished. In quiet and night mode its light says so by itself."""
+        """An agent finished. In quiet and night mode, or with T2's lights off, its light says so by itself."""
         if not (self.quiet_mode or self.night_mode):
-            await self.send_json({"type": "sound", "id": "error" if failed else "done"})
+            await self.send_json({"type": "sound", "id": "error" if failed else "done", "unasked": True})
 
     async def _agent_started(self, name: str, job_key: str | None = None) -> float:
         """A coding agent took a task: T2 shows its working animation until the agent pings back
@@ -2370,6 +2370,8 @@ class T2DeviceSession:
 
         elif t == "elsewhere":
             self._elsewhere = True
+            if self._provider is not None:      # its mic goes to that computer's Core from here on
+                await self._close_duplex("elsewhere", enter_standby=False)
 
         elif t == "barge_in":
             log.info("T2 barge-in (%s): it stopped playback", msg.get("source", "?"))

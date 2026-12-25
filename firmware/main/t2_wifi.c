@@ -324,13 +324,21 @@ static void portal_timeout_task(void *arg)
 
 static esp_err_t http_post_save(httpd_req_t *req)
 {
-    char body[512] = {0};
-    int len = httpd_req_recv(req, body, sizeof(body) - 1);
-    if (len <= 0) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty body");
+    char body[1024] = {0};      /* a long password and Core address, percent-encoded, don't fit in 512 */
+    size_t len = 0;
+    if (req->content_len >= sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "That's too long");
         return ESP_FAIL;
     }
-    body[len] = '\0';
+    while (len < req->content_len) {
+        int got = httpd_req_recv(req, body + len, req->content_len - len);
+        if (got <= 0) break;
+        len += (size_t)got;
+    }
+    if (len == 0 || len < req->content_len) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "The form didn't arrive in one piece");
+        return ESP_FAIL;
+    }
 
     t2_config_t cfg;
     t2_config_get(&cfg);
@@ -524,6 +532,7 @@ esp_err_t t2_wifi_start_setup_portal(void)
     }
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
+    hcfg.stack_size = 6144;         /* http_post_save holds the form and the settings, and writes to flash */
     if (httpd_start(&s_httpd, &hcfg) == ESP_OK) {
         const httpd_uri_t u_root = { .uri = "/",     .method = HTTP_GET,  .handler = http_get_root };
         const httpd_uri_t u_save = { .uri = "/save", .method = HTTP_POST, .handler = http_post_save };

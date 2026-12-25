@@ -41,6 +41,7 @@ static const char *TAG = "t2_timers";
 #define LATE_TIMER_S    (10 * 60)
 #define SAY_RETRY_US    (45 * 1000000LL)        /* asked Core, but it never said it */
 #define SAY_WAIT_US     (3 * 1000000LL)         /* no Core yet */
+#define RING_MIN_VOL    30                      /* turned down for the evening, the alarm would be a surprise */
 
 /* What goes to flash */
 typedef struct {
@@ -84,6 +85,19 @@ int t2_timers_kind_from(const char *name)
         if (strcmp(name, KINDS[i]) == 0) return i;
     }
     return -1;
+}
+
+/* A label that filled its space may end in the middle of a letter like ’. Core takes that for a broken connection and
+ * hangs up, every time T2 comes back. */
+static void trim_label(char *label)
+{
+    const size_t len = strlen(label);
+    size_t i = len;
+    while (i > 0 && ((unsigned char)label[i - 1] & 0xC0) == 0x80) i--;
+    if (i == 0) return;
+    const unsigned char lead = (unsigned char)label[i - 1];
+    const size_t bytes = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+    if (i - 1 + bytes > len) label[i - 1] = '\0';
 }
 
 /* Unix time in microseconds, or 0 if the clock was never set */
@@ -131,6 +145,7 @@ static void load(void)
         for (size_t i = 0; i < n; i++) {
             s_slots[i].s = s_save_buf[i];
             s_slots[i].s.label[LABEL_MAX - 1] = '\0';
+            trim_label(s_slots[i].s.label);
             /* Set before the clock was, then the power went: there's no telling when it was due */
             s_slots[i].active = s_slots[i].s.at > 0 && s_slots[i].s.kind < T2_KIND_COUNT;
             if (s_slots[i].s.id >= s_next_id) s_next_id = s_slots[i].s.id + 1;
@@ -258,6 +273,7 @@ static void timers_task(void *arg)
             /* Core may say "idle" meanwhile, for a wake that turned out to be the alarm's own beeps */
             t2_status_t st;
             t2_status_get(&st);
+            if (started && st.volume_pct < RING_MIN_VOL) t2_audio_set_volume(RING_MIN_VOL);  /* until it stops, or Vol- */
             if (started || st.state == T2_STATE_IDLE) {
                 t2_status_set_state(T2_STATE_ALARM);
                 t2_leds_notify_change();
@@ -276,9 +292,10 @@ static void timers_task(void *arg)
                 last_chime_us = now;
                 t2_audio_play_sound(alarm_ring ? T2_SOUND_ALARM : T2_SOUND_TIMER);
             }
-        } else if (was_ringing) {                   /* rang itself out */
+        } else if (was_ringing) {                   /* stopped, or rang itself out */
             t2_status_t st;
             t2_status_get(&st);
+            t2_audio_set_volume(st.volume_pct);
             if (st.state == T2_STATE_ALARM) t2_status_set_state(T2_STATE_IDLE);
             t2_leds_notify_change();
         }
@@ -331,6 +348,7 @@ bool t2_timers_add(t2_timer_kind_t kind, const char *label, int seconds, int64_t
         if (seconds > 0) slot->due_us = now + (int64_t)seconds * 1000000LL;
         strlcpy(slot->s.label, (label && label[0]) ? label : (kind == T2_KIND_ALARM ? "Alarm" : "Timer"),
                 sizeof(slot->s.label));
+        trim_label(slot->s.label);
         ESP_LOGI(TAG, "Added %s '%s' (%d s)", KINDS[kind], slot->s.label, (int)slot->s.total_s);
         save_locked();
     }

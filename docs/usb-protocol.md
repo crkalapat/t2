@@ -122,9 +122,13 @@ have heard one it sends `duck` with `on: true`, and T2 turns itself down 18 dB u
 or 1.5 s later. If the voice is still there, Core sends `audio_stop`. T2 says it can do this with `duck: true`
 in `hello`.
 
-T2 sends `elsewhere` over Wi-Fi as USB Link takes over. That Core stays connected, but no longer ticks or speaks
-up when an agent needs the user; the next `hello` ends it. T2 skips the `tick` sound in quiet and night mode and
-while muted. `hello` also carries `night`.
+T2 sends `elsewhere` over Wi-Fi as USB Link takes over. That Core stays connected, but ends the conversation it was in
+and no longer ticks or speaks up when an agent needs the user; the next `hello` ends it. T2 also ends a conversation by
+itself when it loses its Core or gets another one. `hello` also carries `night`.
+
+A `sound` with `unasked: true` says an agent finished. T2 skips it, and the `tick` for an agent that needs the user,
+in quiet and night mode and while its lights are off; the `tick` also while muted. It doesn't announce lost Wi-Fi then
+either.
 
 `timing` reports what only T2 can see, for `core/t2_bench.py --timings`: `wake_to_light` (`how`: `instant` or
 `checked`) and `interrupt_to_silence` (`how`: `talking` or `name`), both with `ms`; and after each reply
@@ -157,12 +161,13 @@ answers `hello` with `time` (`unix`, and `tz`, the user's time zone as a POSIX r
 
 An alarm or timer rings for up to 10 minutes; saying T2's name or tapping Action stops it. Its beeps can sound like
 the name, so T2 sends `wake` with `barge_in: true` and keeps ringing until `wake_accept`. Anything going off turns the
-lights back on if they were off.
+lights back on if they were off. With the volume under 30%, it starts ringing at 30%. T2 keeps 79 bytes of a label.
 
 `set_lights` with `mode: "off"` carries `until`, the Unix time T2 turns them back on by itself: sunrise where the user
 is, but never before 6 AM (without it, T2 uses 6 AM). After a conversation that wasn't about the lights, Core sends
 `mode: "on"` with `if_off: true`, which leaves a night light alone. `hello` says what the `lights` are: `on`, `night`
-or `off`.
+or `off`. While they're off, nothing shows at rest: not the agents' lights, a running timer or the mute color. What
+agents did meanwhile is there when the lights come back.
 
 `wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
 port is in Mode B. `config_update` takes the same fields as `t2cfg set` except `volume`

@@ -163,7 +163,7 @@ async def test_no_chime_in_quiet_or_night_mode(mode):
     if mode:
         setattr(session, mode, True)
     await session._announce_finish("done", "codex")
-    assert len(session.ws.json_sent("sound")) == (0 if mode else 1)
+    assert session.ws.json_sent("sound") == ([] if mode else [{"type": "sound", "id": "done", "unasked": True}])
 
 
 def test_a_long_reminder_is_cut_between_letters():
@@ -233,3 +233,14 @@ async def test_t2_is_attached_again_right_after_the_computer_wakes(monkeypatch):
     await eventually(lambda: port.closed, timeout=0.5)
     with pytest.raises(StopAsyncIteration):
         await anext(link)
+
+
+@pytest.mark.asyncio
+async def test_plugging_t2_into_a_computer_ends_the_conversation_here():
+    """Its mic goes to that computer's Core, so this one would talk on to nobody and then switch T2's mic off."""
+    provider = FakeProvider()
+    session = make_session(mode="duplex", providers=[provider])
+    assert await session._start_duplex(follow_up=False)
+    await session.handle_json({"type": "elsewhere"})
+    assert session._provider is None and provider.close_reasons == ["elsewhere"]
+    assert session.ws.json_sent("live")[-1]["active"] is False
