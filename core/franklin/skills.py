@@ -29,10 +29,54 @@ log = logging.getLogger("franklin.skills")
 WMO_CODES = {
     0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
     45: "foggy", 48: "icy fog", 51: "light drizzle", 53: "drizzle", 55: "heavy drizzle",
-    61: "light rain", 63: "rain", 65: "heavy rain", 71: "light snow", 73: "snow",
-    75: "heavy snow", 80: "rain showers", 81: "moderate rain showers", 82: "heavy showers",
+    56: "light freezing drizzle", 57: "freezing drizzle",
+    61: "light rain", 63: "rain", 65: "heavy rain", 66: "light freezing rain", 67: "freezing rain",
+    71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains",
+    80: "rain showers", 81: "moderate rain showers", 82: "heavy showers", 85: "snow showers", 86: "heavy snow showers",
     95: "thunderstorms", 96: "thunderstorms with hail", 99: "severe thunderstorms",
 }
+FORECAST_DAYS = 14
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+_WEATHER = re.compile(r"\b(weather|temperature|forecast|how (?:hot|cold|warm) (?:is|will)|is it going to (?:rain|snow)|will it (?:rain|snow)|"
+                      r"(?:need|bring|take) an umbrella)\b")
+# Work for an agent, or a question about something else that has a temperature
+_NOT_THE_WEATHER = re.compile(
+    r"\b(apps?|websites?|web ?sites?|pages?|code|repo|repository|projects?|scripts?|bugs?|widgets?|buttons?|components?|functions?|api|"
+    r"e ?-?mails?|text|send|message|cook\w*|bak(?:e|ed|ing)|roast\w*|grill\w*|oven|fridge|freezer|pool|water|boil\w*|melt\w*|cpu|gpu|"
+    r"fever|body|research|compare|history|historical|climate|average|calendar|spreadsheet)\b")
+_NOT_A_PLACE = re.compile(
+    r"(?:the|a|an|my|our|this|that|these|about|around|case|celsius|fahrenheit|degrees|general|today|tomorrow|tonight|now|next|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)day|weekend|week|me|us|\d.*|\w+ (?:minutes?|hours?|days?|weeks?))(?:\s.*)?")
+_AFTER_A_PLACE = re.compile(r"\s+(?:today|tomorrow|tonight|right now|now|this|next|on|at|for|like|please|is|will|be|going|or|and)\b.*$")
+_A_BIT = r"(?: (?:a (?:little|bit|lot|notch|touch|little bit)|some|more|please|for me))*"
+_LOUDER = re.compile(r"(?:turn (?:it |yourself |(?:the |your )?(?:volume|sound) )?up|turn up (?:the|your) (?:volume|sound)|(?:the )?volume up|"
+                     r"(?:raise|increase) (?:the|your) volume|speak up|(?:be |talk |speak |go )?(?:a (?:little |bit |lot )+)?louder)" + _A_BIT)
+_QUIETER = re.compile(r"(?:turn (?:it |yourself |(?:the |your )?(?:volume|sound) )?down|turn down (?:the|your) (?:volume|sound)|(?:the )?volume down|"
+                      r"(?:lower|decrease|reduce) (?:the|your) volume|(?:be |talk |speak |go )?(?:a (?:little |bit |lot )+)?(?:quieter|softer))" + _A_BIT)
+
+
+def place_in(text: str) -> str:
+    """The place a weather question names: "will it rain in the morning in Austin" is about Austin."""
+    for part in re.split(r"\b(?:in|for|at|near)\b", text)[1:]:
+        place = _AFTER_A_PLACE.sub("", f"{part} ").strip(" '-")
+        if place and not _NOT_A_PLACE.fullmatch(place):
+            return place
+    return ""
+
+
+def day_in(text: str) -> str:
+    """The day a question is about, as YYYY-MM-DD, or "" for today."""
+    today = local_now().date()
+    if re.search(r"\bday after tomorrow\b", text):
+        ahead = 2
+    elif re.search(r"\btomorrow\b", text):
+        ahead = 1
+    elif m := re.search(r"\b(next )?(" + "|".join(WEEKDAYS) + r"|weekend)\b", text):
+        ahead = (WEEKDAYS.index(m[2].replace("weekend", "saturday")) - today.weekday()) % 7 or (7 if m[1] else 0)
+    else:
+        return ""
+    return (today + dt.timedelta(days=ahead)).isoformat() if ahead else ""
 
 NUM_WORDS = {
     "a": 1, "an": 1, "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
@@ -276,10 +320,18 @@ class LocalSkills:
 
     # ── Structured tool entry points (used by Gemini Live / OpenAI tools / classic match) ──
 
-    async def get_weather(self, location: str = "") -> SkillResult:
+    async def get_weather(self, location: str = "", date: str = "") -> SkillResult:
+        """Right now and today, or the forecast for `date` (YYYY-MM-DD)."""
         loc = (location or self.location).strip()
         if not loc:
-            return SkillResult(True, "I don't have a location set yet. Tell me your city in config.toml.")
+            return SkillResult(True, "I don't have a location set yet. Tell me which city.")
+        try:
+            day = dt.date.fromisoformat(date.strip()) if date.strip() else None
+        except ValueError:
+            day = None
+        ahead = max(0, (day - local_now().date()).days) if day else 0
+        if ahead >= FORECAST_DAYS:
+            return SkillResult(True, "I can only see the weather about two weeks ahead.")
         try:
             async with httpx.AsyncClient(timeout=6.0, transport=self._transport) as client:
                 if loc.lower() in self._geo_cache:
@@ -306,26 +358,39 @@ class LocalSkills:
                         "latitude": lat,
                         "longitude": lon,
                         "current": "temperature_2m,weather_code,wind_speed_10m",
-                        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
                         "temperature_unit": temp_unit,
                         "wind_speed_unit": wind_unit,
                         "timezone": "auto",
-                        "forecast_days": 1,
+                        "forecast_days": ahead + 1,
                     },
                 )
                 wr.raise_for_status()
                 data = wr.json()
-                cur = data.get("current", {})
-                daily = data.get("daily", {})
-                temp = round(cur.get("temperature_2m", 0))
-                cond = WMO_CODES.get(int(cur.get("weather_code", 0)), "clear")
-                hi = round((daily.get("temperature_2m_max") or [temp])[0])
-                lo = round((daily.get("temperature_2m_min") or [temp])[0])
-                rain = (daily.get("precipitation_probability_max") or [0])[0]
-                u_str = "degrees"
-                reply = f"It's {temp} {u_str} and {cond} in {display}, with a high of {hi} and a low of {lo}."
+                cur = data.get("current") or {}
+                daily = data.get("daily") or {}
+
+                def that_day(what: str):
+                    values = daily.get(what) or []
+                    return values[ahead] if ahead < len(values) else None
+
+                hi, lo, rain = that_day("temperature_2m_max"), that_day("temperature_2m_min"), that_day("precipitation_probability_max")
+                range_ = f"a high of {round(hi)} and a low of {round(lo)}" if hi is not None and lo is not None else ""
+                if ahead:
+                    if not range_:
+                        return SkillResult(True, f"I couldn't get the forecast for {display}.")
+                    when = "Tomorrow" if ahead == 1 else day.strftime("%A" if ahead < 7 else "%A, %B %-d")
+                    cond = WMO_CODES.get(that_day("weather_code"), "")
+                    reply = f"{when} in {display}: {cond + ', with ' if cond else ''}{range_}."
+                else:
+                    code = cur.get("weather_code")
+                    cond = WMO_CODES.get(code, "")
+                    looks = f" {'and' if code <= 48 else 'with'} {cond}" if cond else ""
+                    reply = f"It's {round(cur['temperature_2m'])} degrees{looks} in {display}{', with ' + range_ if range_ else ''}."
                 if rain and rain >= 30:
-                    reply += f" About a {rain} percent chance of rain."
+                    snow = "snow" in cond
+                    a = "an" if 80 <= rain < 90 else "a"
+                    reply += f" About {a} {rain} percent chance of {'snow' if snow else 'rain'}."
                 return SkillResult(True, reply)
         except Exception as e:
             log.warning("weather lookup failed: %s", e)
@@ -451,10 +516,8 @@ class LocalSkills:
             return SkillResult(True, f"Today is {now.strftime('%A, %B %-d')}.")
 
         # Weather (local or specific city)
-        if re.search(r"\b(weather|temperature|forecast|how hot|how cold|is it going to rain|will it rain)\b", t):
-            m_city = re.search(r"\bin ([a-z][a-z\s]{1,30}?)(?: today| tomorrow| right now|$)", t)
-            city = m_city.group(1).strip() if m_city else ""
-            return await self.get_weather(city)
+        if _WEATHER.search(t) and not _NOT_THE_WEATHER.search(t):
+            return await self.get_weather(place_in(t), day_in(t))
 
         if schedule is not None:
             found = self._match_schedule(t, schedule)
@@ -505,14 +568,15 @@ class LocalSkills:
                     return self.set_reminder(what, secs)
 
         # Volume
-        if re.search(r"\b(turn (it |the volume )?up|volume up|louder)\b", t):
+        if _LOUDER.fullmatch(core):
             return self.set_volume(current_volume + 15)
-        if re.search(r"\b(turn (it |the volume )?down|volume down|quieter|softer)\b", t):
+        if _QUIETER.fullmatch(core):
             return self.set_volume(current_volume - 15)
-        m_vol = re.search(r"\bvolume(?: to)? (\d{1,3})\b", t)
+        m_vol = re.search(r"\bvolume(?: (?:to|at))? (\d{1,3})\b", t)
         if m_vol:
             v = int(m_vol.group(1))
-            return self.set_volume(v * 10 if v <= 10 else v)
+            percent = re.search(rf"\b{v}\s*(?:%|percent\b)", text.lower())
+            return self.set_volume(v if percent or v > 10 else v * 10)      # "volume 5" is halfway
 
         # Quiet mode & Night mode
         if re.search(r"\bquiet mode on\b|\bturn on quiet mode\b", t):

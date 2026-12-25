@@ -153,7 +153,12 @@ def test_team_room_and_coder_come_from_junto_settings(monkeypatch):
     # Without a Default coding agent in Junto, Core falls back to its env/default.
     JuntoClient._t2 = {**JuntoClient._t2, "default_coding_agent": None, "team_room": None}
     assert client.team_room() == "Env Room"
-    assert client.team_coder() == "envcoder"
+    # ...if that one is in Junto and T2 may talk to it; else a coding agent that is
+    assert client.team_coder() == "claude-code"
+    monkeypatch.setenv("JUNTO_CODER", "fx")
+    assert client.team_coder() == "claude-code"
+    JuntoClient._t2 = {**JuntoClient._t2, "agents_allowed": None}
+    assert client.team_coder() == "fx"
 
 
 @pytest.mark.asyncio
@@ -494,3 +499,132 @@ async def test_a_late_answer_survives_the_mac_sleeping(monkeypatch):
     assert "still working" in await client.ask_agent_dm(DOT, "Look it up")
     await asyncio.gather(*JuntoClient._late)
     assert late == [("Dot", "Done.")]
+
+
+# ── Found by reading it end to end (2026-12-24) ──────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, spoken", [("", "There is a picture in Junto."),
+                                          ("Here it is.", "Here it is.\n\nThere is a picture in Junto.")])
+async def test_dot_answering_with_a_picture_is_an_answer(monkeypatch, body, spoken):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+
+    def handler(request):
+        if request.url.path.endswith("/rooms"):
+            return httpx.Response(200, json=[ROOM])
+        if request.method == "POST":
+            return httpx.Response(201, json={"seq": 10, "id": "m-10"})
+        return httpx.Response(200, json=[{"seq": 11, "sender_type": "agent", "sender_agent_id": "a-dot", "body": body,
+                                          "attachments": [{"mime": "image/png"}]}])
+
+    client = JuntoClient(JuntoCfg(timeout_s=1), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.01)
+    assert await client.ask("Send me the chart") == spoken
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask", ["ask_dot", "ask_agent"])
+async def test_a_link_that_drops_for_a_moment_does_not_lose_the_answer(monkeypatch, ask):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    polls = 0
+
+    def handler(request):
+        nonlocal polls
+        if request.url.path.endswith("/rooms"):
+            return httpx.Response(200, json=[ROOM])
+        if request.method == "POST":
+            return httpx.Response(201, json={"seq": 10, "id": "m-10"})
+        polls += 1
+        if polls < 4:
+            raise httpx.ConnectError("All connection attempts failed")
+        return httpx.Response(502) if polls == 4 else httpx.Response(200, json=[
+            {"seq": 11, "sender_type": "agent", "sender_agent_id": "a-dot", "body": "Friday."}])
+
+    client = JuntoClient(JuntoCfg(timeout_s=2), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.01)
+    dot = {"id": "a-dot", "handle": "dot", "name": "Dot", "kind": "chatgpt"}
+    assert await (client.ask("When?") if ask == "ask_dot" else client.ask_agent_dm(dot, "When?")) == "Friday."
+
+
+@pytest.mark.asyncio
+async def test_a_link_that_stays_down_says_so(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr("franklin.junto.REACH_FOR_S", 0.05)
+
+    def handler(request):
+        if request.url.path.endswith("/rooms"):
+            return httpx.Response(200, json=[ROOM])
+        if request.method == "POST":
+            return httpx.Response(201, json={"seq": 10, "id": "m-10"})
+        raise httpx.ConnectError("All connection attempts failed")
+
+    client = JuntoClient(JuntoCfg(timeout_s=5), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.01)
+    with pytest.raises(JuntoError) as failed:
+        await client.ask("When?")
+    assert "reach Junto on your computer" in plain_failure(failed.value)
+
+
+@pytest.mark.asyncio
+async def test_dots_chat_is_found_again_after_reconnecting_it(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    room, posted = dict(ROOM), []
+
+    def handler(request):
+        if request.url.path.endswith("/rooms"):
+            return httpx.Response(200, json=[room])
+        if request.method == "POST":
+            posted.append(request.url.path)
+            return httpx.Response(201, json={"seq": 10, "id": "m-10"})
+        return httpx.Response(200, json=[{"seq": 11, "sender_type": "agent", "sender_agent_id": room["members"][0]["agent"]["id"], "body": "Yes."}])
+
+    client = JuntoClient(JuntoCfg(timeout_s=1), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.01)
+    assert await client.ask("There?") == "Yes."
+    room = {**ROOM, "id": "r2", "members": [{"agent": {"id": "a-dot-2", "handle": "dot"}}]}
+    assert await client.ask("Still there?") == "Yes."
+    assert posted == ["/api/v1/rooms/r1/messages", "/api/v1/rooms/r2/messages"]
+
+
+def test_t2_only_offers_agents_it_may_ask(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+    assert client.personal_agent() == "Dot"                         # Junto hasn't said who there is
+    JuntoClient._t2 = {"agents": _agents(), "agents_allowed": None}
+    assert client.personal_agent() == "Dot"
+    JuntoClient._t2 = {"agents": _agents(), "agents_allowed": ["fx"]}
+    assert client.personal_agent() == ""
+    JuntoClient._t2 = {"agents": _agents()[:2], "agents_allowed": None}
+    assert client.personal_agent() == ""
+
+
+@pytest.mark.asyncio
+async def test_the_team_leaves_out_agents_t2_may_not_ask(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    JuntoClient._t2 = {"agents": _agents(), "agents_allowed": ["fx"]}
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    with pytest.raises(JuntoError) as refused:
+        await client.ask_team("", "what is due?")
+    assert "turned off for T2" in plain_failure(refused.value)
+
+
+def test_claude_is_not_claude_duet(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+    JuntoClient._t2 = {"agents": [
+        {"id": "1", "handle": "duet", "name": "Claude Duet", "kind": "duet"},
+        {"id": "2", "handle": "claude", "name": "Claude Code", "kind": "claude-code"}]}
+    assert client.find_agent("Claude")["id"] == "2"
+    assert client.find_agent("claude duet")["id"] == "1" and client.find_agent("Claude D")["id"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_what_changed_while_the_link_was_down_is_caught_up(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    agents = [{"id": "1", "handle": "a", "status": "working"}, {"id": "2", "handle": "b", "status": "online"},
+              {"id": "3", "handle": "c", "status": "error"}, {"id": "4", "handle": "d", "status": "offline"},
+              {"id": "5", "handle": "e", "status": "blocked"}]
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(lambda r: httpx.Response(200, json=agents)))
+    said = []
+
+    async def on_status(agent, status):
+        said.append((agent["handle"], status))
+
+    await client._catch_up(on_status)
+    assert said == [("a", "started"), ("b", "done"), ("c", "failed"), ("d", "idle")]

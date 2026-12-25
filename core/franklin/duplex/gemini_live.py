@@ -18,7 +18,7 @@ from websockets.exceptions import ConnectionClosed
 
 from ..audio_util import StreamingPCM16Resampler
 from ..config import GeminiLiveCfg
-from .base import DuplexEvent, DuplexProvider, SessionContext, build_system_instructions
+from .base import DuplexEvent, DuplexProvider, SessionContext, build_system_instructions, closed_because
 
 log = logging.getLogger("franklin.duplex.gemini_live")
 
@@ -90,10 +90,13 @@ def _tool_declarations(agent_name: str, junto_agent: str = "", other_agents: lis
         "functionDeclarations": extra + (_request_tools() if can_decide else []) + [
             {
                 "name": "get_weather",
-                "description": "Get current weather and today's forecast for a city (or the user's default city).",
+                "description": "The weather right now and today, or the forecast for one day up to two weeks ahead, in a city (or the user's own).",
                 "parameters": {
                     "type": "OBJECT",
-                    "properties": {"location": {"type": "STRING", "description": "City name, empty for default"}},
+                    "properties": {
+                        "location": {"type": "STRING", "description": "City name, empty for the user's own"},
+                        "date": {"type": "STRING", "description": "YYYY-MM-DD, only for another day than today"},
+                    },
                 },
             },
             {
@@ -471,7 +474,7 @@ class GeminiLiveProvider(DuplexProvider):
 
         except ConnectionClosed as e:
             if not self._closing:
-                yield DuplexEvent(kind="closed", reason=f"connection_closed:{e.code}")
+                yield DuplexEvent(kind="closed", reason=closed_because(e))
         finally:
             self._ready = False
             # Do not mark the provider closed before the server's close() call.

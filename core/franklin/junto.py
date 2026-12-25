@@ -44,6 +44,9 @@ STATUS_SETTLE_S = 1.5     # an agent that starts its next run this soon never lo
 JUNTO_GONE_S = 90.0       # Junto unreachable this long: stop showing its agents as working
 
 
+Seconds = "float | None | Callable[[], float | None]"     # fixed, or asked again each time
+
+
 def _plain(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
@@ -142,16 +145,28 @@ class JuntoClient:
         want = re.sub(r"[^a-z0-9]", "", name.lower())
         if not want:
             return None
-        # "Claude" is the agent called Claude when there is one, not Claude Code with the handle @claude
-        for a in self._allowed_agents():
-            if re.sub(r"[^a-z0-9]", "", str(a.get("name", "")).lower()) == want:
-                return a
-        for a in self._allowed_agents():
-            keys = {re.sub(r"[^a-z0-9]", "", str(a.get(k, "")).lower()) for k in ("handle", "name", "kind")}
-            keys.discard("")
-            if want in keys or any(want.startswith(k) or k.startswith(want) for k in keys):
+        # "Claude" is the agent called Claude when there is one, not Claude Code with the handle @claude; and that one
+        # rather than Claude Duet, whose name only starts the same
+        agents = self._allowed_agents()
+        for field in ("name", "handle", "kind"):
+            for a in agents:
+                if _plain(a.get(field, "")) == want:
+                    return a
+        for a in agents:
+            keys = {_plain(a.get(k, "")) for k in ("handle", "name", "kind")} - {""}
+            if any(want.startswith(k) or k.startswith(want) for k in keys):
                 return a
         return None
+
+    def may_ask(self, handle: str) -> bool:
+        """Whether Junto has this agent and the user lets T2 talk to it. Yes while Junto hasn't said."""
+        if not JuntoClient._t2.get("agents"):
+            return True
+        return any(_plain(a.get("handle", "")) == _plain(handle) for a in self._allowed_agents())
+
+    def personal_agent(self) -> str:
+        """The personal agent (Dot) T2 can ask by name, or "" without one."""
+        return self.cfg.agent_name if self.enabled and self.may_ask(self.cfg.agent_handle) else ""
 
     def default_agent(self) -> dict | None:
         """The Junto agent T2 sends general requests to, or None for Franklin's own agent."""
@@ -176,8 +191,10 @@ class JuntoClient:
     def team_coder(self) -> str:
         """The coding agent handle for team requests (set in Junto, else JUNTO_CODER, else fx)."""
         agent = self.default_coding_agent()
-        handle = str((agent or {}).get("handle") or "").strip().lstrip("@").lower()
-        return handle or os.environ.get("JUNTO_CODER", "fx").strip().lstrip("@").lower() or "fx"
+        usual = os.environ.get("JUNTO_CODER", "fx").strip().lstrip("@").lower() or "fx"
+        if agent is None and not self.may_ask(usual):       # not in this Junto, or off limits for T2
+            agent = next((a for a in self._allowed_agents() if a.get("kind") in CODING_KINDS), None)
+        return str((agent or {}).get("handle") or "").strip().lstrip("@").lower() or usual
 
     def light_strips(self) -> list[dict]:
         """Agents assigned to sides of T2's ring: [{slot 0..3, handle, name, color}]."""
@@ -426,6 +443,10 @@ class JuntoClient:
                     log.info("Following Junto's agents")
                     lost_at, wait = None, 5.0
                     changed.set()
+                    try:
+                        await self._catch_up(on_status)
+                    except (httpx.HTTPError, ValueError) as e:
+                        log.warning("Couldn't check what Junto's agents are doing: %s", e)
                     async for raw in ws:
                         await self._follow_status(raw, settling, on_status)
                         # A request that expires has no event of its own, but its agent's status changes
@@ -449,6 +470,19 @@ class JuntoClient:
                 await on_gone()
             await asyncio.sleep(wait)
             wait = min(30.0, wait * 1.5)
+
+    async def _catch_up(self, on_status: Callable[[dict, str], Awaitable[None]]) -> None:
+        """What Junto's agents are doing now. Nothing says what changed while the link was down, and an agent that
+        finished just then went on looking busy on T2 for good."""
+        async with self._client() as http:
+            r = await http.get("/agents")
+            r.raise_for_status()
+        for agent in r.json():
+            status = agent.get("status")
+            if status == "working":
+                await on_status(agent, "started")
+            elif status != "blocked":
+                await on_status(agent, {"error": "failed", "offline": "idle"}.get(status, "done"))
 
     async def _follow_status(self, raw: str | bytes, settling: dict[str, asyncio.Task],
                              on_status: Callable[[dict, str], Awaitable[None]]) -> None:
@@ -686,9 +720,8 @@ class JuntoClient:
 
     async def _find_room(self, http: httpx.AsyncClient,
                          on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> None:
+        """Looked up every time: the user may have disconnected it in Junto and connected it again since."""
         r = await self._rooms(http, on_progress)
-        if self._room_id:
-            return
         if r.status_code == 401:
             raise JuntoError("Junto rejected Core's device token")
         r.raise_for_status()
@@ -733,54 +766,28 @@ class JuntoClient:
             after = int(posted["seq"])
             room_id, message_id = str(self._room_id), str(posted.get("id") or "")
 
-            with self._waiting_aloud(room_id) as heard:
-                started = time.monotonic()
-                reply_settle_s = self._settle_s if settle_s is None else max(0.0, settle_s)
-                replies: dict[int, str] = {}
-                last_new = 0.0
-                while True:
-                    await asyncio.sleep(self._poll_s)
-                    now = time.monotonic()
-                    # With a correction on its way too, the answer to both can take the whole while
-                    patience_s = None if self._followup_in_flight else self._patience()
-                    if now - started > (self.cfg.timeout_s if patience_s is None else patience_s):
-                        if replies:
-                            break
-                        if self._patience() is not None:
-                            said = self._still_working(self.cfg.agent_name)
-                            agent = {"id": self._agent_id, "name": self.cfg.agent_name, "handle": self.cfg.agent_handle}
-                            entry = self.record("agent", request=request, reply=said, agent=agent, status="handoff",
-                                                room_id=room_id, message_id=message_id)
-                            self._followup_in_flight = False
-                            self._answer_later(agent, room_id, after, self.cfg.agent_handle, entry)
-                            return said
-                        error = JuntoError(f"@{self.cfg.agent_handle} didn't answer within {self.cfg.timeout_s:.0f} s")
-                        self.record("agent", request=request, reply=str(error),
-                                    agent={"name": self.cfg.agent_name, "handle": self.cfg.agent_handle},
-                                    status="failed", room_id=room_id, message_id=message_id)
-                        raise error
-                    if on_progress is not None:
-                        await on_progress(f"Waiting for {self.cfg.agent_handle}", min(0.9, 0.15 + (now - started) / 90.0))
-                    # A small last-20 window can hide a reply behind unrelated room traffic. Keep a
-                    # larger safety margin while continuing to select only this agent's new messages.
-                    r = await http.get(f"/rooms/{self._room_id}/messages", params={"limit": 100})
-                    r.raise_for_status()
-                    for m in r.json():
-                        if (int(m.get("seq", 0)) > after and m.get("sender_type") == "agent"
-                                and m.get("sender_agent_id") == self._agent_id
-                                and not m.get("streaming") and str(m.get("body", "")).strip()
-                                and int(m["seq"]) not in replies):
-                            replies[int(m["seq"])] = str(m["body"]).strip()
-                            last_new = now
-                    quiet_s = self.cfg.timeout_s if self._followup_in_flight else reply_settle_s
-                    if replies and now - last_new >= quiet_s:
-                        break
-                heard(max(replies))
-            self._followup_in_flight = False
-            answer = "\n\n".join(replies[k] for k in sorted(replies))
-            self.record("agent", request=request, reply=answer,
-                        agent={"name": self.cfg.agent_name, "handle": self.cfg.agent_handle},
-                        status="done", room_id=room_id, message_id=message_id)
+            agent = {"id": self._agent_id, "name": self.cfg.agent_name, "handle": self.cfg.agent_handle}
+            try:
+                # With a correction on its way too, the answer to both can take the whole while
+                answer = await self._wait_reply(
+                    http, room_id, self._agent_id, after, self.cfg.agent_handle, on_progress,
+                    patience_s=lambda: self.cfg.timeout_s if self._followup_in_flight else self._patience(),
+                    settle_s=lambda: self.cfg.timeout_s if self._followup_in_flight else settle_s)
+                if answer is None and self._patience() is None:
+                    raise JuntoError(f"@{self.cfg.agent_handle} didn't answer within {self.cfg.timeout_s:.0f} s")
+            except Exception as e:
+                self.record("agent", request=request, reply=str(e), agent=agent, status="failed",
+                            room_id=room_id, message_id=message_id)
+                raise
+            finally:
+                self._followup_in_flight = False
+            if answer is None:
+                said = self._still_working(self.cfg.agent_name)
+                entry = self.record("agent", request=request, reply=said, agent=agent, status="handoff",
+                                    room_id=room_id, message_id=message_id)
+                self._answer_later(agent, room_id, after, self.cfg.agent_handle, entry)
+                return said
+            self.record("agent", request=request, reply=answer, agent=agent, status="done", room_id=room_id, message_id=message_id)
             return answer
 
     @contextmanager
@@ -798,13 +805,13 @@ class JuntoClient:
     async def _wait_reply(self, http: httpx.AsyncClient, room_id: str, agent_id: str, after: int,
                           handle: str,
                           on_progress: Callable[[str, float], Awaitable[None]] | None,
-                          patience_s: float | None = None, poll_s: float | None = None,
-                          aloud: bool = True) -> str | None:
+                          patience_s: Seconds = None, poll_s: float | None = None,
+                          aloud: bool = True, settle_s: Seconds = None) -> str | None:
         """The agent's reply. With ``patience_s``, None when it hasn't answered by then."""
         if aloud:
             with self._waiting_aloud(room_id) as heard:
-                return await self._watch_replies(http, room_id, agent_id, after, handle, on_progress, patience_s, poll_s, heard)
-        return await self._watch_replies(http, room_id, agent_id, after, handle, on_progress, patience_s, poll_s, None)
+                return await self._watch_replies(http, room_id, agent_id, after, handle, on_progress, patience_s, poll_s, heard, settle_s)
+        return await self._watch_replies(http, room_id, agent_id, after, handle, on_progress, patience_s, poll_s, None, settle_s)
 
     @staticmethod
     def _spoken(message: dict) -> str:
@@ -818,18 +825,19 @@ class JuntoClient:
 
     async def _watch_replies(self, http: httpx.AsyncClient, room_id: str, agent_id: str, after: int, handle: str,
                              on_progress: Callable[[str, float], Awaitable[None]] | None,
-                             patience_s: float | None, poll_s: float | None,
-                             heard: Callable[[int], None] | None) -> str | None:
-        started = time.monotonic()
+                             patience_s: Seconds, poll_s: float | None,
+                             heard: Callable[[int], None] | None, settle_s: Seconds = None) -> str | None:
+        started = reached = time.monotonic()
         replies: dict[int, str] = {}
         last_new = 0.0
         while True:
             await asyncio.sleep(self._poll_s if poll_s is None else poll_s)
             now = time.monotonic()
-            if now - started > (self.cfg.timeout_s if patience_s is None else patience_s):
+            patience = patience_s() if callable(patience_s) else patience_s
+            if now - started > (self.cfg.timeout_s if patience is None else patience):
                 if replies:
                     break
-                if patience_s is not None:
+                if patience is not None:
                     return None
                 raise JuntoError(f"@{handle} didn't answer within {self.cfg.timeout_s:.0f} s")
             if heard is None:
@@ -840,12 +848,22 @@ class JuntoClient:
             if on_progress is not None:
                 await on_progress(f"Waiting for {handle}", min(0.9, 0.15 + (now - started) / 90.0))
             try:
-                r = await http.get(f"/rooms/{room_id}/messages", params={"limit": 20})
+                # Plenty, so other agents' messages in a busy room can't push the reply out of sight
+                r = await http.get(f"/rooms/{room_id}/messages", params={"limit": 100 if heard is not None else 20})
                 r.raise_for_status()
-            except httpx.HTTPError:
-                if heard is None:
-                    continue                    # Junto's Mac is asleep: the answer is there when it's back
-                raise
+                reached = now
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code < 500:
+                    raise                       # the chat is gone, or Core isn't welcome any more
+                continue
+            except httpx.TransportError as e:
+                # The message is in Junto already, so a link that drops for a moment changes nothing. For a late
+                # answer nobody is waiting: Junto's Mac may be asleep, and the answer is there when it's back.
+                if heard is None or time.monotonic() - reached < REACH_FOR_S:
+                    continue
+                if patience is not None:
+                    return None
+                raise JuntoError("Junto unreachable") from e
             for m in r.json():
                 if (int(m.get("seq", 0)) > after and m.get("sender_type") == "agent"
                         and m.get("sender_agent_id") == agent_id
@@ -853,7 +871,8 @@ class JuntoClient:
                         and int(m["seq"]) not in replies):
                     replies[int(m["seq"])] = self._spoken(m)
                     last_new = now
-            if replies and now - last_new >= self._settle_s:
+            settle = settle_s() if callable(settle_s) else settle_s
+            if replies and now - last_new >= (self._settle_s if settle is None else max(0.0, settle)):
                 break
         if heard is not None:
             heard(max(replies))
@@ -868,6 +887,9 @@ class JuntoClient:
         room_name = self.team_room()
         coder = self.team_coder()
         dot = self.cfg.agent_handle.lstrip("@").lower()
+        for handle, wanted in ((coder, coding_request), (dot, dot_request)):
+            if wanted and not self.may_ask(handle):
+                raise JuntoError(f"T2 can't ask @{handle}: it isn't in Junto, or it's turned off for T2 there")
         combined = " — ".join(part for part in (coding_request.strip(), dot_request.strip()) if part)
         async with self._client() as http:
             r = await self._rooms(http, on_progress)

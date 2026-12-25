@@ -14,6 +14,7 @@ from .clock import local_now
 from .skills import SkillResult, spoken_duration
 
 MAX_ITEMS = 16              # T2_TIMERS_MAX
+MAX_LABEL = 79              # LABEL_MAX there, in bytes, less its ending zero
 KINDS = ("timer", "alarm", "reminder")
 DAYS = ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
 EVERY_DAY, WEEKDAYS, WEEKENDS = 0b1111111, 0b0111110, 0b1000001
@@ -58,6 +59,15 @@ def _spoken_days(mask: int) -> str:
         return "every weekend"
     names = [name.capitalize() for bit, name in enumerate(DAYS) if mask & (1 << bit)]
     return "every " + _join(names) if names else ""
+
+
+def fits_on_t2(label: str) -> str:
+    """T2 cuts a longer label off by itself, and through the middle of a letter like ’ if that's where the room ends.
+    It then sends text that isn't text, and the connection drops, every time it reconnects."""
+    label = " ".join(label.split())
+    if len(label.encode()) <= MAX_LABEL:
+        return label
+    return label.encode()[: MAX_LABEL - 3].decode(errors="ignore").rsplit(" ", 1)[0].rstrip(" ,.;:") + "..."
 
 
 def _join(parts: list[str]) -> str:
@@ -121,7 +131,7 @@ class Schedule:
 
     def add(self, kind: str, label: str = "", *, seconds: float = 0, clock: str = "", date: str = "",
             days=None) -> SkillResult:
-        label = " ".join(label.split())
+        label = fits_on_t2(label)
         if kind == "reminder" and not label:
             return SkillResult(True, "What should I remind you about?")
         mask = day_mask(days) if kind != "timer" else 0

@@ -49,6 +49,11 @@ def main() -> None:
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
 
+    if not args.verbose:
+        # One line per request buried everything else: Core asks Junto something every few seconds
+        for chatty in ("httpx", "httpcore", "websockets.server"):
+            logging.getLogger(chatty).setLevel(logging.WARNING)
+
     cfg = load_config(args.config)
     if args.provider:
         cfg.duplex.provider = args.provider

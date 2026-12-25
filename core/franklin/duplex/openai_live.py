@@ -21,7 +21,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from ..config import OpenAILiveCfg
-from .base import DuplexEvent, DuplexProvider, SessionContext, build_system_instructions
+from .base import DuplexEvent, DuplexProvider, SessionContext, build_system_instructions, closed_because
 
 log = logging.getLogger("franklin.duplex.openai_live")
 
@@ -209,7 +209,7 @@ class OpenAILiveProvider(DuplexProvider):
                     )
         except ConnectionClosed as e:
             if not self._closing:
-                yield DuplexEvent(kind="closed", reason=f"connection_closed:{e.code}")
+                yield DuplexEvent(kind="closed", reason=closed_because(e))
         finally:
             self._ready = False
             # The server calls close() after the reader exits; leave the socket

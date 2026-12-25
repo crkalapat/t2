@@ -185,12 +185,18 @@ class UsbLinkTransport:
     async def _heartbeat_loop(self) -> None:
         try:
             while not self._closed:
+                before = time.time()
                 await asyncio.sleep(self._heartbeat_interval_s)
-                if time.monotonic() - self._last_rx_at > self._heartbeat_timeout_s:
+                # (The monotonic clock stops while a Mac sleeps; the wall clock doesn't)
+                asleep = time.time() - before - self._heartbeat_interval_s > self._heartbeat_timeout_s
+                if asleep or time.monotonic() - self._last_rx_at > self._heartbeat_timeout_s:
                     # The firmware exits USB Link after 4.5 seconds without host
                     # traffic. Apply the same bound to its echoes/replies so the
                     # session ends and the watcher can probe for a fresh attachment.
-                    log.warning("USB Link heartbeat timed out; closing %s", self.ser.port)
+                    if asleep:
+                        log.info("This computer slept, so T2 went back to Wi-Fi; attaching again")
+                    else:
+                        log.warning("USB Link heartbeat timed out; closing %s", self.ser.port)
                     self._closed = True
                     try:
                         await self.loop.run_in_executor(None, self.ser.close)

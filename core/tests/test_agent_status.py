@@ -184,7 +184,7 @@ async def test_unassigned_agents_share_the_ring():
     await session.show_agent_change(board.stop("dot", "Dot", "junto:a3"))
     assert ring_states(session)[-1] == "ready"             # Codex's finish is still unheard
     await session.handle_json({"type": "read_held"})
-    assert ring_states(session)[-1] == "none"
+    await eventually(lambda: ring_states(session)[-1] == "none")
     await dispose(session)
 
 

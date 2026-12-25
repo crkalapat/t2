@@ -1,4 +1,8 @@
-"""Pure-Python PCM16 utilities: fast 24kHz->16kHz resampling and WAV wrapping."""
+"""PCM16 utilities: 24kHz->16kHz resampling, gain, loudness and WAV wrapping.
+
+With numpy they take about a millisecond per second of audio. The plain Python versions sound the same (at most
+one rounding step apart), but a minute-long answer held up everything else in Core for five seconds on a small server.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,11 @@ import io
 import math
 import sys
 import wave
+
+try:
+    import numpy as np
+except ImportError:                     # only the wake word models need it
+    np = None
 
 
 class StreamingPCM16Resampler:
@@ -52,11 +61,17 @@ class StreamingPCM16Resampler:
             self._phases.append(tuple((delay, coefficient / norm) for delay, coefficient in taps))
             max_delay = max(max_delay, taps[-1][0])
 
-        self._history: deque[int] = deque(maxlen=max_delay + 1)
+        # An output sample can be due a sample or two after its newest input one, and needs max_delay before that
+        keep = max_delay + self._down // self._up + 2
+        self._history: deque[int] = deque(maxlen=keep)
         self._first_sample = 0
         self._input_count = 0
         self._output_count = 0
         self._odd_byte = b""
+        if np is not None:
+            self._taps = [np.array([coefficient for _, coefficient in taps]) for taps in self._phases]
+            self._recent = None         # the last samples, as in _history
+            self._keep = keep
 
     def process(self, pcm: bytes) -> bytes:
         """Consume arbitrary byte chunks and return every newly available output sample."""
@@ -67,6 +82,8 @@ class StreamingPCM16Resampler:
         self._odd_byte = data[complete:]
         if not complete:
             return b""
+        if np is not None:
+            return self._process_fast(np.frombuffer(data, dtype="<i2", count=complete // 2).astype(np.float64))
 
         src = array.array("h")
         src.frombytes(data[:complete])
@@ -103,6 +120,24 @@ class StreamingPCM16Resampler:
         if sys.byteorder != "little":
             out.byteswap()
         return out.tobytes()
+
+    def _process_fast(self, src) -> bytes:
+        """The same sums as above, all at once"""
+        if self._recent is None:
+            self._recent = np.full(self._keep, src[0])
+        x = np.concatenate((self._recent, src))
+        base = self._input_count - self._keep               # which input sample x starts at
+        self._input_count += len(src)
+        self._recent = x[-self._keep:]
+        target = max(1, self._input_count * self._up // self._down)
+        at = np.arange(self._output_count, target) * self._down
+        self._output_count = max(self._output_count, target)
+        out = np.empty(len(at))
+        for phase, taps in enumerate(self._taps):
+            here = at % self._up == phase
+            newest = at[here] // self._up - base
+            out[here] = x[newest[:, None] - np.arange(len(taps))] @ taps
+        return np.clip(np.rint(out), -32768, 32767).astype("<i2").tobytes()
 
     def flush(self) -> bytes:
         """Finish a stream; no samples are delayed by this causal implementation."""
@@ -168,6 +203,12 @@ def apply_gain_pcm16(pcm: bytes, gain_db: float, knee: int = 16384) -> bytes:
         return pcm
     g = 10.0 ** (gain_db / 20.0)
     n = len(pcm) // 2
+    if np is not None:
+        y = np.frombuffer(pcm, dtype="<i2", count=n) * g
+        a = np.abs(y)
+        over = np.maximum(a - knee, 0.0)
+        a = np.where(a > knee, knee + over / (1.0 + over / (32767 - knee)), a)
+        return np.copysign(a, y).astype("<i2").tobytes()
     src = array.array("h")
     src.frombytes(pcm[: n * 2])
     if sys.byteorder != "little":
@@ -191,6 +232,10 @@ def pcm16_dbfs(pcm: bytes) -> float:
     n = len(pcm) // 2
     if n == 0:
         return -120.0
+    if np is not None:
+        x = np.frombuffer(pcm, dtype="<i2", count=n).astype(np.float64)
+        sq = float(x @ x) / n
+        return -120.0 if sq <= 0 else max(-120.0, 10.0 * math.log10(sq / (32768.0 * 32768.0)))
     a = array.array("h")
     a.frombytes(pcm[: n * 2])
     if sys.byteorder != "little":

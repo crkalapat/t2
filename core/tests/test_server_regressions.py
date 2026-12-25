@@ -262,7 +262,7 @@ async def test_beginning_turn_cancels_old_silence_task():
     await asyncio.gather(task, return_exceptions=True)
 
     assert task.cancelled()
-    assert session._classic_silence_task is None
+    assert session._classic_silence_task is not task        # the new turn has its own
 
 
 @pytest.mark.asyncio
@@ -611,6 +611,7 @@ async def test_dot_reply_after_conversation_closes_shows_completion_light(monkey
 
     assert [m["state"] for m in session.ws.json_sent("strip_state")] == ["working", "done"]
     assert provider.tool_results == []
+    await eventually(lambda: spoken)
     assert spoken == ["Friday at 8."]
     await dispose(session)
 
@@ -646,7 +647,7 @@ async def test_strip_assignment_lights_only_that_agents_side():
         assert session.ws.json_sent("task")[-1]["state"] == "ready"
 
         await session.handle_json({"type": "read_held"})
-        assert session.ws.json_sent("strips_clear")
+        await eventually(lambda: session.ws.json_sent("strips_clear"))
         await session.handle_json({"type": "hello", "mode": "duplex", "volume": 60})
         assert session.ws.json_sent("strips")[-1]["slots"]
         await dispose(session)
@@ -680,8 +681,8 @@ async def test_assigned_coder_handoff_keeps_working_on_its_side(monkeypatch):
     await session._run_delegated_job(provider, "call", "ask_agent", {"request": "fix the bug"}, "job")
     await session._close_duplex("command_done", enter_standby=False)
     await session.handle_json({"type": "read_held"})
+    await eventually(lambda: session.ws.json_sent("strips_clear") and session.ws.json_sent("strip_state")[-1]["state"] == "working")
     assert session.ws.json_sent("task")[-1]["state"] == "none"
-    assert session.ws.json_sent("strip_state")[-1]["state"] == "working"
 
     await session.notify_agent("done", "Codex", "Fixed it.")
     await eventually(lambda: session.ws.json_sent("strip_state")[-1]["state"] == "done")

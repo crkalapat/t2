@@ -44,6 +44,12 @@ class DuplexEvent:
     reason: str = ""
 
 
+def closed_because(e) -> str:
+    """Why the provider ended the connection, in its own words: "1011 You exceeded your current quota"."""
+    said = e.rcvd
+    return f"{said.code} {said.reason}".strip() if said is not None else "the connection was lost"
+
+
 def build_system_instructions(ctx: SessionContext) -> str:
     loc = f" The user is in {ctx.location}." if ctx.location else ""
     units = f" Use {ctx.units} units." if ctx.units else ""
