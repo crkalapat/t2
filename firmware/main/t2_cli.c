@@ -184,7 +184,10 @@ static int cmd_bright(int argc, char **argv)
     t2_config_t cfg;
     t2_config_get(&cfg);
     if (argc < 2) {
-        printf("LED brightness: %d%% (still capped by the USB-C power budget)\n",
+        bool tonight = false;
+        const float now = t2_leds_get_brightness(&tonight);
+        printf("LED brightness: %d%%%s (usually %d%%; still capped by the USB-C power budget)\n",
+               (int)(now * 100.0f + 0.5f), tonight ? " until morning" : "",
                (int)(cfg.led_brightness * 100.0f + 0.5f));
         return 0;
     }

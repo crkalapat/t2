@@ -170,6 +170,9 @@ is, but never before 6 AM (without it, T2 uses 6 AM). After a conversation that 
 or `off`. While they're off, nothing shows at rest: not the agents' lights, a running timer or the mute color. What
 agents did meanwhile is there when the lights come back.
 
+`set_brightness` (`pct`, 5-100) is saved. With `until`, which Core adds when someone dims the lights to 50% or less
+between 8 PM and 6 AM, it's only for the night: the brightness before it comes back at that Unix time.
+
 `wifi_scan` and `config_update` do the same jobs as `t2cfg scan` and `t2cfg set` once the
 port is in Mode B. `config_update` takes the same fields as `t2cfg set` except `volume`
 (use `set_volume`), and T2 answers with `config_saved` before applying a Wi-Fi or Core

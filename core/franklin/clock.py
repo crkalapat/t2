@@ -19,6 +19,7 @@ _tz: zoneinfo.ZoneInfo | None = None
 _place: tuple[float, float] | None = None       # latitude, longitude
 _place_tz = ""
 MORNING_H = 6                                   # lights that were turned off stay off at least until then
+EVENING_H = 20                                  # from here on, dimming the lights is for the night
 
 
 def set_timezone(name: str) -> bool:
@@ -114,6 +115,12 @@ def sunrise(day: dt.date) -> dt.datetime | None:
         return None
     start = dt.datetime(2000, 1, 1, 12, tzinfo=dt.timezone.utc)
     return (start + dt.timedelta(days=noon - math.degrees(math.acos(up)) / 360)).astimezone(local_now().tzinfo)
+
+
+def is_evening() -> bool:
+    """Late enough that dimming the lights means for the night"""
+    h = local_now().hour
+    return h >= EVENING_H or h < MORNING_H
 
 
 def next_morning() -> dt.datetime:

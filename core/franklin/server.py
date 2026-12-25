@@ -27,7 +27,7 @@ from .agent import AgentClient
 from .approvals import APPROVE, ASKING, DENY, DOUBT, Decider, Request
 from .board import AgentBoard, Change, Finished, HeldUpdates, Report
 from .classic import ClassicSpeech
-from .clock import find_place, find_timezone, local_now, next_morning, posix_tz
+from .clock import find_place, find_timezone, is_evening, local_now, next_morning, posix_tz
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
 from .duplex.turns import TurnsProvider
@@ -1719,9 +1719,16 @@ class T2DeviceSession:
             # 0b. "Brightness to max" / "dim the lights": T2 saves it, still within its power cap
             if tool_name == "set_brightness":
                 pct = max(5, min(100, round(number(tool_args.get("pct"), 100))))
-                await self.send_json({"type": "set_brightness", "pct": pct})
-                log.info("Brightness set to %d%% by voice", pct)
-                await provider.send_tool_result(call_id, tool_name, f"Light brightness set to {pct} percent.")
+                cmd = {"type": "set_brightness", "pct": pct}
+                # Dimmed in the evening is for the night: T2 stayed at 5% for good once, and looked broken
+                tonight = pct <= 50 and not tool_args.get("keep") and is_evening()
+                if tonight:
+                    cmd["until"] = int(next_morning().timestamp())
+                await self.send_json(cmd)
+                log.info("Brightness set to %d%%%s by voice", pct, " until morning" if tonight else "")
+                await provider.send_tool_result(
+                    call_id, tool_name, f"Light brightness set to {pct} percent"
+                    + (" until morning, then it goes back to normal." if tonight else "."))
                 return
 
             # 0. "What happened?" / "status report": read waiting agent notes and clear T2's glow

@@ -258,3 +258,32 @@ async def test_asking_something_turns_the_lights_back_on(lights, replied, back_o
         assert not back_on or sent(ws, "set_lights")[0]["if_off"]
     finally:
         await dispose(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hour,args,for_tonight", [
+    (0, {"pct": 5}, True), (21, {"pct": 20}, True), (14, {"pct": 5}, False),
+    (22, {"pct": 100}, False), (22, {"pct": 20, "keep": True}, False),
+])
+async def test_dimming_at_night_ends_in_the_morning(monkeypatch, at, hour, args, for_tonight):
+    monkeypatch.setattr(clock, "_place", None)
+    monkeypatch.setattr(clock, "local_now", lambda: at(2026, 12, 25, hour, 36))
+    ws = FakeWS()
+    session = make_session(ws)
+    told = []
+
+    class Provider:
+        async def send_tool_result(self, call_id, name, text):
+            told.append(text)
+
+        async def close(self, reason):
+            pass
+    try:
+        session._provider = provider = Provider()
+        await session._run_delegated_job(provider, "c1", "set_brightness", args, "k")
+        cmd, = sent(ws, "set_brightness")
+        assert cmd["pct"] == args["pct"] and ("until" in cmd) == for_tonight == ("morning" in told[0])
+        if for_tonight:
+            assert local(cmd["until"]).endswith("06:00")
+    finally:
+        await dispose(session)

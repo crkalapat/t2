@@ -27,6 +27,9 @@ extern "C" {
 esp_err_t t2_leds_init(uint16_t max_current_ma, float user_brightness);
 void t2_leds_set_power_budget(uint16_t max_current_ma);
 void t2_leds_set_brightness(float user_brightness);
+/* Dimmed for the night: the usual brightness comes back at this Unix time. Saved. */
+void t2_leds_dim_until(float brightness, int64_t unix_s);
+float t2_leds_get_brightness(bool *for_tonight);
 /* What the ring shows while idle. fade_s: how long to fade from the last one (0 = quick).
  * Saved across restarts. */
 typedef enum { T2_LIGHT_GLOW = 0, T2_LIGHT_NIGHT = 1, T2_LIGHT_OFF = 2 } t2_light_mode_t;

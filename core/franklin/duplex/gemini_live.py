@@ -213,7 +213,11 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
                 ),
                 "parameters": {
                     "type": "OBJECT",
-                    "properties": {"pct": {"type": "INTEGER", "description": "Brightness percent, 5-100"}},
+                    "properties": {
+                        "pct": {"type": "INTEGER", "description": "Brightness percent, 5-100"},
+                        "keep": {"type": "BOOLEAN", "description": "Only if they say always or from now on: "
+                                                                   "dimming at night otherwise ends in the morning"},
+                    },
                     "required": ["pct"],
                 },
             },

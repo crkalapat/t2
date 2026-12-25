@@ -117,6 +117,9 @@ static const struct { uint8_t start, count; } s_strip_sides[4] = {
 };
 static volatile uint16_t s_max_ma = T2_PWR_USBC_SAFE_LED_MA_MAX;
 static volatile float s_user_bright = 0.70f;
+/* "Dim the lights" at night lasts until morning, then the usual brightness comes back */
+static volatile float s_usual_bright = 0.70f;
+static volatile int64_t s_dim_until = 0;    /* Unix time; 0 = not dimmed for the night */
 static volatile int64_t s_wake_flash_us = 0;
 static volatile bool s_forced_off = false;   /* Set before reboot: render loop stops writing */
 
@@ -575,7 +578,7 @@ static void leds_task(void *arg)
 esp_err_t t2_leds_init(uint16_t max_current_ma, float user_brightness)
 {
     s_max_ma = max_current_ma;
-    s_user_bright = clampf(user_brightness, 0.05f, 1.0f);
+    s_user_bright = s_usual_bright = clampf(user_brightness, 0.05f, 1.0f);
     nvs_handle_t h;
     if (nvs_open("t2leds", NVS_READONLY, &h) == ESP_OK) {
         uint8_t m = 0;
@@ -583,6 +586,13 @@ esp_err_t t2_leds_init(uint16_t max_current_ma, float user_brightness)
             s_light_mode = s_light_prev = m;
         }
         nvs_get_i64(h, "until", &s_off_until);
+        int64_t dim_until = 0;
+        uint8_t dim = 0;
+        if (nvs_get_i64(h, "dim_until", &dim_until) == ESP_OK && dim_until > 0 &&
+            nvs_get_u8(h, "dim", &dim) == ESP_OK) {
+            s_user_bright = clampf((float)dim / 100.0f, 0.05f, 1.0f);
+            s_dim_until = dim_until;
+        }
         nvs_close(h);
     }
 
@@ -650,8 +660,36 @@ void t2_leds_set_off_until(int64_t unix_s)
     }
 }
 
+static void save_dim(uint8_t pct, int64_t until)
+{
+    nvs_handle_t h;
+    if (nvs_open("t2leds", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "dim", pct);
+    nvs_set_i64(h, "dim_until", until);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void t2_leds_dim_until(float brightness, int64_t unix_s)
+{
+    s_user_bright = clampf(brightness, 0.05f, 1.0f);
+    s_dim_until = unix_s;
+    save_dim((uint8_t)lroundf(s_user_bright * 100.0f), unix_s);
+    t2_leds_notify_change();
+}
+
+float t2_leds_get_brightness(bool *for_tonight)
+{
+    if (for_tonight) *for_tonight = s_dim_until != 0;
+    return s_user_bright;
+}
+
 void t2_leds_check_morning(int64_t now_s)
 {
+    if (s_dim_until != 0 && now_s >= s_dim_until) {
+        ESP_LOGI(TAG, "Morning: brightness back to %d%%", (int)lroundf(s_usual_bright * 100.0f));
+        t2_leds_set_brightness(s_usual_bright);
+    }
     if (s_light_mode != T2_LIGHT_OFF) return;
     if (s_off_until == 0) {
         time_t now = (time_t)now_s;
@@ -688,7 +726,11 @@ void t2_leds_get_glow(float out[3])
 
 void t2_leds_set_brightness(float user_brightness)
 {
-    s_user_bright = clampf(user_brightness, 0.05f, 1.0f);
+    s_user_bright = s_usual_bright = clampf(user_brightness, 0.05f, 1.0f);
+    if (s_dim_until != 0) {
+        s_dim_until = 0;
+        save_dim(0, 0);
+    }
     t2_leds_notify_change();
 }
 

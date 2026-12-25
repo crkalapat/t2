@@ -662,18 +662,23 @@ static void handle_core_json(const char *json_str)
             t2_leds_notify_change();
         }
     } else if (strcmp(type, "set_brightness") == 0) {
-        /* Voice: "Franklin, brightness to max". Saved, still capped by the USB-C power budget */
+        /* Voice: "Franklin, brightness to max". Saved, still capped by the USB-C power budget.
+         * With "until" (dimmed at night) the usual brightness comes back by itself then. */
         cJSON *pct = cJSON_GetObjectItem(root, "pct");
+        cJSON *until = cJSON_GetObjectItem(root, "until");
         if (cJSON_IsNumber(pct)) {
             int b = pct->valueint;
             if (b < 5) b = 5;
             if (b > 100) b = 100;
-            t2_config_t bcfg;
-            t2_config_get(&bcfg);
-            bcfg.led_brightness = (float)b / 100.0f;
-            t2_config_set(&bcfg);
-            t2_leds_set_brightness(bcfg.led_brightness);
-            t2_leds_notify_change();
+            if (cJSON_IsNumber(until) && until->valuedouble > 0) {
+                t2_leds_dim_until((float)b / 100.0f, (int64_t)until->valuedouble);
+            } else {
+                t2_config_t bcfg;
+                t2_config_get(&bcfg);
+                bcfg.led_brightness = (float)b / 100.0f;
+                t2_config_set(&bcfg);
+                t2_leds_set_brightness(bcfg.led_brightness);
+            }
         }
     } else if (strcmp(type, "set_lights") == 0) {
         /* Voice: "night light", "good night" (slow fade to off), "lights on/off" */
