@@ -593,11 +593,18 @@ class T2DeviceSession:
                     payload[k] = fields[k]
             await self.send_json(payload)
             try:
-                return await asyncio.wait_for(self._cfg_fut, timeout=timeout_s)
+                saved = await asyncio.wait_for(self._cfg_fut, timeout=timeout_s)
             except asyncio.TimeoutError:
                 return False
             finally:
                 self._cfg_fut = None
+            if saved and "mode" in payload:              # T2 only says its mode when it connects
+                self.mode = self._mode_of(payload["mode"])
+            return saved
+
+    def _mode_of(self, mode: object) -> str:
+        """Classic when T2 or config.toml asks for it."""
+        return "classic" if "classic" in (mode, self.cfg.voice_mode) else "duplex"
 
     async def apply_skill_result(self, res: SkillResult) -> None:
         for cmd in res.device_cmds:
@@ -2280,7 +2287,7 @@ class T2DeviceSession:
 
         if t == "hello":
             # T2 always names a mode, so its default used to overrule config.toml
-            self.mode = "classic" if "classic" in (msg.get("mode"), self.cfg.voice_mode) else "duplex"
+            self.mode = self._mode_of(msg.get("mode"))
             self.volume_pct = int(msg.get("volume", 60))
             self.quiet_mode = bool(msg.get("quiet", False))
             self.muted = bool(msg.get("muted", False))

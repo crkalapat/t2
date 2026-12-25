@@ -327,6 +327,10 @@ def _probe_t2_line_cmd(
     return None
 
 
+BOOT_TRIES = 6          # T2 is done starting within a second or two
+BOOT_PAUSE_S = 0.5
+
+
 class UsbAutoConnector:
     """Watches USB ports, auto-discovers this PC's agent, and bridges T2 seamlessly."""
 
@@ -383,11 +387,29 @@ class UsbAutoConnector:
         await self.refresh_agents()
         return self.active_agent
 
+    def _device_now(self) -> dict[str, Any]:
+        """T2 described itself when it was plugged in; what has changed since, its session knows."""
+        session = self.active_session
+        if session is None or not self.device_info:
+            return self.device_info
+        return {**self.device_info, "transport": "usb", "core_connected": True, "volume": session.volume_pct,
+                "muted": session.muted, "quiet": session.quiet_mode, "night": session.night_mode}
+
+    def note_config(self, fields: dict[str, Any]) -> None:
+        """These settings were just saved on T2 over the link, where it can't be asked to describe itself again."""
+        info = self.device_info
+        if not info:
+            return
+        info.update({key: fields[key] for key in ("core_url", "mode") if fields.get(key)})
+        if ssid := fields.get("wifi_ssid"):
+            info["wifi_ssid"] = ssid
+            info["wifi_networks"] = [ssid, *(name for name in info.get("wifi_networks") or [] if name != ssid)]
+
     def status_snapshot(self) -> dict[str, Any]:
         return {
             "usb_connected": bool(self.connected_port),
             "usb_port": self.connected_port,
-            "device": self.device_info,
+            "device": self._device_now(),
             "voice_mode": self.cfg.voice_mode,
             "duplex_provider": self.cfg.duplex.provider,
             "pinned_agent_id": self.pinned_agent_id,
@@ -415,6 +437,21 @@ class UsbAutoConnector:
             if reminder_task:
                 await asyncio.gather(reminder_task, return_exceptions=True)
 
+    async def _ask_t2(self, ser: serial.Serial) -> dict | None:
+        """What T2 says about itself (`t2cfg get`), or None when this isn't one. While it's still starting it answers
+        before it has loaded its Wi-Fi networks, and seemed to have none, so then it's asked again."""
+        loop = asyncio.get_running_loop()
+        info: dict | None = None
+        for attempt in range(BOOT_TRIES):
+            if attempt:
+                await asyncio.sleep(BOOT_PAUSE_S)
+            info = await loop.run_in_executor(None, _probe_t2_line_cmd, ser, "t2cfg get", 1.8) or info
+            if not info or info.get("device") != "t2":
+                return None
+            if info.get("state") != "boot":
+                break
+        return info
+
     async def _try_attach(self, port: str) -> None:
         loop = asyncio.get_running_loop()
         try:
@@ -426,8 +463,8 @@ class UsbAutoConnector:
         session: T2DeviceSession | None = None
         try:
             # 1. Confirm this ESP32-S3 is running T2 firmware (`t2cfg get`)
-            info = await loop.run_in_executor(None, _probe_t2_line_cmd, ser, "t2cfg get", 1.8)
-            if not info or info.get("device") != "t2":
+            info = await self._ask_t2(ser)
+            if info is None:
                 return
 
             self.connected_port = port

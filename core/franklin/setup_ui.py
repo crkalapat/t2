@@ -120,7 +120,7 @@ async function refresh(){
     pill.innerHTML = '<span class="dot ok"></span>USB Link Active (' + s.usb_port + ')';
     const d = s.device || {};
     det.textContent = 'Firmware ' + (d.firmware||'?') + ' • Power: ' + (d.power_tier||'?') +
-      ' • Wi-Fi: ' + (d.wifi_ssid || 'not set') + (d.wifi_connected ? ' (connected)' : '');
+      ' • Wi-Fi: ' + (d.wifi_ssid || (d.wifi_networks || [])[0] || 'not set') + (d.wifi_connected ? ' (connected)' : '');
     if(d.wifi_ssid && !document.getElementById('ssid').value) document.getElementById('ssid').value = d.wifi_ssid;
     if(d.core_url && !document.getElementById('coreUrl').value) document.getElementById('coreUrl').value = d.core_url;
   } else {
@@ -385,6 +385,8 @@ class SetupHttpServer:
                 return ok_json({"ok": False, "error": "T2 not connected via USB"}, "503 Service Unavailable")
             data = json.loads(body or b"{}")
             ok = await sess.push_config_update(data)
+            if ok:
+                self.usb.note_config(data)
             return ok_json({"ok": ok})
 
         return ok_json({"error": "Not found"}, "404 Not Found")

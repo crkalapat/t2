@@ -436,6 +436,19 @@ async def test_concurrent_config_updates_are_serialized_and_match_their_response
 
 
 @pytest.mark.asyncio
+async def test_a_voice_mode_saved_on_t2_counts_from_the_next_conversation():
+    """T2 only says its mode when it connects, so choosing one in Junto did nothing until then."""
+    session = make_session()
+    session.cfg.voice_mode = session.mode = "duplex"
+    for mode, saved, expected in (("classic", False, "duplex"), ("classic", True, "classic"), ("duplex", True, "duplex")):
+        change = asyncio.create_task(session.push_config_update({"mode": mode}, timeout_s=1))
+        await eventually(lambda: session._cfg_fut is not None)
+        await session.handle_json({"type": "config_saved", "ok": saved})
+        assert await change is saved
+        assert session.mode == expected
+
+
+@pytest.mark.asyncio
 async def test_nonobjects_malformed_json_and_bad_fields_do_not_disconnect(caplog):
     inputs: list[str | bytes] = [
         "[]", "42", '"valid JSON string"', "{bad json",

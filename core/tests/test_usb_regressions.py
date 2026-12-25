@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -310,3 +311,38 @@ async def test_missing_explicit_pin_does_not_fall_back_to_first_agent(
     assert await connector.refresh_agents() == [first]
     assert connector.active_agent is None
     assert connector.pinned_agent_id == "missing"
+
+
+@pytest.mark.asyncio
+async def test_t2_thats_still_starting_is_asked_again(monkeypatch: pytest.MonkeyPatch):
+    """It answers before it has loaded its networks, and Junto offered to set up a T2 that was set up long ago."""
+    monkeypatch.setattr(usb_bridge, "BOOT_PAUSE_S", 0)
+    starting = {"device": "t2", "state": "boot", "wifi_ssid": "", "wifi_networks": []}
+    ready = {"device": "t2", "state": "idle", "wifi_ssid": "Home", "wifi_networks": ["Home"]}
+    answers = [starting, None, starting, ready, {"device": "t2", "state": "too far"}]
+    monkeypatch.setattr(usb_bridge, "_probe_t2_line_cmd", lambda *_args: answers.pop(0))
+    connector = UsbAutoConnector(CoreConfig())
+    assert await connector._ask_t2(_FakeSerial()) == ready
+    assert len(answers) == 1
+    answers[:] = [starting] * 20                         # one that never finishes still gets its Core
+    assert await connector._ask_t2(_FakeSerial()) == starting
+    assert len(answers) == 20 - usb_bridge.BOOT_TRIES
+    for other in (None, {"device": "something else"}):
+        answers[:] = [other]
+        assert await connector._ask_t2(_FakeSerial()) is None
+
+
+def test_what_junto_shows_of_t2_keeps_up_with_it():
+    connector = UsbAutoConnector(CoreConfig())
+    assert connector.status_snapshot()["device"] == {}
+    connector.note_config({"mode": "classic"})           # nothing plugged in: nothing to describe
+    assert connector.status_snapshot()["device"] == {}
+    connector.device_info = {"device": "t2", "mode": "duplex", "volume": 60, "core_connected": False,
+                             "wifi_ssid": "Home", "wifi_networks": ["Home", "Office"]}
+    connector.active_session = SimpleNamespace(volume_pct=80, muted=True, quiet_mode=False, night_mode=True)
+    connector.note_config({"mode": "classic", "wifi_ssid": "Office", "wifi_pass": "not for showing", "core_url": None})
+    device = connector.status_snapshot()["device"]
+    assert (device["volume"], device["muted"], device["night"], device["core_connected"]) == (80, True, True, True)
+    assert (device["mode"], device["wifi_ssid"], device["wifi_networks"]) == ("classic", "Office", ["Office", "Home"])
+    assert "wifi_pass" not in device
+
