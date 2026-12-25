@@ -599,6 +599,48 @@ async def test_dot_reply_only_shows_completion_light_when_held(monkeypatch, tool
 
 
 @pytest.mark.asyncio
+async def test_an_agent_t2_stopped_waiting_for_keeps_its_light(monkeypatch):
+    """2026-12-25: Dot's side went dark at "Dot hasn't answered yet", while Dot was still on it."""
+    from franklin.board import AgentBoard
+    from franklin.junto import JuntoClient
+
+    monkeypatch.setattr(JuntoClient, "_t2", {"light_strips": [{"slot": 2, "handle": "dot"}]})
+    monkeypatch.setattr(JuntoClient, "enabled", property(lambda self: True))
+    session = make_session(mode="duplex")
+    session.board = AgentBoard()
+    provider = session._provider = FakeProvider()
+
+    async def ask(request, on_progress=None):
+        session.board.start("dot", "Dot", "voice")
+        return "Dot hasn't answered yet; it's still working on it."
+
+    session.junto.ask = ask
+    await session._run_delegated_job(provider, "call", "ask_dot", {"request": "when?"}, "job")
+    assert {m["state"] for m in session.ws.json_sent("strip_state")} == {"working"}
+
+    session._provider = None
+    monkeypatch.setattr("franklin.server.MIN_SPIN_S", 0.0)
+    await session.show_agent_change(session.board.finish("dot", "Dot", "", "done", "Friday at 8.", auto=False))
+    await eventually(lambda: session.ws.json_sent("strip_state")[-1]["state"] == "done")
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args, was, now", [({"change": "louder"}, 60, 75), ({"change": "quieter"}, 60, 45),
+                                            ({"change": "louder"}, 95, 100), ({"pct": 30}, 60, 30), ({}, 60, 60)])
+async def test_louder_is_a_step_from_the_volume_now(args, was, now):
+    """2026-12-25: nobody told the voice model the volume, so "louder" went from 60 to 75 to 95."""
+    from franklin.skills import LocalSkills
+
+    session = make_session(mode="duplex")
+    session.skills, session.volume_pct = LocalSkills(), was
+    res = await session._exec_named_skill("set_volume", args)
+    assert res.device_cmds == [{"type": "set_volume", "pct": now}]
+    assert ("Action button" in res.reply) is (was <= 65 < now)
+    await dispose(session)
+
+
+@pytest.mark.asyncio
 async def test_dot_reply_after_conversation_closes_shows_completion_light(monkeypatch):
     from franklin.junto import JuntoClient
 

@@ -712,6 +712,9 @@ static void audio_play_task(void *arg)
                 }
             }
 
+            const bool host_heard = host_primed && host_quiet_frames < 60;
+            const bool only_voice = voice_is_playing() && !ec_ptr && !s_tone_active && !host_heard;
+            t2_dsp_set_ceiling(&s_dsp, only_voice ? T2_DSP_CEILING_VOICE : T2_DSP_CEILING_OTHER);
             float spk_rms = t2_dsp_process_pcm16(&s_dsp, frame, PLAY_FRAME_SAMPLES);
             t2_status_t st;
             t2_status_get(&st);

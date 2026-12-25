@@ -73,6 +73,9 @@ class JuntoClient:
     own_agent: str = ""                 # that agent's name; set by run_server
     # Set by run_server: tells the user (name, answer) once an agent they stopped waiting for has answered
     on_late_answer: Callable[[str, str], Awaitable[None]] | None = None
+    # Set by run_server: (name, True) when T2 stops waiting out loud but the agent is still on it, (name, False)
+    # when nobody is waiting for that answer any more
+    on_answer_later: Callable[[str, bool], None] | None = None
     _late: set = set()
     # By room: how many are waiting out loud, and the last reply they read, so a late one isn't told twice
     _waiting_in: dict[str, int] = {}
@@ -693,8 +696,9 @@ class JuntoClient:
                                                     patience_s=LATE_ANSWER_S, aloud=False, poll_s=max(self._poll_s, LATE_POLL_S if self._transport is None else 0))
             except Exception as e:  # noqa: BLE001 - Junto closed: the answer is in its chat anyway
                 log.info("Stopped watching for %s's answer: %s", handle, e)
-                return
+                answer = None
             if answer is None or JuntoClient.on_late_answer is None:
+                self._answer_is_later(str(agent.get("name", handle)), False)
                 return
             entry.update(reply=answer.strip()[:1000], status="done")
             if entry not in JuntoClient._recent:
@@ -702,9 +706,15 @@ class JuntoClient:
             self._schedule_report()
             await JuntoClient.on_late_answer(str(agent.get("name", handle)), answer)
 
+        self._answer_is_later(str(agent.get("name", handle)), True)
         task = asyncio.get_running_loop().create_task(watch())
         JuntoClient._late.add(task)
         task.add_done_callback(JuntoClient._late.discard)
+
+    @staticmethod
+    def _answer_is_later(name: str, later: bool) -> None:
+        if JuntoClient.on_answer_later is not None:
+            JuntoClient.on_answer_later(name, later)
 
     @property
     def enabled(self) -> bool:
@@ -876,6 +886,7 @@ class JuntoClient:
                 break
         if heard is not None:
             heard(max(replies))
+            self._answer_is_later(handle, False)
         return "\n\n".join(replies[k] for k in sorted(replies))
 
     async def ask_team(self, coding_request: str, dot_request: str,

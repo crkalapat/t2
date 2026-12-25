@@ -660,6 +660,7 @@ static void handle_core_json(const char *json_str)
             t2_audio_set_volume(st.volume_pct);
             t2_config_save_volume(st.volume_pct);
             t2_leds_notify_change();
+            if (st.volume_pct != v) t2_link_send_volume(st.volume_pct);     /* capped by USB power */
         }
     } else if (strcmp(type, "set_brightness") == 0) {
         /* Voice: "Franklin, brightness to max". Saved, still capped by the USB-C power budget.

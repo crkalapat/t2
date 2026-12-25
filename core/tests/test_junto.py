@@ -16,7 +16,7 @@ def _reset_junto_state():
     JuntoClient._reporter = None
     JuntoClient.status_provider = None
     JuntoClient.on_settings = None
-    JuntoClient.on_late_answer = None
+    JuntoClient.on_late_answer = JuntoClient.on_answer_later = None
     JuntoClient._waiting_in, JuntoClient._heard = {}, {}
     yield
     JuntoClient._t2 = {}
@@ -24,7 +24,7 @@ def _reset_junto_state():
     JuntoClient._reporter = None
     JuntoClient.status_provider = None
     JuntoClient.on_settings = None
-    JuntoClient.on_late_answer = None
+    JuntoClient.on_late_answer = JuntoClient.on_answer_later = None
     JuntoClient._waiting_in, JuntoClient._heard = {}, {}
 
 ROOM = {"id": "r1", "kind": "dm", "archived_at": None,
@@ -444,6 +444,29 @@ async def test_dot_taking_minutes_is_not_a_failure(monkeypatch, how):
     await asyncio.gather(*JuntoClient._late)
     assert late == [("Dot", "Six o'clock is wide open.")]
     assert JuntoClient._recent[-1]["status"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["answered late", "read out to a second request", "gave up"])
+async def test_t2_knows_an_agent_it_stopped_waiting_for_is_still_working(monkeypatch, ends):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    late, later = _late_answers(monkeypatch), []
+    monkeypatch.setattr(JuntoClient, "on_answer_later", staticmethod(lambda name, on: later.append((name.lower(), on))))
+    transport, _ = _hub(12, ["Six o'clock."])
+    client = JuntoClient(JuntoCfg(), transport=transport, poll_s=0.01, settle_s=0.0)
+    if ends == "gave up":
+        monkeypatch.setattr("franklin.junto.LATE_ANSWER_S", 0.02)
+    await client.ask_agent_dm(DOT, "Check the seats")
+    assert later == [("dot", True)]
+    if ends == "read out to a second request":
+        monkeypatch.setattr("franklin.junto.CHAT_PATIENCE_S", 5.0)
+        assert await client.ask_agent_dm(DOT, "Well?") == "Six o'clock."
+        assert later[-1] == ("dot", False) and late == []
+    else:
+        await asyncio.gather(*JuntoClient._late)
+        assert (late, later[1:]) == (([("Dot", "Six o'clock.")], []) if ends == "answered late" else ([], [("dot", False)]))
+    for task in JuntoClient._late:
+        task.cancel()
 
 
 @pytest.mark.asyncio

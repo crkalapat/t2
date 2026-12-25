@@ -7,6 +7,7 @@
 
 #include <math.h>
 #include <stdbool.h>
+#include <string.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -27,13 +28,12 @@ void t2_dsp_init(t2_playback_dsp_t *dsp, int sample_rate, float hpf_hz)
     dsp->a1 = (-2.0f * cos_w0) / a0;
     dsp->a2 = (1.0f - alpha) / a0;
 
-    dsp->z1 = 0.0f;
-    dsp->z2 = 0.0f;
     dsp->current_gain = 0.5f;
     dsp->target_gain = 0.5f;
     dsp->duck_gain = 1.0f;
     dsp->current_duck = 1.0f;
-    dsp->lim_env = 0.0f;
+    dsp->ceiling = T2_DSP_CEILING_OTHER;
+    t2_dsp_reset(dsp);
 }
 
 void t2_dsp_reset(t2_playback_dsp_t *dsp)
@@ -41,6 +41,14 @@ void t2_dsp_reset(t2_playback_dsp_t *dsp)
     dsp->z1 = 0.0f;
     dsp->z2 = 0.0f;
     dsp->lim_env = 0.0f;
+    dsp->lim_gain = 1.0f;
+    memset(dsp->ahead, 0, sizeof(dsp->ahead));
+    dsp->ahead_pos = 0;
+}
+
+void t2_dsp_set_ceiling(t2_playback_dsp_t *dsp, float ceiling)
+{
+    dsp->ceiling = ceiling;
 }
 
 void t2_dsp_set_volume_pct(t2_playback_dsp_t *dsp, uint8_t vol_pct)
@@ -79,10 +87,8 @@ float t2_dsp_process_pcm16(t2_playback_dsp_t *dsp, int16_t *samples, size_t coun
     const float duck_atk = 0.003f;
     const float duck_rel = 0.0004f;
 
-    /* Limiter ceiling at -1.5 dBFS (0.84) keeps PAM8302A + speaker strictly linear for AEC */
-    const float ceiling = 0.84f;
-    const float lim_atk = 0.08f;
-    const float lim_rel = 0.0008f;
+    const float lim_atk = 0.15f;        /* settles well within the 2 ms it looks ahead */
+    const float lim_rel = 0.0012f;      /* ~50 ms */
 
     float sum_sq = 0.0f;
 
@@ -101,13 +107,15 @@ float t2_dsp_process_pcm16(t2_playback_dsp_t *dsp, int16_t *samples, size_t coun
 
         y *= dsp->current_gain * dsp->current_duck;
 
-        /* 3. Look-free soft peak limiter */
+        /* 3. Peak limiter: turn down for a peak while what came before it is still playing */
         float ay = fabsf(y);
-        float l_coeff = (ay > dsp->lim_env) ? lim_atk : lim_rel;
-        dsp->lim_env += (ay - dsp->lim_env) * l_coeff;
-        if (dsp->lim_env > ceiling) {
-            y *= (ceiling / dsp->lim_env);
-        }
+        dsp->lim_env = (ay > dsp->lim_env) ? ay : dsp->lim_env + (ay - dsp->lim_env) * lim_rel;
+        float want = (dsp->lim_env > dsp->ceiling) ? dsp->ceiling / dsp->lim_env : 1.0f;
+        dsp->lim_gain += (want - dsp->lim_gain) * lim_atk;
+        float next = y;
+        y = dsp->ahead[dsp->ahead_pos] * dsp->lim_gain;
+        dsp->ahead[dsp->ahead_pos] = next;
+        dsp->ahead_pos = (dsp->ahead_pos + 1) % T2_DSP_AHEAD;
 
         /* Soft tanh safety clip on extreme transients */
         if (y > 0.95f || y < -0.95f) {

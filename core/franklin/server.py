@@ -15,6 +15,7 @@ import re
 import logging
 import time
 from contextlib import aclosing
+from dataclasses import replace
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable
@@ -90,6 +91,7 @@ OVER_TALK_S = 0.128         # this much speech while turned down is a person
 OVER_REST_S = 1.5             # triples with every false alarm in a conversation: dipping over and over sounds choppy
 OVER_ROOM_DB = 5.0           # louder than the room's own noise by this much
 OVER_MAX_VOLUME = 65         # louder than this, T2's echo passes for a voice too often; T2 still listens itself
+VOLUME_STEP = 15             # "louder", "turn it down"
 OVER_AFTER_S = 8.0           # T2's canceller needs about this much of its own voice after a restart to learn the room
 OVER_MIN_DB = -67.0
 OVER_DROP_DB = 12.0          # a sound that got this much quieter along with T2 was its own echo
@@ -976,10 +978,16 @@ class T2DeviceSession:
         slot = self._strip_slot(source)
         if slot is None:
             return
+        key = JuntoClient.identify(source)[0]
+        if status != "failed" and self.board is not None and self.board.is_open(key):
+            # T2 only stopped waiting ("Dot hasn't answered yet"), or it has more to do. Its side went dark
+            # then, as if it had given up (2026-12-25)
+            self._agents_working.setdefault(key, time.monotonic())
+            await self._show_agent(key)
+            return
         await self._set_strip_state(slot, status)
         if status != "idle" and not self.quiet_mode:
             # Its answer is about to be read aloud, so the glow has nothing left to announce
-            key = source.strip().lower()
             shown = self._finished[key] = Finished(status, sticky=False)
             self._run_light_task(self._fade_quick_done(key, shown))
         if status != "idle" and time.monotonic() - started > STRIP_CHIME_AFTER_S:
@@ -1880,7 +1888,7 @@ class T2DeviceSession:
                     raise
                 finally:
                     self._junto_busy = False
-                log.info("%s answered (%d chars)", self.cfg.junto.agent_name, len(result))
+                log.info("%s: %d characters to read out", self.cfg.junto.agent_name, len(result))
             else:
                 strip_agent = self.cfg.agent.name
                 strip_started = await self._start_strip(strip_agent, key)
@@ -2033,7 +2041,16 @@ class T2DeviceSession:
         if name in ("set_alarm", "set_reminder"):
             return self._set_on_t2(name.removeprefix("set_"), args)
         if name == "set_volume":
-            return self.skills.set_volume(int(number(args.get("pct"), self.volume_pct)))
+            change = str(args.get("change") or "").lower()
+            step = VOLUME_STEP if change == "louder" else -VOLUME_STEP if change == "quieter" else 0
+            was = self.volume_pct
+            res = self.skills.set_volume(was + step if step else int(number(args.get("pct"), was)))
+            now = int(res.device_cmds[0]["pct"]) if res.device_cmds else was
+            log.info("Volume %d%% -> %d%% by voice (%s)", was, now, change or "a number")
+            if now > OVER_MAX_VOLUME >= was:
+                res = replace(res, reply=f"{res.reply} This loud, T2 can't hear anyone over its own voice. Tell the user "
+                                         "in a few words that tapping the Action button stops it.")
+            return res
         return SkillResult(False)
 
     # ── Classic Turn-Based Pipeline ──────────────────────────────────────────
@@ -2433,7 +2450,10 @@ class T2DeviceSession:
             self._log_t2_timing(msg)
 
         elif t == "volume":
-            self.volume_pct = int(msg.get("pct", self.volume_pct))
+            pct = int(msg.get("pct", self.volume_pct))
+            if pct != self.volume_pct:
+                log.info("Volume %d%% -> %d%% on T2", self.volume_pct, pct)
+            self.volume_pct = pct
 
         elif t == "mute":
             self.muted = bool(msg.get("muted", False))
@@ -2778,10 +2798,30 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
         except ConnectionClosed:
             pass
 
+    answers_later: set[str] = set()
+    showing: set[asyncio.Task] = set()
+
+    def answer_later(name: str, later: bool) -> None:
+        """T2 stopped waiting out loud, but the agent is still on it: its lights stay on until it answers."""
+        key, label = JuntoClient.identify(name)
+        if later:
+            answers_later.add(key)
+            change = board.start(key, label, "voice")
+        elif key in answers_later:
+            answers_later.discard(key)
+            change = board.stop(key, label, "voice")
+        else:
+            return
+        task = asyncio.get_running_loop().create_task(show(change))
+        showing.add(task)
+        task.add_done_callback(showing.discard)
+    JuntoClient.on_answer_later = answer_later
+
     async def late_answer(name: str, answer: str) -> None:
         """An agent answered after T2 stopped waiting: chime and glow, and read it out when asked."""
         message = " ".join(answer.split())[:1500]
         key, _name = JuntoClient.identify(name)
+        answers_later.discard(key)
         change = board.finish(key, name, "", "done", message, auto=False)
         if sessions:
             await show(change)
@@ -2848,6 +2888,9 @@ async def run_server(cfg: CoreConfig, wake_confirmer: WakeConfirmer | None = Non
         elif status in ("done", "failed"):
             if board.is_open(key, task):
                 board.note(key, label, task, status)
+            if status == "done" and key in answers_later:
+                board.drop(key, task)           # its answer is on the way, and says more than "done"
+                return
             await show(board.finish(key, label, task, status))
         else:
             await show(board.stop(key, label, task))

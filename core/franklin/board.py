@@ -197,6 +197,10 @@ class AgentBoard:
         self._close_leftovers(key, at)
         return None if self.is_open(key) else Change("idle", key, label)
 
+    def drop(self, key: str, task: str) -> None:
+        """End one task and nothing else: something else will say how it went."""
+        self._close(key, [task], 0.0)
+
     def _stop_where(self, over) -> list[Change]:
         changes = []
         for key, tasks in list(self._open.items()):

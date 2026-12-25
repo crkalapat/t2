@@ -158,11 +158,13 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
             },
             {
                 "name": "set_volume",
-                "description": "Set T2 speaker volume percentage (0-100).",
+                "description": "Change how loud T2 is, only when the user asks. For \"louder\", \"turn it up\" or \"turn it down a bit\" use change; it knows the volume now. Use pct only when they say a number, \"max\" or \"half\".",
                 "parameters": {
                     "type": "OBJECT",
-                    "properties": {"pct": {"type": "INTEGER"}},
-                    "required": ["pct"],
+                    "properties": {
+                        "change": {"type": "STRING", "enum": ["louder", "quieter"]},
+                        "pct": {"type": "INTEGER", "description": "0-100"},
+                    },
                 },
             },
             {
