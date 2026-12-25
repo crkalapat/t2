@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 
 import httpx
@@ -98,6 +99,66 @@ def test_empty_timer_cancellation_label_cancels_all():
 
     assert skills.timers == []
     assert result.device_cmds == [{"type": "timer_cancel", "label": ""}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "what time is it?",
+        "what's the time?",
+        "whats the time?",
+        "what is the time right now?",
+        "Franklin, what time is it?",
+        "hey Franklin, could you tell me the time please?",
+        "do you have the time?",
+        "what time do you have?",
+    ],
+)
+async def test_time_questions_are_answered_locally(text, monkeypatch):
+    fixed = dt.datetime(2026, 12, 24, 15, 33, tzinfo=dt.timezone(dt.timedelta(hours=-6)))
+    monkeypatch.setattr("franklin.skills.local_now", lambda: fixed)
+
+    result = await LocalSkills().try_match_text(text)
+
+    assert result.handled
+    assert result.reply == "It's 3:33 PM."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "what day is it?",
+        "what's today's date?",
+        "what day of the week is it?",
+        "Franklin, what's the date?",
+        "today's date?",
+    ],
+)
+async def test_date_questions_are_answered_locally(text, monkeypatch):
+    fixed = dt.datetime(2026, 12, 24, 15, 33, tzinfo=dt.timezone(dt.timedelta(hours=-6)))
+    monkeypatch.setattr("franklin.skills.local_now", lambda: fixed)
+
+    result = await LocalSkills().try_match_text(text)
+
+    assert result.handled
+    assert result.reply == fixed.strftime("Today is %A, %B %-d.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "what time is it in Tokyo",
+        "what time does the movie start",
+        "what day works for you",
+    ],
+)
+async def test_non_local_time_and_date_questions_still_route_out(text):
+    result = await LocalSkills().try_match_text(text)
+
+    assert not result.handled
 
 
 @pytest.mark.parametrize("seconds", [0, -1])

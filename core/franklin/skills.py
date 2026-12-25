@@ -183,6 +183,42 @@ def parse_alarm_seconds_from_now(text: str, now: dt.datetime | None = None) -> t
     return secs, label_time
 
 
+_TIME_QUESTION = re.compile(
+    r"(?:what(?:'s|s|\s+is)?\s+(?:the\s+)?(?:current\s+|local\s+|exact\s+)?time(?:\s+is\s+it)?|"
+    r"(?:what\s+)?time\s+is\s+it|"
+    r"is\s+the\s+time|"
+    r"what\s+time\s+(?:it\s+is|do\s+you\s+have)|"
+    r"(?:do\s+you\s+have|have\s+you\s+got|got)\s+the\s+time|"
+    r"(?:the\s+)?time)"
+)
+_DATE_QUESTION = re.compile(
+    r"(?:what\s+day\s+is\s+it(?:\s+today)?|"
+    r"what\s+day\s+of\s+the\s+week\s+is\s+it|"
+    r"what\s+day\s+is\s+today|"
+    r"what\s+date\s+is\s+it(?:\s+today)?|"
+    r"what\s+date\s+is\s+today|"
+    r"what(?:'s|s|\s+is)?\s+(?:the\s+)?(?:date|day)(?:\s+today)?|"
+    r"what(?:'s|s|\s+is)?\s+today(?:'s|s)?\s+(?:date|day)|"
+    r"today(?:'s|s)?\s+(?:date|day)|"
+    r"(?:the\s+)?(?:date|day)(?:\s+today)?)"
+)
+
+
+def _question_core(text: str) -> str:
+    """Strip wake words and polite lead-ins from a time/date question."""
+    t = text.strip()
+    while True:
+        before = t
+        t = re.sub(r"^(?:(?:hey|ok|okay|hi|so|um|uh|well)\s+)+", "", t)
+        t = re.sub(r"^franklin\s+", "", t)
+        t = re.sub(r"^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?", "", t)
+        t = re.sub(r"^(?:tell\s+me|say|give\s+me|do\s+you\s+know)\s+", "", t)
+        t = re.sub(r"^please\s+", "", t)
+        if t == before:
+            break
+    return re.sub(r"\s+(?:please|right\s+now|now)$", "", t).strip()
+
+
 @dataclass
 class SkillResult:
     handled: bool
@@ -405,11 +441,12 @@ class LocalSkills:
         if not t:
             return SkillResult(False)
 
-        # Time & Date
-        if re.fullmatch(r"(what )?(time is it|is the time|s the time)( right now| now)?", t):
+        # Time & Date: answer from the local clock, never route to the agent.
+        core = _question_core(t)
+        if _TIME_QUESTION.fullmatch(core):
             now = local_now()
             return SkillResult(True, f"It's {now.strftime('%-I:%M %p')}.")
-        if re.fullmatch(r"(what )?(day|date)( is it| is today| s today)( today)?", t):
+        if _DATE_QUESTION.fullmatch(core):
             now = local_now()
             return SkillResult(True, f"Today is {now.strftime('%A, %B %-d')}.")
 

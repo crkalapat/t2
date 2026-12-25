@@ -62,6 +62,14 @@ def test_franklin_prompts_give_agents_no_gender():
     assert rule in VOICE_AGENT_SYSTEM
 
 
+def test_franklin_prompt_answers_time_from_the_clock_line():
+    instructions = build_system_instructions(_context())
+
+    assert "It is Monday 3 PM." in instructions
+    assert "For a current time or date question, answer right away" in instructions
+    assert "never call ask_agent or another tool for it" in instructions
+
+
 def _provider(kind: str, ws: FakeWS, monkeypatch: pytest.MonkeyPatch):
     async def mock_connect(*args, **kwargs):
         return ws
