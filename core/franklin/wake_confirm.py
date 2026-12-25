@@ -43,10 +43,12 @@ class WakeConfirmResult:
     reason: str = ""
 
 
-# In noise: enough for the network trained on it, when T2 heard the name too. Over 4.5 h of nonstop speech this let
-# through 0.9 false wakes an hour (0.2 without), none of 96 "frankly"s, and with someone else talking at a third of
-# the user's loudness it took "Franklin" from 38% accepted to 73%.
-NOISY_THRESHOLD = 0.98
+# In noise: enough for the network trained on it (128 channels), when T2 heard the name too. Over 4.5 h of nonstop
+# speech this let through 1.1 false wakes an hour (0.2 without), and none of 48 "frankly"s or 2,000 noises (most
+# noises were in its training). With someone else talking at half the user's loudness it takes "Franklin" to 69%
+# accepted, from 38% with the 32-channel network it replaced; just as loud, to 60% from 25%. Measure again and
+# reset this whenever the network is trained again.
+NOISY_THRESHOLD = 0.998
 QUIET_OWW_THRESHOLD = 0.95    # the word model must be this sure when Silero hears nobody
 
 

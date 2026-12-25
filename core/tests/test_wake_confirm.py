@@ -195,7 +195,7 @@ def test_a_soft_franklin_counts_even_when_silero_hears_no_speech(monkeypatch, sc
     assert result.accepted is accepted and result.reason == ("oww" if accepted else "no_speech")
 
 
-@pytest.mark.parametrize("score,barge_in,accepted", [(0.99, False, True), (0.97, False, False), (0.99, True, False)])
+@pytest.mark.parametrize("score,barge_in,accepted", [(0.999, False, True), (0.99, False, False), (0.999, True, False)])
 def test_the_noisy_room_model_counts_when_the_others_say_no(monkeypatch, score, barge_in, accepted):
     confirmer = WakeConfirmer(CoreConfig().wake)
     if not confirmer.ready:
