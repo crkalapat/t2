@@ -316,6 +316,14 @@ async def test_work_for_one_agent_goes_to_its_own_chat(monkeypatch, coding, dot,
     assert JuntoClient._recent[-1]["room_id"] == went_to[0]
 
 
+def test_a_reply_with_a_picture_is_said_out_loud():
+    shot = {"mime": "image/png"}
+    assert JuntoClient._spoken({"body": "Done.", "attachments": []}) == "Done."
+    assert JuntoClient._spoken({"body": "", "attachments": [shot]}) == "There is a picture in Junto."
+    assert JuntoClient._spoken({"body": "Your week", "attachments": [shot, shot]}) == "Your week\n\nThere are 2 pictures in Junto."
+    assert JuntoClient._spoken({"body": None}) == ""
+
+
 def test_claude_means_the_agent_called_claude_when_there_is_one(monkeypatch):
     client = JuntoClient.__new__(JuntoClient)
     code = {"handle": "claude", "name": "Claude Code", "kind": "claude-code"}

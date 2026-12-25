@@ -806,6 +806,16 @@ class JuntoClient:
                 return await self._watch_replies(http, room_id, agent_id, after, handle, on_progress, patience_s, poll_s, heard)
         return await self._watch_replies(http, room_id, agent_id, after, handle, on_progress, patience_s, poll_s, None)
 
+    @staticmethod
+    def _spoken(message: dict) -> str:
+        """A reply as T2 says it: one with a picture says there's one to look at."""
+        body = str(message.get("body") or "").strip()
+        pictures = sum(str(f.get("mime", "")).startswith("image/") for f in message.get("attachments") or [])
+        if not pictures:
+            return body
+        there = f"There {'is a picture' if pictures == 1 else f'are {pictures} pictures'} in Junto."
+        return f"{body}\n\n{there}" if body else there
+
     async def _watch_replies(self, http: httpx.AsyncClient, room_id: str, agent_id: str, after: int, handle: str,
                              on_progress: Callable[[str, float], Awaitable[None]] | None,
                              patience_s: float | None, poll_s: float | None,
@@ -839,9 +849,9 @@ class JuntoClient:
             for m in r.json():
                 if (int(m.get("seq", 0)) > after and m.get("sender_type") == "agent"
                         and m.get("sender_agent_id") == agent_id
-                        and not m.get("streaming") and str(m.get("body", "")).strip()
+                        and not m.get("streaming") and self._spoken(m)
                         and int(m["seq"]) not in replies):
-                    replies[int(m["seq"])] = str(m["body"]).strip()
+                    replies[int(m["seq"])] = self._spoken(m)
                     last_new = now
             if replies and now - last_new >= self._settle_s:
                 break
