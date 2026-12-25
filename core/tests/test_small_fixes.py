@@ -244,3 +244,12 @@ async def test_plugging_t2_into_a_computer_ends_the_conversation_here():
     await session.handle_json({"type": "elsewhere"})
     assert session._provider is None and provider.close_reasons == ["elsewhere"]
     assert session.ws.json_sent("live")[-1]["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_hello_from_a_t2_that_is_elsewhere_starts_nothing():
+    session = make_session()
+    await session.handle_json({"type": "hello", "mode": "duplex", "volume": 60, "schedule": True, "elsewhere": True})
+    assert session._elsewhere and session.ws.sent == [] and session.volume_pct == 60
+    await session.handle_json({"type": "hello", "mode": "duplex", "volume": 60, "schedule": True})
+    assert not session._elsewhere and session.ws.json_sent("time") and session.ws.json_sent("strips")

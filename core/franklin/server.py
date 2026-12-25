@@ -2285,7 +2285,7 @@ class T2DeviceSession:
             self.quiet_mode = bool(msg.get("quiet", False))
             self.muted = bool(msg.get("muted", False))
             self.night_mode = bool(msg.get("night", False))
-            self._elsewhere = False
+            self._elsewhere = bool(msg.get("elsewhere", False))
             self._talked_s = 0.0
             self._over_listener = None
             if msg.get("duck") and self.wake_confirmer and self.wake_confirmer.ready:
@@ -2293,6 +2293,9 @@ class T2DeviceSession:
             log.info("T2 hello: mode=%s vol=%d%% muted=%s quiet=%s stage2=%s",
                      self.mode, self.volume_pct, self.muted, self.quiet_mode,
                      bool(self.wake_confirmer and self.wake_confirmer.ready))
+            if self._elsewhere:
+                log.info("T2 is plugged into a computer whose Core has it")
+                return                      # its next hello comes when it's back
             self._lights_return = "lights" in msg
             if msg.get("schedule"):
                 self.schedule = self.schedule or Schedule()

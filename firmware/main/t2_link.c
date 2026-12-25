@@ -97,6 +97,9 @@ static bool is_agent_light_msg(const char *json)
     return lights;
 }
 
+static void hello_json(char *buf, size_t len, bool elsewhere);
+static esp_err_t tx_enqueue(uint8_t type, const void *data, size_t len);
+
 static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)arg; (void)base;
@@ -108,7 +111,13 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
             s_connected = true;
             s_txt_len = 0;
             s_pcm_has_carry = false;
-            t2_link_send_hello();
+            {
+                /* Straight to this Core. While USB Link is up everything else goes to the computer's: this went there
+                 * too, so that one started over in the middle of a conversation, and this one thought it had T2. */
+                char hello[400];
+                hello_json(hello, sizeof(hello), t2_usb_link_is_active());
+                tx_enqueue(TX_TYPE_TEXT, hello, strlen(hello));
+            }
             if (s_cbs.on_connected) s_cbs.on_connected(true, s_cbs.ctx);
             break;
 
@@ -308,24 +317,31 @@ esp_err_t t2_link_send_json(const char *json)
     return tx_enqueue(TX_TYPE_TEXT, json, strlen(json));
 }
 
-esp_err_t t2_link_send_hello(void)
+/* elsewhere: T2 is on another Core (USB Link), so this one shouldn't speak up */
+static void hello_json(char *buf, size_t len, bool elsewhere)
 {
     t2_config_t cfg;
     t2_status_t st;
     t2_config_get(&cfg);
     t2_status_get(&st);
     const t2_light_mode_t lights = t2_leds_get_light_mode();
-    char buf[350];
-    snprintf(buf, sizeof(buf),
+    snprintf(buf, len,
              "{\"type\":\"hello\",\"device\":\"t2\",\"firmware\":\"0.1.0\","
              "\"name\":\"%s\",\"sample_rate\":%d,\"mode\":\"%s\",\"transport\":\"%s\","
-             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true,\"lights\":\"%s\"}",
+             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true,\"lights\":\"%s\"%s}",
              cfg.device_name, T2_AUDIO_SAMPLE_RATE,
              cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
-             t2_usb_link_is_active() ? "usb" : "wifi",
+             t2_usb_link_is_active() && !elsewhere ? "usb" : "wifi",
              st.muted ? "true" : "false", st.volume_pct,
              st.quiet_mode ? "true" : "false", st.night_mode ? "true" : "false",
-             lights == T2_LIGHT_OFF ? "off" : lights == T2_LIGHT_NIGHT ? "night" : "on");
+             lights == T2_LIGHT_OFF ? "off" : lights == T2_LIGHT_NIGHT ? "night" : "on",
+             elsewhere ? ",\"elsewhere\":true" : "");
+}
+
+esp_err_t t2_link_send_hello(void)
+{
+    char buf[400];
+    hello_json(buf, sizeof(buf), false);
     return t2_link_send_json(buf);
 }
 

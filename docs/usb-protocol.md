@@ -123,7 +123,8 @@ or 1.5 s later. If the voice is still there, Core sends `audio_stop`. T2 says it
 in `hello`.
 
 T2 sends `elsewhere` over Wi-Fi as USB Link takes over. That Core stays connected, but ends the conversation it was in
-and no longer ticks or speaks up when an agent needs the user; the next `hello` ends it. T2 also ends a conversation by
+and no longer ticks or speaks up when an agent needs the user; the next `hello` ends it. A Core that T2 reaches over
+Wi-Fi while it's on USB Link gets a `hello` with `elsewhere: true`, which means the same. T2 also ends a conversation by
 itself when it loses its Core or gets another one. `hello` also carries `night`.
 
 A `sound` with `unasked: true` says an agent finished. T2 skips it, and the `tick` for an agent that needs the user,
