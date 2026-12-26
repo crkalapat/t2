@@ -251,7 +251,7 @@ static void apply_volume_step(int delta_pct)
 
 /* A wake from the less certain detector, sent to Core without lights or chime: they come
  * when Core answers "wake_accept" (within QUIET_WAKE_TIMEOUT_US), or never. */
-#define QUIET_WAKE_TIMEOUT_US   3000000LL
+#define QUIET_WAKE_TIMEOUT_US   6000000LL    /* longer than Core waits for slow Wi-Fi (PREROLL_MAX_S) */
 static int64_t s_quiet_wake_us = 0;
 
 /* Laptop recording mode: Core captures a clean 30 s clip over USB Link. Detect the wake word

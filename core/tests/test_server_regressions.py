@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from franklin import awake, server as server_module
 from franklin.config import CoreConfig, DuplexCfg
 from franklin.duplex import DuplexEvent
 from franklin.server import T2DeviceSession, run_server
@@ -936,3 +937,52 @@ async def test_loopback_server_allows_empty_token(host: str, monkeypatch):
 
     with pytest.raises(ServeReached):
         await run_server(cfg, wake_confirmer=ImmediateConfirmer(ready=False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalls", [False, True])
+async def test_franklin_over_slow_wifi_is_waited_for(monkeypatch, stalls):
+    """It gave up after 1.5 s with half of the word's audio there, while the rest was on its way (2026-12-26)."""
+    monkeypatch.setattr(server_module, "PREROLL_WAIT_S", 0.06)
+    heard = []
+    confirmer = SimpleNamespace(ready=True, verify=lambda preroll, barge_in: heard.append(len(preroll)) or SimpleNamespace(accepted=False))
+    session = make_session(wake_confirmer=confirmer)
+    await session.handle_json(UNCERTAIN_WAKE)
+    for n in range(8):                                  # 8 pieces, much slower than the wait for any one of them
+        if not (stalls and n > 3):
+            await session.handle_audio(PREROLL_300MS[n * 1200:(n + 1) * 1200])
+        await asyncio.sleep(0.03)
+    await eventually(lambda: heard)
+    assert heard == [4800 if stalls else 9600]
+    await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_the_mac_stays_awake_while_someone_talks_to_t2(monkeypatch):
+    """It fell asleep 8 seconds into a question (2026-12-26)."""
+    running = []
+
+    class Caffeinate:
+        def __init__(self, cmd, **_kwargs):
+            assert cmd[:2] == ["/usr/bin/caffeinate", "-i"]
+            running.append(self)
+
+        def terminate(self):
+            running.remove(self)
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(awake.sys, "platform", "darwin")
+    monkeypatch.setattr(awake.subprocess, "Popen", Caffeinate)
+    session = make_session(mode="duplex", wake_confirmer=ImmediateConfirmer(), providers=[FakeProvider()])
+    await session.handle_json({"type": "wake", "source": "button", "preroll_ms": 0})
+    await eventually(lambda: session._provider is not None and not session._opening)
+    assert len(running) == 1
+    session._awake._since -= 40                         # a long conversation renews it
+    session._awake.hold()
+    session._awake.hold()
+    assert len(running) == 1
+    await session._close_duplex("idle_linger", enter_standby=False)
+    assert running == []
+    await dispose(session)

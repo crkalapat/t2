@@ -2,6 +2,7 @@
 
 Smart Turn v3 (github.com/pipecat-ai/smart-turn, BSD-2-Clause) judges by how the last few seconds sound, not
 by the words. Core uses it to answer a finished sentence sooner without cutting off "the story of the, uh...".
+A sentence broken off without a "uh" can sound finished to it, so LastWord also checks what it ended on.
 """
 from __future__ import annotations
 
@@ -75,6 +76,61 @@ class TurnEnd:
         return float(self._net.run(None, {"input_features": self._features(audio)[None]})[0].reshape(-1)[0])
 
 
+# Nobody ends a request on these
+HANGING = frozenset("""a an and the or but because if whether my your our their his of has i i'm we they it's what's which
+    between versus than uh um""".split())
+# Some do ("Where's it from?"), and "there" is often a misheard "the"
+MAYBE_HANGING = frozenset("""to for from with about in at by that can could would should will is are was were have had
+    like so when where there""".split())
+
+
+class LastWord:
+    """Was the user in the middle of a sentence? Goes by its last word, written down here by the small speech model that
+    also listens for "Franklin"."""
+
+    SECONDS = 4
+
+    def __init__(self, folder: Path, net: str):
+        self.ready = False
+        try:
+            import numpy as np
+            import sherpa_onnx
+            self._np = np
+            self._ears = sherpa_onnx.OnlineRecognizer.from_transducer(
+                tokens=str(folder / "tokens.txt"), encoder=str(folder / f"encoder-{net}"),
+                decoder=str(folder / f"decoder-{net}"), joiner=str(folder / f"joiner-{net}"),
+                num_threads=2, decoding_method="greedy_search")
+        except Exception as e:  # noqa: BLE001 - only an extra opinion
+            log.warning("Can't check how sentences end: %s", e)
+            return
+        self.ready = True
+
+    def _words(self, pcm16: bytes) -> list[str]:
+        np = self._np
+        audio = np.frombuffer(pcm16[: len(pcm16) // 2 * 2], dtype=np.int16)[-self.SECONDS * RATE:].astype(np.float32) / 32768
+        if not len(audio):
+            return []
+        audio = audio * min(30.0, 0.3 / max(1e-4, float(np.abs(audio).max())))
+        stream = self._ears.create_stream()
+        stream.accept_waveform(RATE, np.concatenate((np.zeros(3200, np.float32), audio, np.zeros(6400, np.float32))))
+        stream.input_finished()
+        while self._ears.is_ready(stream):
+            self._ears.decode_stream(stream)
+        return self._ears.get_result(stream).lower().split()
+
+    def at_most(self, pcm16: bytes) -> float:
+        """How finished a turn that ends on this word can be (0 to 1)."""
+        words = self._words(pcm16)
+        if len(words) < 2:              # just "Franklin", or nothing it could make out
+            return 1.0
+        if words[-1] == "of" and words[-2] in ("it", "that", "them", "this", "light", "lights"):
+            return 1.0                  # "Turn it off", misheard
+        limit = 0.2 if words[-1] in HANGING else 0.5 if words[-1] in MAYBE_HANGING else 1.0
+        if limit < 1.0:
+            log.info("The user stopped at \"%s\": giving them longer", words[-1])
+        return limit
+
+
 class TurnWatcher:
     """Follows the user's turn from the audio sent to the voice model, and says when it's over.
 
@@ -90,8 +146,9 @@ class TurnWatcher:
     MIN_SPEECH_S = 0.25
     TALKING_S = 0.12
 
-    def __init__(self, speech_prob, turn_end: TurnEnd, pause_s: float):
+    def __init__(self, speech_prob, turn_end: TurnEnd, pause_s: float, last_word: LastWord | None = None):
         """speech_prob(chunk, state) -> (probability, state) for 1024 bytes of audio; state None starts over."""
+        self._last_word = last_word
         self._prob, self._end, self.pause_s = speech_prob, turn_end, pause_s
         self.reset()
 
@@ -133,7 +190,11 @@ class TurnWatcher:
 
     def look(self) -> bool:
         """Judge how it sounds so far (tens of ms: not for the event loop). True when surely done."""
-        self._scores.append(self._end.finished(bytes(self._said)))
+        said = bytes(self._said)
+        score = self._end.finished(said)
+        if self._scores and score >= self.UNFINISHED and self._last_word is not None:
+            score = min(score, self._last_word.at_most(said))
+        self._scores.append(score)
         return len(self._scores) >= 2 and min(self._scores) >= self.SURE
 
     @property

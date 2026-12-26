@@ -28,9 +28,11 @@ static const char *TAG = "t2_link";
  * The wake preroll is a 45 KB burst; written straight from the audio task with a 40 ms timeout,
  * the first one after an idle spell stalled on Wi-Fi, and esp_websocket_client drops the
  * connection when a write times out (EVT, 2026-12-15). The sender can wait much longer. */
-#define TX_QUEUE_BYTES      (96 * 1024)     /* ~3 s of 16 kHz PCM, in PSRAM */
+#define TX_QUEUE_BYTES      (256 * 1024)    /* ~8 s of 16 kHz PCM, in PSRAM: what a stall holds back */
 #define TX_MSG_MAX          4096
-#define TX_SEND_TIMEOUT_MS  2000
+/* A write that times out drops the connection, and with it the conversation; dialing again takes 4-6 s.
+ * Wi-Fi stalls of 2-4 s happen (2026-12-26), and TCP picks up again by itself, so sit them out. */
+#define TX_SEND_TIMEOUT_MS  7000
 #define TX_TYPE_TEXT        0x01
 #define TX_TYPE_BIN         0x02
 

@@ -393,11 +393,13 @@ static void audio_fetch_task(void *arg)
 
             if (wake_hit && st.live_active && !voice_playing && wr != T2_WAKE_NEURAL) {
                 /* Mid-conversation the model hears everything anyway: a maybe adds nothing */
-            } else if (wake_hit && (wr != T2_WAKE_NEURAL || voice_playing)) {
+            } else if (wake_hit && (wr != T2_WAKE_NEURAL || voice_playing || st.live_active)) {
                 /* MultiNet and a "maybe" also fire on "frankly", "Frank": stay dark and silent until
                  * Core's Stage-2 agrees. While T2 talks even a sure one is checked first, because its
                  * own voice can sound like the name: turn down now, stop once Core agrees. Not for a
-                 * "maybe", which is usually T2 itself: a dip for each made it sound choppy. */
+                 * "maybe", which is usually T2 itself: a dip for each made it sound choppy.
+                 * Mid-conversation the lights are on already, and flashing them for "manufacturer
+                 * enclosure" only looked like T2 had stopped listening. */
                 last_wake_us = now_us;
                 if (voice_playing && wr == T2_WAKE_NEURAL && st.volume_pct <= TALK_OVER_MAX_VOL) {
                     s_wake_dip = true;

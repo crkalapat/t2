@@ -161,6 +161,30 @@ async def test_attach_probe_exception_closes_port_and_clears_connected_state(
 
 
 @pytest.mark.asyncio
+async def test_t2_is_left_alone_while_someone_talks_to_it_over_wifi(monkeypatch: pytest.MonkeyPatch):
+    """The Mac woke up in the middle of a conversation with the cloud's Core and took T2 over, which ended it."""
+    info, asked = {"device": "t2", "state": "listening", "in_conversation": True}, []
+
+    def probe(_ser, cmd, _timeout, *args):
+        asked.append(cmd)
+        return dict(info) if cmd == "t2cfg get" else None
+
+    async def no_agents():
+        return []
+
+    monkeypatch.setattr(usb_bridge, "_probe_t2_line_cmd", probe)
+    connector = UsbAutoConnector(CoreConfig())
+    monkeypatch.setattr(connector, "refresh_agents", no_agents)
+    for talking, commands in ((True, ["t2cfg get"]), (False, ["t2cfg get", "usb_link"])):
+        ser = _FakeSerial()
+        monkeypatch.setattr(usb_bridge.serial, "Serial", lambda *args, **kwargs: ser)
+        info["in_conversation"] = talking
+        asked.clear()
+        await connector._try_attach(ser.port)
+        assert asked == commands and ser.closed
+
+
+@pytest.mark.asyncio
 async def test_watcher_continues_after_serial_probe_exceptions(monkeypatch: pytest.MonkeyPatch):
     serials = {name: _FakeSerial(name) for name in ("bad", "also-bad")}
     monkeypatch.setattr(

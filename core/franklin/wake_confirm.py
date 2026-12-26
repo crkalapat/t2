@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .audio_util import apply_gain_pcm16, pcm16_to_wav
 from .config import WakeCfg
-from .turn import TurnEnd, TurnWatcher
+from .turn import LastWord, TurnEnd, TurnWatcher
 from .wake_net import WakeNet
 
 log = logging.getLogger("franklin.wake_confirm")
@@ -68,6 +68,7 @@ class WakeConfirmer:
         self._n_feats = 16
         self._silero = None
         self._turn_end = None
+        self._last_word: LastWord | None = None
         self._kws = None
         self._noisy: WakeNet | None = None
         self._warm = None               # WakeStream's starting state, filled in on first use
@@ -164,6 +165,13 @@ class WakeConfirmer:
             except Exception as e:
                 log.warning("Stage-2 Sherpa KWS skipped: %s", e)
 
+        # 4. When the user is done talking. Here, not in the first conversation, which it held up
+        if self._silero is not None:
+            self._turn_end = TurnEnd(str(models_dir))
+            if self._turn_end.ready and self._kws is not None:
+                last_word = LastWord(kws_dir, KWS_NET)
+                self._last_word = last_word if last_word.ready else None
+
         self.ready = (self._ww is not None) or (self._kws is not None)
 
     def _run_oww(self, pcm_i16, hold_frames: int) -> float:
@@ -219,7 +227,9 @@ class WakeConfirmer:
             return None
         if self._turn_end is None:
             self._turn_end = TurnEnd(self.cfg.models_dir)
-        return TurnWatcher(self._speech_prob, self._turn_end, pause_s) if self._turn_end.ready else None
+        if not self._turn_end.ready:
+            return None
+        return TurnWatcher(self._speech_prob, self._turn_end, pause_s, self._last_word)
 
     def _speech_prob(self, chunk: bytes, state):
         np = self._np

@@ -341,6 +341,7 @@ class UsbAutoConnector:
         self.fixed_port = fixed_port
         self.wake_confirmer = wake_confirmer
         self.connected_port: str = ""
+        self._waiting_for: str = ""
         self.device_info: dict[str, Any] = {}
         self.discovered_agents: list[DiscoveredAgent] = []
         self.active_agent: DiscoveredAgent | None = None
@@ -466,6 +467,14 @@ class UsbAutoConnector:
             info = await self._ask_t2(ser)
             if info is None:
                 return
+            if info.get("in_conversation"):
+                # Over Wi-Fi, with another Core: this Mac just woke up, or T2 was just plugged in. Taking T2 now
+                # would hang up on the user, so look again in a moment.
+                if self._waiting_for != port:
+                    self._waiting_for = port
+                    log.info("T2 is in the middle of a conversation over Wi-Fi; attaching once it's over")
+                return
+            self._waiting_for = ""
 
             self.connected_port = port
             self.device_info = info

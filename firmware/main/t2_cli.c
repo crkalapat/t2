@@ -463,6 +463,7 @@ static int cmd_t2cfg(int argc, char **argv)
         cJSON_AddStringToObject(root, "transport", t2_usb_link_is_active() ? "usb" : "wifi");
         cJSON_AddBoolToObject(root, "usb_audio", t2_usb_dev_is_composite());
         cJSON_AddStringToObject(root, "state", t2_state_name(st.state));
+        cJSON_AddBoolToObject(root, "in_conversation", st.live_active);
         cJSON_AddStringToObject(root, "mode", cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic");
         cJSON_AddNumberToObject(root, "volume", st.volume_pct);
         cJSON_AddNumberToObject(root, "vol_cap", st.volume_cap_pct);

@@ -28,6 +28,9 @@
 #define USB_TX_PIECE        128     /* bytes per write; must stay under the driver's TX ring */
 #define USB_HEARTBEAT_TO_US 4500000LL   /* 4.5 s without host frame -> exit back to CLI + Wi-Fi */
 
+/* A sleeping computer can't answer: go back to Wi-Fi at once instead of being deaf for those 4.5 s */
+#define USB_ASLEEP_TO_US    400000LL
+
 #define USB_AUDIO_FRAME     1024
 /* Outgoing frames go through a queue and a sender task, as on the Wi-Fi link: PCM comes from the
  * real-time audio task, which must never wait on a slow or stalled host (30 ms per USB write). */
@@ -201,6 +204,7 @@ void t2_usb_link_run_blocking(void)
     uint16_t fpos = 0;
     uint8_t rx_buf[256];
     int64_t last_rx_us = esp_timer_get_time();
+    int64_t awake_us = last_rx_us;
 
     while (s_active) {
         int n = t2_usb_port_read(rx_buf, sizeof(rx_buf), 50);
@@ -210,8 +214,15 @@ void t2_usb_link_run_blocking(void)
             if ((now_us - last_rx_us) > USB_HEARTBEAT_TO_US) {
                 break; /* Host disconnected or stopped heartbeating */
             }
+            if (!t2_usb_port_asleep()) {
+                awake_us = now_us;
+            } else if (now_us - awake_us > USB_ASLEEP_TO_US) {
+                break;
+            }
             continue;
         }
+
+        awake_us = now_us;
 
         for (int i = 0; i < n; i++) {
             uint8_t b = rx_buf[i];

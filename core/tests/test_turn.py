@@ -7,16 +7,16 @@ import pytest
 from franklin.duplex.base import DuplexEvent
 from franklin.duplex.gemini_live import PATIENT_MS, GeminiLiveProvider
 from franklin.config import GeminiLiveCfg
-from franklin.turn import TurnEnd, TurnWatcher
+from franklin.turn import LastWord, TurnEnd, TurnWatcher
 from test_server_regressions import FakeProvider, ImmediateConfirmer, dispose, make_session
 
 TALK, QUIET = b"\x01" * 1024, bytes(1024)       # 32 ms each
 
 
-def watcher(*scores, pause_s=1.5):
+def watcher(*scores, pause_s=1.5, last_word=None):
     left = list(scores)
     end = SimpleNamespace(finished=lambda said: left.pop(0))
-    return TurnWatcher(lambda chunk, state: (1.0 if chunk == TALK else 0.0, state), end, pause_s)
+    return TurnWatcher(lambda chunk, state: (1.0 if chunk == TALK else 0.0, state), end, pause_s, last_word)
 
 
 def quiet_until_over(turn, limit_s=4.0):
@@ -43,6 +43,30 @@ def test_how_long_it_waits_depends_on_how_it_sounded(scores, after):
     turn = watcher(*scores)
     say(turn)
     assert quiet_until_over(turn) == pytest.approx(after, abs=0.04)
+
+
+@pytest.mark.parametrize("words,after", [
+    ("is there a white manufacturer enclosure that has", 2.5),      # it answered this one (2026-12-26)
+    ("what's this made for", 1.5),
+    ("turn it of", 0.6),                                            # "off", misheard
+    ("how much does petg cost", 0.6),
+    ("a", 0.6),
+])
+def test_a_sentence_left_hanging_gets_longer_however_finished_it_sounded(words, after):
+    last_word = LastWord.__new__(LastWord)
+    last_word._words = lambda pcm16: words.split()
+    turn = watcher(0.97, 0.98, last_word=last_word)
+    say(turn)
+    assert quiet_until_over(turn) == pytest.approx(after, abs=0.04)
+
+
+def test_the_real_ears_load_and_hear_nothing_in_silence():
+    from pathlib import Path
+    from franklin.wake_confirm import KWS_DIR_NAME, KWS_NET
+    if not (Path("models") / KWS_DIR_NAME).is_dir():
+        pytest.skip("needs the small speech model")
+    ears = LastWord(Path("models") / KWS_DIR_NAME, KWS_NET)
+    assert ears.ready and ears.at_most(bytes(32000)) == 1.0 and ears.at_most(b"") == 1.0
 
 
 def test_talking_again_starts_the_wait_over():

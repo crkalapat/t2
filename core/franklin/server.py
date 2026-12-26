@@ -26,6 +26,7 @@ from websockets.exceptions import ConnectionClosed
 
 from .agent import AgentClient
 from .approvals import APPROVE, ASKING, DENY, DOUBT, Decider, Request
+from .awake import StayAwake
 from .board import AgentBoard, Change, Finished, HeldUpdates, Report
 from .classic import ClassicSpeech
 from .clock import find_place, find_timezone, is_evening, local_now, next_morning, posix_tz
@@ -45,6 +46,9 @@ from .wake_confirm import WakeConfirmer
 log = logging.getLogger("franklin.server")
 
 # How long after T2 finishes playing to keep its echo out of the model's input (room tail)
+# T2 sends the 1.4 s around "Franklin" for Core to check. On slow Wi-Fi it trickles in: wait this long for more of it,
+PREROLL_WAIT_S = 1.5
+PREROLL_MAX_S = 4.5             # but not longer than T2 waits for the answer (QUIET_WAKE_TIMEOUT_US in main.c)
 ECHO_TAIL_S = 0.3
 # Silence allowed after a wake before the user's first request is answered (thinking pauses)
 FIRST_ASK_S = 8.0
@@ -245,6 +249,7 @@ class T2DeviceSession:
         self.quiet_mode = False
         self.muted = False
 
+        self._awake = StayAwake()
         # Stage-2 wake confirmation buffer (collects T2's preroll burst ~15-40 ms before verifying)
         self._pending_wake_buf = bytearray()
         self._pending_wake_target_bytes = 0
@@ -1357,6 +1362,8 @@ class T2DeviceSession:
             await provider.close(reason)
         if reader and reader is not asyncio.current_task():
             reader.cancel()
+        if self._provider is None and not self._pending_wake_active and not self._opening:
+            self._awake.release()       # (unless they said "Franklin" again meanwhile)
 
     async def _standby_timer(self) -> None:
         try:
@@ -1372,6 +1379,7 @@ class T2DeviceSession:
             while self._provider is not None:
                 await asyncio.sleep(0.5)
                 now = time.monotonic()
+                self._awake.hold()
                 if getattr(self._provider, "busy", False):      # working on an answer nobody can hear yet
                     self._last_activity, self._activity_src = now, "working on it"
                 await self._sync_live_state(now)
@@ -2364,6 +2372,7 @@ class T2DeviceSession:
             wake_generation = self._invalidate_pending_wake()
             self._cancel_classic_tasks()
             self._wake_at = time.monotonic()
+            self._awake.hold()          # lets go by itself after a minute unless a conversation comes of it
 
             # Button taps & standby follow-ups skip Stage-2 (always instant & 100% intentional).
             # An explicit >=300 ms preroll is firmware's "uncertain detector" signal. Fail closed
@@ -2387,8 +2396,12 @@ class T2DeviceSession:
                 async def _timeout_stage2() -> None:
                     # Normally the whole preroll lands in tens of ms and finalizes on its own;
                     # this only bounds a slow link. Too short a wait cuts off the end of the
-                    # preroll, which is where the wake word is.
-                    await asyncio.sleep(1.5)
+                    # preroll, which is where the wake word is, so wait on while it's still coming.
+                    give_up = time.monotonic() + PREROLL_MAX_S
+                    got = -1
+                    while got < len(self._pending_wake_buf) and time.monotonic() < give_up:
+                        got = len(self._pending_wake_buf)
+                        await asyncio.sleep(PREROLL_WAIT_S)
                     self._schedule_stage2_finalize()
 
                 self._pending_wake_timer = asyncio.create_task(_timeout_stage2())

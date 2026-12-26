@@ -44,7 +44,7 @@ prefix are log output and can be ignored. A command line can be at most 1024 cha
 
 | Command | Reply |
 | --- | --- |
-| `t2cfg get` | Device state: `device`, `firmware`, `name`, `state` (while it's `boot` the Wi-Fi networks aren't loaded yet, so ask again), `wifi_ssid` (current/most recently used network), `wifi_connected`, `wifi_networks` (array of remembered SSIDs, up to 8), `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
+| `t2cfg get` | Device state: `device`, `firmware`, `name`, `state` (while it's `boot` the Wi-Fi networks aren't loaded yet, so ask again), `in_conversation` (someone is talking with the Core it's on), `wifi_ssid` (current/most recently used network), `wifi_connected`, `wifi_networks` (array of remembered SSIDs, up to 8), `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
 | `t2cfg scan` | Nearby 2.4 GHz networks: `{"networks":[{"ssid":"…","rssi":-54,"auth":true}, …]}` (up to 16, duplicates removed) |
 | `t2cfg set <json>` | `{"ok":true}`, or `{"ok":false,"error":"invalid_json"\|"nvs"}` |
 | `usb_link` | `{"usb_link":true}`, then switches to Mode B |
@@ -81,8 +81,9 @@ frames), sends a `hello`, and from then on speaks only in frames:
 | `0x03` Heartbeat | Empty. The computer sends one every second, and T2 echoes it. |
 | `0x04` Close | Empty. Ends Mode B. |
 
-T2 leaves Mode B when it gets a Close frame, or when it has received nothing for 4.5
-seconds (for example, it was unplugged or Core quit). It then turns its logs back on,
+T2 leaves Mode B when it gets a Close frame, when it has received nothing for 4.5
+seconds (for example, it was unplugged or Core quit), or 0.4 seconds after the computer
+goes to sleep. It then turns its logs back on,
 prints `@T2 {"usb_link":false}`, and goes back to Mode A.
 
 ### Which link T2 uses
@@ -188,12 +189,14 @@ change, since that change may drop the link it came in on.
 Core watches for T2 by default (`--no-usb` turns this off, `--usb-port` pins a port). About
 every 1.2 seconds it looks for Espressif serial ports. For each new one it:
 
-1. Sends `t2cfg get` to confirm the device is running T2 firmware.
+1. Sends `t2cfg get` to confirm the device is running T2 firmware. If T2 is `in_conversation` with
+   another Core over Wi-Fi, Core leaves it alone and looks again until that's over.
 2. Looks for an AI agent on this computer (below).
 3. Sends `usb_link`, then runs the session over USB exactly like a Wi-Fi connection,
    sending a heartbeat every second.
 
-T2 then talks to this computer's Core and agent until it's unplugged. Voice still goes
+T2 then talks to this computer's Core and agent until it's unplugged. Core keeps a Mac from
+going to sleep by itself while someone is talking to T2 (closing the lid still does it). Voice still goes
 through the cloud model Core is set up with (GPT-Live, Gemini Live, or classic mode's
 smaller Gemini models), so T2 needs the computer to be online. USB only
 replaces the device's Wi-Fi hop.

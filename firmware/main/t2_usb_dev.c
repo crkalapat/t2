@@ -224,6 +224,11 @@ int t2_usb_port_read(uint8_t *buf, size_t len, uint32_t timeout_ms)
     return usb_serial_jtag_read_bytes(buf, len, pdMS_TO_TICKS(timeout_ms));
 }
 
+bool t2_usb_port_asleep(void)
+{
+    return s_composite && tud_mounted() && tud_suspended();
+}
+
 int t2_usb_port_write(const uint8_t *buf, size_t len, uint32_t timeout_ms)
 {
     if (!buf) return -1;

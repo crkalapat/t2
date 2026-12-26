@@ -53,6 +53,9 @@ esp_err_t t2_usb_dev_set_audio_saved(bool on);
 int t2_usb_port_read(uint8_t *buf, size_t len, uint32_t timeout_ms);
 int t2_usb_port_write(const uint8_t *buf, size_t len, uint32_t timeout_ms);
 
+/** The computer has put the bus to sleep, which it does when it goes to sleep itself */
+bool t2_usb_port_asleep(void);
+
 /** Drop off the bus for a while, as on a wall charger */
 void t2_usb_dev_unplug(int secs);
 
