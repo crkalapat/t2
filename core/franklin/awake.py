@@ -5,6 +5,8 @@ user mid-sentence. Closing the lid still puts it to sleep.
 """
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import logging
 import os
 import subprocess
@@ -12,6 +14,22 @@ import sys
 import time
 
 log = logging.getLogger("franklin.awake")
+
+
+_GRAPHICS = 0x2         # kIOPMSystemPowerStateCapabilityVideo
+
+
+def half_asleep() -> bool:
+    """A sleeping Mac wakes up every few minutes to check its mail, screen off, and drops off again within a minute
+    whatever anyone asks. T2 is better off with its Wi-Fi Core then."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        iokit = ctypes.CDLL(ctypes.util.find_library("IOKit"))
+        iokit.IOPMConnectionGetSystemCapabilities.restype = ctypes.c_uint32
+        return not iokit.IOPMConnectionGetSystemCapabilities() & _GRAPHICS
+    except (OSError, AttributeError, TypeError):
+        return False
 
 
 class StayAwake:

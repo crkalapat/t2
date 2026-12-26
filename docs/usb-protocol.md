@@ -44,10 +44,10 @@ prefix are log output and can be ignored. A command line can be at most 1024 cha
 
 | Command | Reply |
 | --- | --- |
-| `t2cfg get` | Device state: `device`, `firmware`, `name`, `state` (while it's `boot` the Wi-Fi networks aren't loaded yet, so ask again), `in_conversation` (someone is talking with the Core it's on), `wifi_ssid` (current/most recently used network), `wifi_connected`, `wifi_networks` (array of remembered SSIDs, up to 8), `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
+| `t2cfg get` | Device state: `device`, `firmware`, `name`, `state` (while it's `boot` the Wi-Fi networks aren't loaded yet, so ask again), `in_conversation` (someone is talking with the Core it's on, or just said its name), `wifi_ssid` (current/most recently used network), `wifi_connected`, `wifi_networks` (array of remembered SSIDs, up to 8), `core_url`, `core_connected`, `transport` (`usb` or `wifi`), `mode` (`duplex` or `classic`), `volume`, `vol_cap`, `muted`, `quiet`, `night`, `power_tier`, `cc1_mv`, `cc2_mv` |
 | `t2cfg scan` | Nearby 2.4 GHz networks: `{"networks":[{"ssid":"…","rssi":-54,"auth":true}, …]}` (up to 16, duplicates removed) |
 | `t2cfg set <json>` | `{"ok":true}`, or `{"ok":false,"error":"invalid_json"\|"nvs"}` |
-| `usb_link` | `{"usb_link":true}`, then switches to Mode B |
+| `usb_link` | `{"usb_link":true}`, then switches to Mode B. `{"usb_link":false,"in_conversation":true}` when someone is talking to T2 over Wi-Fi: ask again later |
 
 `t2cfg set` accepts any of `wifi_ssid`, `wifi_pass`, `core_url`, `core_token`, `mode`
 (`duplex`/`classic`) and `volume` (0–100). Settings are saved to flash immediately.
@@ -190,7 +190,8 @@ Core watches for T2 by default (`--no-usb` turns this off, `--usb-port` pins a p
 every 1.2 seconds it looks for Espressif serial ports. For each new one it:
 
 1. Sends `t2cfg get` to confirm the device is running T2 firmware. If T2 is `in_conversation` with
-   another Core over Wi-Fi, Core leaves it alone and looks again until that's over.
+   another Core over Wi-Fi, Core leaves it alone and looks again until that's over. It also leaves T2 on Wi-Fi
+   while a sleeping Mac is only half awake (screen off, for its own upkeep), if T2 has a Core there.
 2. Looks for an AI agent on this computer (below).
 3. Sends `usb_link`, then runs the session over USB exactly like a Wi-Fi connection,
    sending a heartbeat every second.

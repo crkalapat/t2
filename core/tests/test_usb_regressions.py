@@ -185,6 +185,32 @@ async def test_t2_is_left_alone_while_someone_talks_to_it_over_wifi(monkeypatch:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("core_connected, dozing, link, commands", [
+    (True, True, None, ["t2cfg get"]),                  # the cloud's Core has it, and this Mac is about to sleep again
+    (False, True, None, ["t2cfg get", "usb_link"]),     # nobody else has it
+    # "Franklin" came between the two questions
+    (True, False, {"usb_link": False, "in_conversation": True}, ["t2cfg get", "usb_link"]),
+])
+async def test_a_waking_mac_leaves_t2_with_the_core_that_has_it(monkeypatch, core_connected, dozing, link, commands):
+    asked, ser = [], _FakeSerial()
+
+    def probe(_ser, cmd, _timeout, *args):
+        asked.append(cmd)
+        return {"device": "t2", "state": "idle", "core_connected": core_connected} if cmd == "t2cfg get" else link
+
+    async def no_agents():
+        return []
+
+    monkeypatch.setattr(usb_bridge, "_probe_t2_line_cmd", probe)
+    monkeypatch.setattr(usb_bridge, "half_asleep", lambda: dozing)
+    monkeypatch.setattr(usb_bridge.serial, "Serial", lambda *args, **kwargs: ser)
+    connector = UsbAutoConnector(CoreConfig())
+    monkeypatch.setattr(connector, "refresh_agents", no_agents)
+    await connector._try_attach(ser.port)
+    assert asked == commands and ser.closed and connector.active_session is None
+
+
+@pytest.mark.asyncio
 async def test_watcher_continues_after_serial_probe_exceptions(monkeypatch: pytest.MonkeyPatch):
     serials = {name: _FakeSerial(name) for name in ("bad", "also-bad")}
     monkeypatch.setattr(

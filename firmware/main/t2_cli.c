@@ -428,6 +428,17 @@ static int cmd_timer(int argc, char **argv)
     return 0;
 }
 
+/* From the moment T2 hears its name, not only once Core has opened the conversation a second later: a Mac that woke
+ * up in between took T2 over and lost the question. */
+static bool in_conversation(void)
+{
+    t2_status_t st;
+    t2_status_get(&st);
+    return st.live_active || t2_audio_is_streaming() || st.state == T2_STATE_LISTENING ||
+           st.state == T2_STATE_TRANSCRIBING || st.state == T2_STATE_THINKING || st.state == T2_STATE_WORKING ||
+           st.state == T2_STATE_SPEAKING;
+}
+
 static int cmd_t2cfg(int argc, char **argv)
 {
     if (argc < 2) {
@@ -463,7 +474,7 @@ static int cmd_t2cfg(int argc, char **argv)
         cJSON_AddStringToObject(root, "transport", t2_usb_link_is_active() ? "usb" : "wifi");
         cJSON_AddBoolToObject(root, "usb_audio", t2_usb_dev_is_composite());
         cJSON_AddStringToObject(root, "state", t2_state_name(st.state));
-        cJSON_AddBoolToObject(root, "in_conversation", st.live_active);
+        cJSON_AddBoolToObject(root, "in_conversation", in_conversation());
         cJSON_AddStringToObject(root, "mode", cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic");
         cJSON_AddNumberToObject(root, "volume", st.volume_pct);
         cJSON_AddNumberToObject(root, "vol_cap", st.volume_cap_pct);
@@ -568,6 +579,11 @@ static int cmd_t2cfg(int argc, char **argv)
 static int cmd_usb_link(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    /* Asked again here: the user can say "Franklin" right after a computer's `t2cfg get` */
+    if (!t2_usb_link_is_active() && in_conversation()) {
+        printf("@T2 {\"usb_link\":false,\"in_conversation\":true}\n");
+        return 0;
+    }
     t2_usb_link_run_blocking();
     return 0;
 }

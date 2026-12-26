@@ -25,6 +25,7 @@ import serial
 from serial.tools import list_ports
 
 from .agent import AgentClient
+from .awake import half_asleep
 from .config import CoreConfig
 from .discover import DiscoveredAgent, discover_local_agents
 from .server import T2DeviceSession
@@ -474,6 +475,11 @@ class UsbAutoConnector:
                     self._waiting_for = port
                     log.info("T2 is in the middle of a conversation over Wi-Fi; attaching once it's over")
                 return
+            if info.get("core_connected") and half_asleep():
+                if self._waiting_for != port:
+                    self._waiting_for = port
+                    log.info("This computer is only half awake; leaving T2 on Wi-Fi until someone uses it")
+                return
             self._waiting_for = ""
 
             self.connected_port = port
@@ -496,6 +502,9 @@ class UsbAutoConnector:
             ack = await loop.run_in_executor(
                 None, _probe_t2_line_cmd, ser, "usb_link", 1.8, binary_tail
             )
+            if ack and ack.get("in_conversation"):
+                log.info("Someone just started talking to T2 over Wi-Fi; attaching once they're done")
+                return
             if not ack or not ack.get("usb_link"):
                 log.warning("T2 on %s did not enter usb_link mode", port)
                 return
