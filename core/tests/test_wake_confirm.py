@@ -206,3 +206,31 @@ def test_the_noisy_room_model_counts_when_the_others_say_no(monkeypatch, score, 
     confirmer._noisy = type("Net", (), {"score": staticmethod(lambda pcm: score)})
     result = confirmer.verify(bytes(44800), barge_in=barge_in)
     assert result.accepted is accepted and (result.reason == "noisy") is accepted
+
+
+def test_ordinary_talking_makes_the_noisy_room_model_wake_less_easily(monkeypatch):
+    """Two false wakes on 2026-12-26 came mid-sentence, seconds after Core had turned down other talking."""
+    confirmer = WakeConfirmer(WakeCfg(stage2_enabled=False))
+    import numpy as np
+    from franklin import wake_confirm
+    heard = {"score": 0.0, "speech": 1376, "now": 100.0}
+    confirmer._np, confirmer.ready = np, True
+    confirmer._noisy = type("Net", (), {"score": staticmethod(lambda pcm: heard["score"])})
+    monkeypatch.setattr(confirmer, "_run_silero_speech_ms", lambda pcm: heard["speech"])
+    monkeypatch.setattr(confirmer, "_run_oww", lambda pcm, hold_frames: 0.0)
+    monkeypatch.setattr(confirmer, "_run_sherpa", lambda pcm: False)
+    monkeypatch.setattr(wake_confirm.time, "monotonic", lambda: heard["now"])
+
+    def wakes(now, score, speech=1376):
+        heard.update(now=now, score=score, speech=speech)
+        return confirmer.verify(bytes(32000)).accepted
+
+    assert wakes(100, 0.9998)                       # out of nowhere: enough
+    assert not wakes(200, 0.03)                     # people talking
+    assert not wakes(203, 0.9998)                   # so this has to be surer
+    assert wakes(204, 0.99995)                      # and this is
+    assert wakes(230, 0.9998)                       # a while later it's back to normal
+    assert not wakes(300, 0.03, speech=500)         # a missed "Franklin" with a pause around it isn't chatter
+    assert wakes(302, 0.9998)
+    assert not wakes(400, 0.9)                      # nor is one that sounded a lot like it
+    assert wakes(402, 0.9998)

@@ -49,6 +49,13 @@ class WakeConfirmResult:
 # accepted, from 38% with the 32-channel network it replaced; just as loud, to 60% from 25%. Measure again and
 # reset this whenever the network is trained again.
 NOISY_THRESHOLD = 0.998
+# Ordinary talking gives that network many chances to be wrong, and both false wakes of 2026-12-26 ("the T2 enclosure",
+# "I guess I think for this") came mid-sentence, seconds after Core had turned down other talking. So for CHATTER_S
+# after that it has to be surer. The word model and sherpa still count as always.
+CHATTER_THRESHOLD = 0.9999
+CHATTER_S = 10.0
+CHATTER_SPEECH_MS = 1000      # nearly the whole clip: a "Franklin" with a pause around it that was missed is shorter
+CHATTER_NOISY_MAX = 0.5       # it sounded nothing like the name, or it may have been a missed one
 QUIET_OWW_THRESHOLD = 0.95    # the word model must be this sure when Silero hears nobody
 
 
@@ -71,6 +78,7 @@ class WakeConfirmer:
         self._last_word: LastWord | None = None
         self._kws = None
         self._noisy: WakeNet | None = None
+        self._chatter_at: float | None = None       # when T2 last took ordinary talking for its name
         self._warm = None               # WakeStream's starting state, filled in on first use
 
         if not cfg.stage2_enabled:
@@ -292,7 +300,12 @@ class WakeConfirmer:
         noisy = 0.0
         if not accepted and not barge_in and self._noisy is not None:
             noisy = self._noisy.score(pcm_i16)
-            accepted = noisy >= NOISY_THRESHOLD
+            chatter = self._chatter_at is not None and t0 - self._chatter_at < CHATTER_S
+            accepted = noisy >= (CHATTER_THRESHOLD if chatter else NOISY_THRESHOLD)
+            if noisy >= NOISY_THRESHOLD and not accepted:
+                log.info("Probably just people talking: %.4f sure it's the name, needs %.4f", noisy, CHATTER_THRESHOLD)
+            if speech_ms >= CHATTER_SPEECH_MS and noisy < CHATTER_NOISY_MAX:
+                self._chatter_at = t0
         ms = (time.monotonic() - t0) * 1000.0
         reason = "oww" if oww_score >= thr else "sherpa" if sherpa_hit else "noisy" if accepted else "below_threshold"
 
