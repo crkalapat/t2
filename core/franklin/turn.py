@@ -88,7 +88,7 @@ class LastWord:
     """Was the user in the middle of a sentence? Goes by its last word, written down here by the small speech model that
     also listens for "Franklin"."""
 
-    SECONDS = 4
+    SECONDS = 2                 # the cloud server needs a tenth of a second for each
 
     def __init__(self, folder: Path, net: str):
         self.ready = False
@@ -107,7 +107,7 @@ class LastWord:
 
     def _words(self, pcm16: bytes) -> list[str]:
         np = self._np
-        audio = np.frombuffer(pcm16[: len(pcm16) // 2 * 2], dtype=np.int16)[-self.SECONDS * RATE:].astype(np.float32) / 32768
+        audio = np.frombuffer(pcm16[: len(pcm16) // 2 * 2], dtype=np.int16)[-int(self.SECONDS * RATE):].astype(np.float32) / 32768
         if not len(audio):
             return []
         audio = audio * min(30.0, 0.3 / max(1e-4, float(np.abs(audio).max())))
@@ -158,6 +158,7 @@ class TurnWatcher:
         self._said = bytearray()
         self._speech_s = self.quiet_s = 0.0
         self._scores: list[float] = []
+        self._limit = 1.0
 
     def before(self, pcm16: bytes) -> None:
         """What led up to the turn, such as "Franklin": part of how it sounds, but nothing to answer yet."""
@@ -192,8 +193,10 @@ class TurnWatcher:
         """Judge how it sounds so far (tens of ms: not for the event loop). True when surely done."""
         said = bytes(self._said)
         score = self._end.finished(said)
-        if self._scores and score >= self.UNFINISHED and self._last_word is not None:
-            score = min(score, self._last_word.at_most(said))
+        if self._last_word is not None:
+            if not self._scores:        # at the first look, so it's known by the time an answer could start
+                self._limit = self._last_word.at_most(said)
+            score = min(score, self._limit)
         self._scores.append(score)
         return len(self._scores) >= 2 and min(self._scores) >= self.SURE
 
