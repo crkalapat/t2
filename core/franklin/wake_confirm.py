@@ -43,16 +43,20 @@ class WakeConfirmResult:
     reason: str = ""
 
 
-# In noise: enough for the network trained on it (128 channels), when T2 heard the name too. Over 4.5 h of nonstop
-# speech this let through 1.1 false wakes an hour (0.2 without), and none of 48 "frankly"s or 2,000 noises (most
-# noises were in its training). With someone else talking at half the user's loudness it takes "Franklin" to 69%
-# accepted, from 38% with the 32-channel network it replaced; just as loud, to 60% from 25%. Measure again and
-# reset this whenever the network is trained again.
-NOISY_THRESHOLD = 0.998
-# Ordinary talking gives that network many chances to be wrong, and both false wakes of 2026-12-26 ("the T2 enclosure",
+# In noise: how sure the networks trained on it (128 channels) have to be, when T2 heard the name too. Two of them
+# vote and the less sure one counts: the second was trained further on what the first took for "Franklin", mostly the
+# user's own everyday talking. At 0.99 each, on recordings the second never saw, they turned down all 74 clips of
+# talking (the first alone took "the T2 enclosure"), let through 2 false wakes in 3.7 h of nonstop speech, and took
+# 90% of "Franklin"s with someone else talking at half the user's loudness and 70% with them just as loud. The first
+# alone, at 0.998, took 90% and 66%. Measure again and reset this whenever a network is trained again.
+NOISY_NETS = ("franklin_noisy.bin", "franklin_noisy_talk.bin")
+NOISY_THRESHOLD = 0.99
+NOISY_THRESHOLD_ALONE = 0.998       # with only the first
+# Ordinary talking gives them many chances to be wrong, and both false wakes of 2026-12-26 ("the T2 enclosure",
 # "I guess I think for this") came mid-sentence, seconds after Core had turned down other talking. So for CHATTER_S
-# after that it has to be surer. The word model and sherpa still count as always.
-CHATTER_THRESHOLD = 0.9999
+# after that they have to be surer. The word model and sherpa still count as always.
+CHATTER_THRESHOLD = 0.998
+CHATTER_THRESHOLD_ALONE = 0.9999
 CHATTER_S = 10.0
 CHATTER_SPEECH_MS = 1000      # nearly the whole clip: a "Franklin" with a pause around it that was missed is shorter
 CHATTER_NOISY_MAX = 0.5       # it sounded nothing like the name, or it may have been a missed one
@@ -77,7 +81,7 @@ class WakeConfirmer:
         self._turn_end = None
         self._last_word: LastWord | None = None
         self._kws = None
-        self._noisy: WakeNet | None = None
+        self._noisy: list[WakeNet] = []
         self._chatter_at: float | None = None       # when T2 last took ordinary talking for its name
         self._warm = None               # WakeStream's starting state, filled in on first use
 
@@ -125,13 +129,13 @@ class WakeConfirmer:
             self._n_feats = int(self._ww.get_inputs()[0].shape[1])
             log.info("Stage-2 openWakeWord loaded: %s", ww_p.name)
 
-        noisy_p = models_dir / "franklin_noisy.bin"
-        if noisy_p.is_file():
-            try:
-                self._noisy = WakeNet(noisy_p, np)
-                log.info("Stage-2 noisy-room model loaded: %s", noisy_p.name)
-            except (ValueError, OSError) as e:
-                log.warning("Stage-2 noisy-room model skipped: %s", e)
+        for name in NOISY_NETS:
+            if (models_dir / name).is_file():
+                try:
+                    self._noisy.append(WakeNet(models_dir / name, np))
+                    log.info("Stage-2 noisy-room model loaded: %s", name)
+                except (ValueError, OSError) as e:
+                    log.warning("Stage-2 noisy-room model skipped: %s", e)
 
         # 2. Silero VAD v6 speech check
         sil_p = models_dir / "silero_vad.onnx"
@@ -298,12 +302,19 @@ class WakeConfirmer:
 
         accepted = (oww_score >= thr) or sherpa_hit
         noisy = 0.0
-        if not accepted and not barge_in and self._noisy is not None:
-            noisy = self._noisy.score(pcm_i16)
+        if not accepted and not barge_in and self._noisy:
+            alone = len(self._noisy) == 1
+            usual = NOISY_THRESHOLD_ALONE if alone else NOISY_THRESHOLD
             chatter = self._chatter_at is not None and t0 - self._chatter_at < CHATTER_S
-            accepted = noisy >= (CHATTER_THRESHOLD if chatter else NOISY_THRESHOLD)
-            if noisy >= NOISY_THRESHOLD and not accepted:
-                log.info("Probably just people talking: %.4f sure it's the name, needs %.4f", noisy, CHATTER_THRESHOLD)
+            needed = (CHATTER_THRESHOLD_ALONE if alone else CHATTER_THRESHOLD) if chatter else usual
+            noisy = 1.0
+            for net in self._noisy:
+                noisy = min(noisy, net.score(pcm_i16))
+                if noisy < CHATTER_NOISY_MAX:
+                    break                       # that's a no, whatever the other one says
+            accepted = noisy >= needed
+            if noisy >= usual and not accepted:
+                log.info("Probably just people talking: %.4f sure it's the name, needs %.4f", noisy, needed)
             if speech_ms >= CHATTER_SPEECH_MS and noisy < CHATTER_NOISY_MAX:
                 self._chatter_at = t0
         ms = (time.monotonic() - t0) * 1000.0

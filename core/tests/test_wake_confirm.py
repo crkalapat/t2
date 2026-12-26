@@ -203,7 +203,7 @@ def test_the_noisy_room_model_counts_when_the_others_say_no(monkeypatch, score, 
     monkeypatch.setattr(confirmer, "_run_silero_speech_ms", lambda pcm: 500)
     monkeypatch.setattr(confirmer, "_run_oww", lambda pcm, hold_frames: 0.1)
     monkeypatch.setattr(confirmer, "_run_sherpa", lambda pcm: False)
-    confirmer._noisy = type("Net", (), {"score": staticmethod(lambda pcm: score)})
+    confirmer._noisy = [type("Net", (), {"score": staticmethod(lambda pcm: score)})]
     result = confirmer.verify(bytes(44800), barge_in=barge_in)
     assert result.accepted is accepted and (result.reason == "noisy") is accepted
 
@@ -215,7 +215,7 @@ def test_ordinary_talking_makes_the_noisy_room_model_wake_less_easily(monkeypatc
     from franklin import wake_confirm
     heard = {"score": 0.0, "speech": 1376, "now": 100.0}
     confirmer._np, confirmer.ready = np, True
-    confirmer._noisy = type("Net", (), {"score": staticmethod(lambda pcm: heard["score"])})
+    confirmer._noisy = [type("Net", (), {"score": staticmethod(lambda pcm: heard["score"])})]
     monkeypatch.setattr(confirmer, "_run_silero_speech_ms", lambda pcm: heard["speech"])
     monkeypatch.setattr(confirmer, "_run_oww", lambda pcm, hold_frames: 0.0)
     monkeypatch.setattr(confirmer, "_run_sherpa", lambda pcm: False)
@@ -234,3 +234,21 @@ def test_ordinary_talking_makes_the_noisy_room_model_wake_less_easily(monkeypatc
     assert wakes(302, 0.9998)
     assert not wakes(400, 0.9)                      # nor is one that sounded a lot like it
     assert wakes(402, 0.9998)
+
+
+@pytest.mark.parametrize("scores,accepted", [
+    ((0.995, 0.995), True), ((0.9999, 0.6), False), ((0.6, 0.9999), False), ((0.3, None), False),
+])
+def test_both_noisy_room_models_have_to_agree(monkeypatch, scores, accepted):
+    import numpy as np
+    confirmer = WakeConfirmer(WakeCfg(stage2_enabled=False))
+    confirmer._np, confirmer.ready = np, True
+
+    def net(score):
+        return type("Net", (), {"score": staticmethod(lambda pcm: score if score is not None else pytest.fail("a waste"))})
+
+    confirmer._noisy = [net(s) for s in scores]
+    monkeypatch.setattr(confirmer, "_run_silero_speech_ms", lambda pcm: 500)
+    monkeypatch.setattr(confirmer, "_run_oww", lambda pcm, hold_frames: 0.0)
+    monkeypatch.setattr(confirmer, "_run_sherpa", lambda pcm: False)
+    assert confirmer.verify(bytes(32000)).accepted is accepted

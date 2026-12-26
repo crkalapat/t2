@@ -55,8 +55,21 @@ $D/.venv/bin/python train.py $D/t2_data.npz,$D/real.npz core.bin --hidden 128 --
 ```
 
 Copy it to `core/models/franklin_noisy.bin` on every machine that runs Core (keep it out of git, it's trained on
-the user's voice), then set `NOISY_THRESHOLD` in `core/franklin/wake_confirm.py` to what let through the false wakes
+the user's voice), then set `NOISY_THRESHOLD_ALONE` in `core/franklin/wake_confirm.py` to what let through the false wakes
 you can live with.
+
+When it wakes to ordinary talking, train a second one from it on the talking Core has turned down since (about 45
+minutes), as `core/models/franklin_noisy_talk.bin`. Both have to agree, which costs fewer real "Franklin"s than
+replacing the first. Before that, leave out rejected clips that may be a real "Franklin" said in noise: the first
+model scores them high and there are few words in them. The few it nearly fell for go in a folder of their own with
+more copies.
+
+```bash
+$D/.venv/bin/python gen_real.py $D/real_talk.npz --clips TALKING_DIR --models ../../../core/models \
+    --speech $D/dl-librispeech/LibriSpeech/dev-clean --hold-out YYYYMMDD --copies 30
+$D/.venv/bin/python train.py $D/t2_data.npz,$D/real.npz,$D/real_talk.npz talk.bin --init core.bin.pt --hidden 128 \
+    --lr 1e-3 --rounds 4 --steps 3000 --qat-rounds 1 --real-share 0.5
+```
 
 The file carries two thresholds. Over the higher one T2 lights up at once; over the lower one ("maybe") it
 stays dark and asks Core first. `train.py` sets the lower one to about 120 checks an hour of nonstop talking.
