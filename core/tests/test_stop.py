@@ -58,6 +58,8 @@ class Talk:
         await self.session._handle_duplex_event(self.provider, DuplexEvent(kind="transcript", role="user", text=text), [False])
 
     async def model_talks(self, seconds=0.1):
+        if self.session._provider is not self.provider:
+            return                      # hung up on: the reader drops what it still says
         await self.session._handle_duplex_event(self.provider, DuplexEvent(kind="audio", audio_pcm16=PCM * round(seconds * 10)), [False])
 
     @property
@@ -94,13 +96,40 @@ async def test_stop_in_silence_stops_the_one_task_there_is():
 
 
 @pytest.mark.asyncio
-async def test_which_of_two_is_asked():
+@pytest.mark.parametrize("answer,stopped", [("Codex.", ["codex"]), ("the kodak one", ["codex"]), ("both", ["codex", "claude"]),
+                                            ("what's the weather", []),
+                                            ("tell codex to add a test for that", [])])
+async def test_which_of_two_is_asked(answer, stopped):
     t = Talk()
     t.gave("codex", ago=300)
     t.gave("claude", ago=200)
+    said = []
+
+    async def speak(text, tint="none"):
+        said.append(text)
+        return True
+    t.session._speak_classic = speak
     await t.says("Franklin, stop.")
+    await t.model_talks()               # "Understood."
+    await eventually(lambda: said)
+    assert said == ["Stop which one: Codex or Claude?"] and not t.asked and not t.audio
+    t.session._heard_words_at -= 5
+    await t.says(answer)
+    if stopped:                         # it takes the name for a new request
+        await t.session._handle_duplex_event(
+            t.provider, DuplexEvent(kind="tool_call", call_id="c", tool_name="ask_agent", tool_args={"request": answer}), [False])
+        assert not t.session._active_jobs
     await t.model_talks()
-    assert not t.asked and t.audio      # the voice model gets to ask
+    assert [path for path, _ in t.asked] == [f"/api/v1/messages/m-{key}/stop" for key in stopped]
+    assert bool(t.audio) is not bool(stopped)       # anything else is for the voice model
+    await dispose(t.session)
+
+
+@pytest.mark.asyncio
+async def test_the_voice_model_can_stop_one_by_name():
+    t = Talk()
+    t.gave("codex", ago=300)
+    t.gave("claude", ago=200)
     await t.session._stop_tool(t.provider, "c1", "")
     assert "Codex or Claude" in t.provider.tool_results[0][2]
     await t.session._stop_tool(t.provider, "c2", "Claude")

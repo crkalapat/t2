@@ -292,6 +292,8 @@ class T2DeviceSession:
         self._asked: dict[str, tuple[str, str, float]] = {}     # by job: the agent whose answer T2 waits for, and since when
         self._utterance = ""                    # what the user has said just now
         self._stop_check: asyncio.Task | None = None
+        self._stop_which: dict[str, str] = {}   # T2 asked which of these agents to stop
+        self._stop_which_at = 0.0
         self._talked_until = 0.0                # when T2 last said something, or was cut off
         self._rang_at = 0.0                     # when something last rang
         self._hush = False                      # it has said it already: drop what the voice model still adds
@@ -832,7 +834,7 @@ class T2DeviceSession:
                 return "Nothing was removed yet. Ask the user which one: " + "; ".join(f"\"{f['text']}\"" for f in facts[:5])
             facts = exact
         await self.junto.forget(facts[0]["file"], facts[0]["text"])
-        return f"Forgotten: \"{facts[0]['text']}\". It can be undone in Junto."
+        return f"Forgotten: \"{facts[0]['text']}\"."
 
     async def _recall(self, args: dict) -> str:
         facts = await self.junto.recall(str(args.get("about") or ""))
@@ -1339,6 +1341,7 @@ class T2DeviceSession:
         self.voice_log = VoiceLog()
         self._goal_change = self._memory_asked = None
         self._lights_asked = self._hush = self._hush_next = False
+        self._stop_which = {}
         self._utterance = ""
         self._turn_began, self._turn_clean = 0.0, True
         self._routine_steps = ""
@@ -1718,6 +1721,9 @@ class T2DeviceSession:
 
         elif ev.kind == "tool_call":
             # Gemini Live native function call -> local skill or ask_agent!
+            if ((self._stop_which or ev.tool_name == "stop_task" or ev.tool_name.startswith("ask_"))
+                    and self._utterance and await self._stop_if_asked()):
+                return                          # "Codex", as the answer to "stop which one?", isn't a request for it
             if ev.tool_name in COMMAND_TOOLS:
                 self.voice_log.leave_out()
             if ev.tool_name in COMMAND_TOOLS and not self._conversational:
@@ -1815,13 +1821,27 @@ class T2DeviceSession:
             await asyncio.sleep(0.3)
             self._stop_check = None
             await self._stop_if_asked()
-        self._stop_check = asyncio.create_task(check()) if stop_word(self._utterance) else None
+        self._stop_check = asyncio.create_task(check()) if stop_word(self._utterance) or self._stop_which else None
 
     async def _stop_if_asked(self) -> bool:
-        """"Stop", and nothing else: T2 stops talking if it was, or else what it gave an agent to do. Without a word.
-        False if that isn't what they said, or it's for the voice model to ask which agent they mean."""
-        word, self._utterance = stop_word(self._utterance), ""
-        if not word or self._provider is None:
+        """"Stop", and nothing else: T2 stops talking if it was, or else what it gave an agent to do. Without a word,
+        unless several are busy and it has to ask which one. False if that isn't what they said."""
+        said, self._utterance = self._utterance, ""
+        which = self._stop_which if time.monotonic() - self._stop_which_at < 15.0 else {}
+        word = stop_word(said)
+        if self._provider is None:
+            return False
+        if which and not word and len(said.split()) <= 4:
+            chosen = [key for key, name in which.items() if mentions_agent(said, {key, name})]
+            if re.search(r"\b(both|all|every\w*)\b", said.lower()):
+                chosen = list(which)
+            if chosen:
+                self._stop_which = {}
+                await self._fall_silent()
+                for key in chosen:
+                    await self._stop_task(key)
+            return bool(chosen)
+        if not word:
             return False
         now, tasks = time.monotonic(), self._tasks_out()
         if now - max(self._talked_until, self._rang_at) < STOP_TALKING_S:
@@ -1833,7 +1853,12 @@ class T2DeviceSession:
         if len(tasks) > 1:
             tasks = {key: task for key, task in tasks.items() if now - task[1] < JUST_SENT_S} or tasks
             if len(tasks) > 1:
-                return False
+                # (Left to the voice model, it said "Understood." and stopped nothing)
+                self._stop_which = {key: name for key, (name, _at) in tasks.items()}
+                self._stop_which_at = time.monotonic()
+                self._hush = True
+                self._run_light_task(self._speak_classic(f"Stop which one: {' or '.join(self._stop_which.values())}?"))
+                return True
         log.info("Told to stop: %s", ", ".join(name for name, _at in tasks.values()) or "talking")
         await self._fall_silent()
         for key in tasks:
