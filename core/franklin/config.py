@@ -142,6 +142,7 @@ class WakeCfg:
 class JuntoCfg:
     """An agent in the user's Junto hub that Franklin can hand requests to (e.g. their ChatGPT Dot)."""
     url: str = "http://127.0.0.1:8794"
+    outpost_url: str = ""                 # Junto's always-on stand-in on this machine, if there is one
     token_env: str = "JUNTO_TOKEN"        # a paired device token for the hub; empty disables this
     agent_handle: str = "dot"
     agent_name: str = "Dot"               # how Franklin refers to it out loud
@@ -262,6 +263,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
         ),
         junto=JuntoCfg(
             url=jn.get("url", "http://127.0.0.1:8794"),
+            outpost_url=os.environ.get("JUNTO_OUTPOST_URL", "") or jn.get("outpost_url", ""),
             token_env=jn.get("token_env", "JUNTO_TOKEN"),
             agent_handle=jn.get("agent_handle", "dot"),
             agent_name=jn.get("agent_name", "Dot"),

@@ -8,6 +8,7 @@ answers. A ChatGPT Dot is woken by Junto's event push, but each turn still takes
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -32,6 +33,10 @@ class JuntoError(RuntimeError):
 
 class JuntoAway(JuntoError):
     """Junto can't be reached, so the request never got there: its computer is asleep or off, or it's closed."""
+
+
+class NotAtOutpost(JuntoError):
+    """The outpost can't wake this agent (nothing was sent), so the request goes to Junto itself."""
 
 
 class Kept(str):
@@ -102,15 +107,21 @@ class JuntoClient:
     on_waiting: Callable[[], Awaitable[None]] | None = None
 
     def __init__(self, cfg: JuntoCfg, transport: httpx.AsyncBaseTransport | None = None,
-                 poll_s: float = 1.0, settle_s: float = 2.0):
+                 poll_s: float = 1.0, settle_s: float = 2.0, is_outpost: bool = False):
         self.cfg = cfg
+        self._is_outpost = is_outpost
+        # Junto's always-on stand-in. It has the cloud agents' own chats and nothing else, and Junto copies
+        # what's said there, so asking them that way works the same whether Junto's computer is awake or not
+        self._outpost = (JuntoClient(dataclasses.replace(cfg, url=cfg.outpost_url, outpost_url=""), transport, poll_s,
+                                     settle_s, is_outpost=True) if cfg.outpost_url and not is_outpost else None)
+        self._asked: JuntoClient | None = None      # where the ask() in flight went
         self._transport = transport
         self._poll_s = poll_s
         self._settle_s = settle_s          # wait this long after a reply for any follow-up message
         self._room_id = ""
         self._agent_id = ""
         self._followup_in_flight = False
-        if self.enabled and transport is None:
+        if self.enabled and transport is None and not is_outpost:
             JuntoClient._reporter = self
             if JuntoClient._t2_task is None:
                 try:
@@ -625,6 +636,11 @@ class JuntoClient:
                            on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> str:
         """Ask one agent in its direct-message room. A coding agent gets the task and pings T2
         itself when it's done; anyone else's reply is waited for and returned."""
+        if self._outpost is not None and agent.get("kind") not in CODING_KINDS:
+            try:
+                return await self._outpost._ask_agent_dm(agent, request, on_progress)
+            except (JuntoAway, NotAtOutpost) as e:
+                log.info("Not by way of the outpost: %s", e)
         try:
             return await self._ask_agent_dm(agent, request, on_progress)
         except JuntoAway:
@@ -766,7 +782,8 @@ class JuntoClient:
                          and any(str((m.get("agent") or {}).get("handle", "")).lower() == handle
                                  for m in x.get("members", []))), None)
             if room is None:
-                raise JuntoError(f"No direct-message room with @{handle} in Junto")
+                raise (NotAtOutpost if self._is_outpost else JuntoError)(f"No direct-message room with @{handle} in Junto")
+            await self._check_outpost(http, str(agent.get("id", "")))
             body = self._message(agent, request)
             # An agent T2 can't wait for: it isn't looking at Junto, and nothing can wake it
             later = JuntoClient.on_late_answer is not None and agent.get("kind") in SLOW_KINDS
@@ -802,6 +819,19 @@ class JuntoClient:
                         room_id=room_id, message_id=message_id)
             return answer
 
+    async def _check_outpost(self, http: httpx.AsyncClient, agent_id: str) -> None:
+        """Only an agent that signed in at the outpost, and that it can wake, is asked there."""
+        if not self._is_outpost:
+            return
+        try:
+            r = await http.get(f"/agents/{agent_id}/chatgpt")
+            r.raise_for_status()
+            there = r.json()
+        except (httpx.HTTPError, ValueError) as e:
+            raise NotAtOutpost(f"couldn't check for the agent ({type(e).__name__})") from e
+        if not there.get("connected") or there.get("reach") not in ("now", "wake"):
+            raise NotAtOutpost("the agent isn't connected there")
+
     async def _will_look_soon(self, http: httpx.AsyncClient, agent_id: str) -> bool:
         """Is it listening in Junto, or can Junto wake it?"""
         try:
@@ -823,10 +853,13 @@ class JuntoClient:
                      on_progress: Callable[[str, float], Awaitable[None]] | None = None,
                      can_keep: bool = False) -> httpx.Response:
         """Junto's chats: the first thing every request needs, so this is where a lost link shows up."""
-        give_up = time.monotonic() + (HOLD_AFTER_S if can_keep and JuntoClient.on_late_answer is not None else REACH_FOR_S)
+        give_up = time.monotonic() + (0.0 if self._is_outpost else HOLD_AFTER_S if can_keep and JuntoClient.on_late_answer is not None else REACH_FOR_S)
         while True:
             try:
-                return await http.get("/rooms", timeout=httpx.Timeout(10.0, connect=4.0))
+                r = await http.get("/rooms", timeout=httpx.Timeout(10.0, connect=4.0))
+                if self._is_outpost and r.status_code != 200:
+                    raise NotAtOutpost(f"it answered {r.status_code}")
+                return r
             except httpx.TransportError as e:
                 if time.monotonic() >= give_up:
                     raise JuntoAway("Junto unreachable") from e
@@ -890,13 +923,16 @@ class JuntoClient:
             for member in room.get("members", []):
                 agent = member.get("agent") or {}
                 if str(agent.get("handle", "")).lower() == handle:
+                    await self._check_outpost(http, str(agent["id"]))
                     self._room_id, self._agent_id = room["id"], agent["id"]
                     return
-        raise JuntoError(f"No direct-message room with @{handle} in Junto")
+        raise (NotAtOutpost if self._is_outpost else JuntoError)(f"No direct-message room with @{handle} in Junto")
 
     async def tell(self, text: str) -> None:
         """Post a follow-up (e.g. a correction) without waiting: an ask() already in flight
         picks up the agent's answer to both."""
+        if self._asked is not None and self._asked is not self:
+            return await self._asked.tell(text)
         async with self._client() as http:
             await self._find_room(http)
             r = await http.post(f"/rooms/{self._room_id}/messages", json={"body": text.strip()})
@@ -914,6 +950,14 @@ class JuntoClient:
         ``settle_s`` optionally overrides the quiet period after the latest reply. Callers which
         accept delayed corrections can keep this request open longer without changing global state.
         """
+        if self._outpost is not None:
+            self._asked = self._outpost
+            try:
+                return await self._outpost._ask(request, on_progress, settle_s)
+            except (JuntoAway, NotAtOutpost) as e:
+                log.info("Not by way of the outpost: %s", e)
+            finally:
+                self._asked = None
         try:
             return await self._ask(request, on_progress, settle_s)
         except JuntoAway:
@@ -954,10 +998,15 @@ class JuntoClient:
             self.record("agent", request=request, reply=answer, agent=agent, status="done", room_id=room_id, message_id=message_id)
             return answer
 
+    def _chat(self, room_id: str) -> str:
+        """The same chat numbers its messages differently at the outpost."""
+        return f"outpost {room_id}" if self._is_outpost else room_id
+
     @contextmanager
     def _waiting_aloud(self, room_id: str) -> Iterator[Callable[[int], None]]:
         """While T2 waits for an answer in this chat, that's who gets it, not someone watching for a late one."""
         waiting, heard = JuntoClient._waiting_in, JuntoClient._heard
+        room_id = self._chat(room_id)
         waiting[room_id] = waiting.get(room_id, 0) + 1
         try:
             yield lambda seq: heard.update({room_id: max(seq, heard.get(room_id, 0))})
@@ -1005,10 +1054,10 @@ class JuntoClient:
                     return None
                 raise JuntoError(f"@{handle} didn't answer within {self.cfg.timeout_s:.0f} s")
             if heard is None:
-                if JuntoClient._waiting_in.get(room_id):
+                if JuntoClient._waiting_in.get(self._chat(room_id)):
                     replies.clear()
                     continue                    # the user asked again and is waiting: that reads it out
-                after = max(after, JuntoClient._heard.get(room_id, 0))
+                after = max(after, JuntoClient._heard.get(self._chat(room_id), 0))
             if on_progress is not None:
                 await on_progress(f"Waiting for {handle}", min(0.9, 0.15 + (now - started) / 90.0))
             try:

@@ -763,3 +763,88 @@ async def test_the_user_hears_when_a_kept_request_got_too_old(monkeypatch):
     await _all_passed_on()
     assert hub.posted == [] and "never reached Dot" in late[0][1] and "Book a table" in late[0][1]
     assert JuntoClient._recent[-1]["status"] == "failed"
+
+
+# ── Junto's outpost: Dot answers while Junto's computer sleeps ───────────────
+
+def _two_hubs(monkeypatch, *, outpost=None, chatgpt=None, mac_asleep=True):
+    """Junto on a sleeping laptop, and its always-on outpost next to this Core."""
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr("franklin.junto.HOLD_AFTER_S", 0.0)
+    mac, there = SleepyHub(), SleepyHub()
+    mac.asleep, there.asleep = mac_asleep, False
+
+    def handler(request):
+        if request.url.port != 8797:
+            return mac(request)
+        if outpost is not None:
+            return outpost(request)
+        if request.url.path.endswith("/chatgpt"):
+            return httpx.Response(200, json=chatgpt or {"connected": True, "reach": "wake"})
+        return there(request)
+
+    cfg = JuntoCfg(outpost_url="http://127.0.0.1:8797")
+    return JuntoClient(cfg, transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.0), mac, there
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask", ["ask_dot", "default agent"])
+@pytest.mark.parametrize("mac_asleep", [True, False])
+async def test_dot_is_asked_at_the_outpost(monkeypatch, ask, mac_asleep):
+    client, mac, there = _two_hubs(monkeypatch, mac_asleep=mac_asleep)
+    _late_answers(monkeypatch)
+    monkeypatch.setattr("franklin.junto.CHAT_PATIENCE_S", 5.0)
+    assert await (client.ask("Any mail?") if ask == "ask_dot" else client.ask_agent_dm(DOT, "Any mail?")) == "Answer 1."
+    assert len(there.posted) == 1 and mac.posted == [] and JuntoClient.held() == []
+    assert JuntoClient._recent[-1]["status"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trouble", ["down", "not signed in there", "nothing wakes it there", "older sign-in"])
+async def test_without_the_outpost_junto_itself_is_asked(monkeypatch, trouble):
+    def broken(request):
+        if trouble == "down":
+            raise httpx.ConnectError("refused")
+        return httpx.Response(401, json={})
+
+    client, mac, there = _two_hubs(monkeypatch, mac_asleep=False, outpost=broken if trouble in ("down", "older sign-in") else None,
+                                   chatgpt={"connected": trouble != "not signed in there", "reach": "later"})
+    _late_answers(monkeypatch)
+    monkeypatch.setattr("franklin.junto.CHAT_PATIENCE_S", 5.0)
+    assert await client.ask("Any mail?") == "Answer 1."
+    assert await client.ask_agent_dm(DOT, "And now?") == "Answer 2."
+    assert len(mac.posted) == 2 and there.posted == []
+
+
+@pytest.mark.asyncio
+async def test_coding_agents_are_not_at_the_outpost(monkeypatch):
+    client, mac, there = _two_hubs(monkeypatch)
+    _late_answers(monkeypatch)
+    said = await client.ask_agent_dm({"id": "a-fx", "handle": "fx", "name": "fx", "kind": "fx"}, "Fix the test")
+    assert isinstance(said, Kept) and there.posted == []
+
+
+@pytest.mark.asyncio
+async def test_a_correction_follows_its_request_to_the_outpost(monkeypatch):
+    client, mac, there = _two_hubs(monkeypatch)
+    _late_answers(monkeypatch)
+    monkeypatch.setattr("franklin.junto.CHAT_PATIENCE_S", 5.0)
+    client._outpost._settle_s = 0.3
+    asking = asyncio.create_task(client.ask("Book a table"))
+    while not there.posted:
+        await asyncio.sleep(0.005)
+    await client.tell("For four")
+    client._outpost._followup_in_flight = False
+    assert "Answer 1." in await asking
+    assert there.posted[1] == "For four" and mac.posted == []
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_from_the_outpost_is_not_mixed_up_with_junto(monkeypatch):
+    client, mac, there = _two_hubs(monkeypatch)
+    late = _late_answers(monkeypatch)
+    monkeypatch.setattr("franklin.junto.CHAT_PATIENCE_S", 0.0)
+    JuntoClient._heard["r1"] = 500          # the same chat in Junto has far more messages
+    assert "still working" in await client.ask_agent_dm(DOT, "Look it up")
+    await asyncio.wait_for(asyncio.gather(*JuntoClient._late), 3)
+    assert late == [("Dot", "Answer 1.")]

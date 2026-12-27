@@ -71,6 +71,7 @@ end_silence_s = 0.85
 # Hand requests to an agent in your Junto hub (e.g. your ChatGPT Dot: "Franklin, ask Dot ...").
 # Needs a paired device token for the hub in core/.env as JUNTO_TOKEN; without one this is off.
 url = "http://127.0.0.1:8794"
+# outpost_url = "http://127.0.0.1:8797"  # Junto's always-on stand-in, if this machine runs one: reaches Dot while Junto's computer sleeps
 agent_handle = "dot"
 agent_name = "Dot"
 timeout_s = 120
