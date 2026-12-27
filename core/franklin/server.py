@@ -37,7 +37,7 @@ from .schedule import Schedule, next_time, say_due, spoken_when
 from .notify_mcp import gist
 from .skills import LocalSkills, SkillResult, spoken_duration
 from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
-from .junto import JuntoClient, JuntoError, CODING_KINDS
+from .junto import JuntoClient, JuntoError, Kept, CODING_KINDS
 from .live_io import Resting
 from .remember import goal_changes, goal_request, keep_or_not, may_forget, may_save, suggestion_request
 from .voice_log import VoiceLog
@@ -75,6 +75,7 @@ WAKE_RECORD_RE = re.compile(
 # with no follow-up window ("turn the lights down" needs nobody listening afterwards)
 COMMAND_TOOLS = {"set_lights", "set_brightness", "set_volume", "set_timer", "cancel_timer",
                  "set_alarm", "set_reminder", "record_wake_words"}
+MUTED_WAIT_S = 8.0          # muted right after asking: this long for the answer to start
 COMMAND_LINGER_S = 1.2       # after the reply ends: room for "...and also" to keep it open
 COMMAND_SILENT_S = 4.0       # if the model never answers the command, close this long after it
 # Uplink chunks this loud (and this far over the noise floor) count as the user talking
@@ -248,6 +249,8 @@ class T2DeviceSession:
         self.volume_pct = 60
         self.quiet_mode = False
         self.muted = False
+        self._muted_at = 0.0
+        self._told_at = 0.0                     # when the voice model last got a tool's result to talk about
 
         self._awake = StayAwake()
         # Stage-2 wake confirmation buffer (collects T2's preroll burst ~15-40 ms before verifying)
@@ -544,6 +547,8 @@ class T2DeviceSession:
             return False
 
     async def set_state(self, state: str, tint: str = "none") -> bool:
+        if self.muted and state == "listening":
+            state = "idle"                      # nobody is listening: T2 shows its mute color
         self._state = state
         return await self.send_json({"type": "state", "state": state, "tint": tint})
 
@@ -574,7 +579,7 @@ class T2DeviceSession:
         elif getattr(self._provider, "busy", False):
             want = "thinking"
         else:
-            want = "listening"
+            want = "idle" if self.muted else "listening"
         if self._state in ("speaking", "working", "listening", "thinking", "idle") and self._state != want:
             await self.set_state(want)
 
@@ -902,6 +907,8 @@ class T2DeviceSession:
         now = "Nothing new has finished since the user last asked."
         shown = new or await self._finished_reports(only_new=False)
         lines = [f"{r.agent} is waiting for the user: \"{r.what}\"." for r in JuntoClient.waiting() if r.needs_user]
+        lines += [f"Not passed on to {h['name']} yet, because the computer Junto runs on is asleep or offline: \"{h['request']}\"."
+                  for h in JuntoClient.held()]
         lines += notes
         if not new and shown:
             lines.append(f"{now} The latest:")
@@ -1414,6 +1421,15 @@ class T2DeviceSession:
                 # A reply to the bare name ("Yeah?") must not start the short close either, so the
                 # session also stays open at least FIRST_ASK_S from the wake.
                 working = self._asked_here(self._active_jobs)
+                if self.muted:
+                    # They can't say anything more, so it's over once T2 has said what it had to
+                    answered = (self._play_end > self._muted_at and self._model_audio_at > self._told_at
+                                and not self._reply_open)
+                    quiet = now - max(self._last_activity, self._play_end, self._muted_at)
+                    if not working and quiet >= (COMMAND_LINGER_S if answered else MUTED_WAIT_S):
+                        await self._close_duplex("muted", enter_standby=False)
+                        return
+                    continue
                 if self._command_turn and not working and not speaking:
                     replied = self._play_end > self._cmd_at
                     if ((replied and now - quiet_since >= COMMAND_LINGER_S)
@@ -1631,17 +1647,18 @@ class T2DeviceSession:
         return False
 
     async def _deliver_answer(self, provider: DuplexProvider, call_id: str, tool_name: str,
-                              result: str) -> bool:
+                              result: str, aloud: str = "", tint: str = "done") -> bool:
         """Give the voice model an agent's answer to read. If it dropped the request or stays
-        silent, Core reads the answer itself, so it is always heard once. True if the model read it."""
-        sent_at = time.monotonic()
+        silent, Core reads the answer itself (`aloud`, if that's worded differently), so it is always heard
+        once. True if the model read it."""
+        sent_at = self._told_at = self._last_activity = time.monotonic()
         await provider.send_tool_result(call_id, tool_name, result)
         if await self._answer_spoken(provider, call_id, sent_at):
             return True
         if self._provider is provider:           # still open: the user didn't stop it
             log.info("The voice model didn't read the answer; Core reads it instead")
             await self._close_duplex("answer_unspoken", enter_standby=False)
-            await self._speak_classic(result, tint="done")
+            await self._speak_classic(aloud or result, tint=tint)
         return False
 
     async def _run_delegated_job(
@@ -1649,6 +1666,7 @@ class T2DeviceSession:
     ) -> None:
         target = self.cfg.agent.name
         show_ring = True
+        told_at = self._told_at
         try:
             junto_tool = f"ask_{self.cfg.junto.agent_handle.lower()}"
             to_junto = bool(tool_name) and tool_name == junto_tool and self.junto.enabled
@@ -1858,7 +1876,10 @@ class T2DeviceSession:
                                 self._forget_working(agent_key)
                             await self._finish_strip(strip_agent, strip_started, "failed")
                     raise
-                if coding:
+                if isinstance(result, Kept):
+                    if coding and strip_started is not None and self._agents_working.get(agent_ref.strip().lower()) == strip_started:
+                        self._forget_working(agent_ref.strip().lower())     # nobody is working on it yet
+                elif coding:
                     handed_off = True
                     if show_ring:
                         await self._agent_started(agent_ref)
@@ -1918,7 +1939,7 @@ class T2DeviceSession:
             inline_junto_reply = (bool(default or to_junto) and not handed_off
                                   and self._provider is provider and not self.quiet_mode)
             if strip_started is not None and not handed_off:
-                await self._finish_strip(strip_agent, strip_started, "idle" if inline_junto_reply else "done")
+                await self._finish_strip(strip_agent, strip_started, "idle" if inline_junto_reply or isinstance(result, Kept) else "done")
             if self.quiet_mode:
                 self._held_results.append(result)
                 if not strip_handled:
@@ -1951,9 +1972,10 @@ class T2DeviceSession:
             if show_ring:
                 await self._flash_task_failure()
             if self._provider is provider:
-                await provider.send_tool_result(call_id, tool_name or "ask_agent",
-                                                f"FAILED. Tell the user in one sentence, in your own words: "
-                                                f"{plain_failure(e)}")
+                # After a long wait the conversation counted as over, and closed before this could be said
+                await self._deliver_answer(provider, call_id, tool_name or "ask_agent",
+                                           f"FAILED. Tell the user in one sentence, in your own words: {plain_failure(e)}",
+                                           aloud=f"Sorry, {plain_failure(e)}", tint="failed")
             else:                               # they hung up meanwhile, and would wait for an answer forever
                 self._answer_afterwards(f"Sorry, {plain_failure(e)}", tint="failed")
         finally:
@@ -1961,7 +1983,10 @@ class T2DeviceSession:
             self._strip_jobs.pop(key, None)
             self._voice_targets.pop(key, None)
             self._active_jobs.pop(key, None)
-            self._job_session.pop(key, None)
+            if self._job_session.pop(key, None) is self._provider and self._provider is not None:
+                self._last_activity = time.monotonic()
+                if self._told_at == told_at:
+                    self._told_at = self._last_activity     # the model has yet to say how it went
 
     def _said_lately(self, turns: int = 2) -> str:
         said = [text for role, text in self.memory.turns if role == "user" and text.strip()]
@@ -2201,6 +2226,8 @@ class T2DeviceSession:
                 self._opening_buf.clear()
                 await self._tell_model(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
             self._opening = False
+            if self.muted:
+                await self._mic_off()           # they muted T2 while the conversation was opening
             return
         # Classic mode (or automatic duplex fallback)
         self._classic_buf.extend(preroll + bytes(self._opening_buf))
@@ -2470,8 +2497,8 @@ class T2DeviceSession:
 
         elif t == "mute":
             self.muted = bool(msg.get("muted", False))
-            if self.muted and self._provider is not None:
-                await self._close_duplex("hw_muted", enter_standby=False)
+            if self.muted:
+                await self._mic_off()
 
         elif t == "read_held":
             self._run_light_task(self._read_updates())      # T2's next messages (a stop) mustn't wait for this
@@ -2484,6 +2511,22 @@ class T2DeviceSession:
         elif t == "config_saved":
             if self._cfg_fut and not self._cfg_fut.done():
                 self._cfg_fut.set_result(bool(msg.get("ok", True)))
+
+    async def _mic_off(self) -> None:
+        """The user muted T2. That only turns its mic off: a reply carries on, and what they said before gets an answer."""
+        log.info("Muted%s", " during a conversation" if self._provider is not None else "")
+        self._muted_at = time.monotonic()
+        self._user_speaking = self._model_hears_user = False
+        if self._classic_listening:
+            self._end_classic_turn_after(0.0)
+        provider, turn = self._provider, self._turn
+        if provider is None or self._muted_at < self._play_end:
+            return
+        if turn.heard if turn is not None else self._speech_at:
+            if turn is not None:
+                turn.reset()
+            await provider.send_audio(bytes(32000))     # some models go by the quiet, and T2 sends nothing now
+            await provider.end_turn()
 
     def _note_mic_level(self, pcm16: bytes) -> None:
         """Count the user's voice in T2's uplink as activity, so a session can't close while they

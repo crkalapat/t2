@@ -206,5 +206,10 @@ class TurnWatcher:
         return self.quiet_s == 0.0 and self._speech_s >= self.TALKING_S
 
     @property
+    def heard(self) -> bool:
+        """They have said something the voice model hasn't been asked to answer yet."""
+        return self._speech_s >= self.MIN_SPEECH_S
+
+    @property
     def score(self) -> float:
         return self._scores[-1] if self._scores else 0.0

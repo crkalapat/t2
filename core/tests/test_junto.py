@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from franklin.config import JuntoCfg
-from franklin.junto import JuntoClient, JuntoError
+from franklin.junto import JuntoClient, JuntoError, Kept
 from franklin.server import plain_failure
 
 
@@ -18,6 +18,7 @@ def _reset_junto_state():
     JuntoClient.on_settings = None
     JuntoClient.on_late_answer = JuntoClient.on_answer_later = None
     JuntoClient._waiting_in, JuntoClient._heard = {}, {}
+    JuntoClient._held, JuntoClient.held_file, JuntoClient._holder = [], None, None
     yield
     JuntoClient._t2 = {}
     JuntoClient._recent = []
@@ -26,6 +27,7 @@ def _reset_junto_state():
     JuntoClient.on_settings = None
     JuntoClient.on_late_answer = JuntoClient.on_answer_later = None
     JuntoClient._waiting_in, JuntoClient._heard = {}, {}
+    JuntoClient._held, JuntoClient.held_file, JuntoClient._holder = [], None, None
 
 ROOM = {"id": "r1", "kind": "dm", "archived_at": None,
         "members": [{"agent": {"id": "a-dot", "handle": "dot"}}]}
@@ -651,3 +653,113 @@ async def test_what_changed_while_the_link_was_down_is_caught_up(monkeypatch):
 
     await client._catch_up(on_status)
     assert said == [("a", "started"), ("b", "done"), ("c", "failed"), ("d", "idle")]
+
+
+# ── Junto's computer asleep (2026-12-26: "it couldn't reach Dot when my laptop was closed") ──
+
+class SleepyHub:
+    """Junto on a laptop: `asleep` refuses everything, and `lose_reply` takes the next message but not its answer."""
+
+    def __init__(self, agent=("a-dot", "dot")):
+        self.asleep, self.lose_reply, self.posted = True, False, []
+        self.room = {"id": "r1", "kind": "dm", "archived_at": None, "members": [{"agent": {"id": agent[0], "handle": agent[1]}}]}
+
+    def __call__(self, request):
+        if self.asleep:
+            raise httpx.ConnectTimeout("asleep")
+        if request.url.path.endswith("/rooms"):
+            return httpx.Response(200, json=[self.room])
+        if request.method == "POST":
+            self.posted.append(json.loads(request.content)["body"])
+            if self.lose_reply:
+                self.lose_reply, self.asleep = False, True
+                raise httpx.ReadTimeout("fell asleep")
+            return httpx.Response(201, json={"seq": 10 * len(self.posted), "id": f"m-{len(self.posted)}"})
+        said = [{"seq": 10 * n, "id": f"m-{n}", "sender_type": "user", "body": body} for n, body in enumerate(self.posted, 1)]
+        said += [{"seq": 10 * n + 1, "sender_type": "agent", "sender_agent_id": self.room["members"][0]["agent"]["id"],
+                  "body": f"Answer {n}."} for n in range(1, len(self.posted) + 1)]
+        return httpx.Response(200, json=said)
+
+    def client(self):
+        return JuntoClient(JuntoCfg(), transport=httpx.MockTransport(self), poll_s=0.01, settle_s=0.0)
+
+
+async def _all_passed_on():
+    async with asyncio.timeout(3):
+        await JuntoClient._holder
+        await asyncio.gather(*JuntoClient._late)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask", ["ask_dot", "default agent"])
+async def test_a_request_is_kept_until_juntos_computer_wakes_up(monkeypatch, ask):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr("franklin.junto.HOLD_AFTER_S", 0.03)
+    late, hub = _late_answers(monkeypatch), SleepyHub()
+    client = hub.client()
+    said = await (client.ask("Book a table") if ask == "ask_dot" else client.ask_agent_dm(DOT, "Book a table"))
+    assert isinstance(said, Kept) and "asleep" in said and "Dot" in said
+    assert JuntoClient.held() == [{"name": "Dot", "request": "Book a table"}]
+    await asyncio.sleep(0.05)
+    assert hub.posted == [] and late == []
+    hub.asleep = False
+    await _all_passed_on()
+    assert len(hub.posted) == 1 and hub.posted[0].startswith("Book a table\n\n(Asked out loud through T2 at ")
+    assert late == [("Dot", "Answer 1.")] and JuntoClient.held() == []
+    assert [(c["status"], c["reply"]) for c in JuntoClient._recent] == [("done", "Answer 1.")]
+
+
+@pytest.mark.asyncio
+async def test_a_kept_request_is_not_sent_twice(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr("franklin.junto.HOLD_AFTER_S", 0.0)
+    late, hub = _late_answers(monkeypatch), SleepyHub()
+    await hub.client().ask_agent_dm(DOT, "Book a table")
+    hub.asleep, hub.lose_reply = False, True
+    while not hub.posted:
+        await asyncio.sleep(0.01)
+    hub.asleep = False
+    await _all_passed_on()
+    assert len(hub.posted) == 1 and late == [("Dot", "Answer 1.")]
+
+
+@pytest.mark.asyncio
+async def test_kept_requests_survive_a_restart_and_stay_private(monkeypatch, tmp_path):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr("franklin.junto.HOLD_AFTER_S", 0.0)
+    late, hub = _late_answers(monkeypatch), SleepyHub()
+    JuntoClient.held_file = tmp_path / "held-requests.json"
+    await hub.client().ask_agent_dm(DOT, "First")
+    await hub.client().ask_agent_dm(DOT, "Second")
+    assert JuntoClient.held_file.stat().st_mode & 0o077 == 0
+    JuntoClient._holder.cancel()
+    JuntoClient._held, JuntoClient._holder, JuntoClient._recent = [], None, []
+    hub.asleep = False
+    hub.client()._load_held()
+    await _all_passed_on()
+    assert [body.split("\n")[0] for body in hub.posted] == ["First", "Second"]
+    assert not JuntoClient.held_file.exists() and late
+
+
+@pytest.mark.asyncio
+async def test_a_kept_task_for_a_coding_agent_waits_for_no_answer(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr("franklin.junto.HOLD_AFTER_S", 0.0)
+    late, hub = _late_answers(monkeypatch), SleepyHub(("a-fx", "fx"))
+    said = await hub.client().ask_agent_dm({"id": "a-fx", "handle": "fx", "name": "fx", "kind": "fx"}, "Fix the test")
+    assert isinstance(said, Kept)
+    hub.asleep = False
+    await _all_passed_on()
+    assert "notify_t2" in hub.posted[0] and late == []
+
+
+@pytest.mark.asyncio
+async def test_the_user_hears_when_a_kept_request_got_too_old(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr("franklin.junto.HOLD_AFTER_S", 0.0)
+    monkeypatch.setattr("franklin.junto.HELD_FOR_S", 0.0)
+    late, hub = _late_answers(monkeypatch), SleepyHub()
+    await hub.client().ask_agent_dm(DOT, "Book a table")
+    await _all_passed_on()
+    assert hub.posted == [] and "never reached Dot" in late[0][1] and "Book a table" in late[0][1]
+    assert JuntoClient._recent[-1]["status"] == "failed"

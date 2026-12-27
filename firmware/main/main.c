@@ -926,8 +926,11 @@ static void conductor_task(void *arg)
                     if (st.state == T2_STATE_LISTENING) {
                         t2_status_set_state(T2_STATE_IDLE); /* idle scene shows the red mute ring */
                     }
-                    t2_audio_play_sound(T2_SOUND_MUTE_ON);
+                    t2_audio_play_sound(T2_SOUND_MUTE_ON);  /* over a reply, which carries on: only the mic is off */
                 } else {
+                    if (st.live_active) {
+                        t2_audio_set_streaming(true, false, 0); /* still in the conversation: hear them again */
+                    }
                     t2_audio_play_sound(T2_SOUND_MUTE_OFF);
                 }
                 t2_link_send_mute(ev.flag);

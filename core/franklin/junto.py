@@ -14,6 +14,7 @@ import os
 import re
 import time
 import uuid
+from pathlib import Path
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 
@@ -21,11 +22,20 @@ import httpx
 from websockets.asyncio.client import connect
 
 from .approvals import Request, speakable
+from .clock import local_now
 from .config import JuntoCfg
 
 
 class JuntoError(RuntimeError):
     pass
+
+
+class JuntoAway(JuntoError):
+    """Junto can't be reached, so the request never got there: its computer is asleep or off, or it's closed."""
+
+
+class Kept(str):
+    """What to tell the user about a request that waits for Junto's computer: no agent has it yet."""
 
 
 log = logging.getLogger("franklin.junto")
@@ -37,6 +47,10 @@ SLOW_KINDS = {"claude", "duet", "grok-bot", "muse", "instinct"}
 PATIENCE_S = 30.0         # wait this long for one of those before letting the user get on with things
 CHAT_PATIENCE_S = 60.0    # and this long for the rest: Dot mostly takes 15-60 s, but minutes when it looks things up
 REACH_FOR_S = 25.0        # Junto's Mac may have just woken up, with its link to this Core still coming back
+HOLD_AFTER_S = 8.0        # the same when Core can keep the request and pass it on once that Mac is awake
+HELD_POLL_S = 5.0
+HELD_FOR_S = 12 * 3600.0  # a request older than this may no longer be wanted
+HELD_LIMIT = 10
 LATE_ANSWER_S = 6 * 3600.0
 LATE_POLL_S = 3.0
 RECENT_LIMIT = 40
@@ -77,6 +91,10 @@ class JuntoClient:
     # when nobody is waiting for that answer any more
     on_answer_later: Callable[[str, bool], None] | None = None
     _late: set = set()
+    # Requests for agents while Junto is away, oldest first, and where they're kept through a restart (set by main)
+    _held: list[dict] = []
+    held_file: Path | None = None
+    _holder: "asyncio.Task | None" = None
     # By room: how many are waiting out loud, and the last reply they read, so a late one isn't told twice
     _waiting_in: dict[str, int] = {}
     _heard: dict[str, int] = {}
@@ -97,6 +115,7 @@ class JuntoClient:
             if JuntoClient._t2_task is None:
                 try:
                     JuntoClient._t2_task = asyncio.get_running_loop().create_task(self._poll_t2())
+                    self._load_held()
                 except RuntimeError:
                     pass                         # No event loop yet: the next client starts it
 
@@ -606,22 +625,149 @@ class JuntoClient:
                            on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> str:
         """Ask one agent in its direct-message room. A coding agent gets the task and pings T2
         itself when it's done; anyone else's reply is waited for and returned."""
+        try:
+            return await self._ask_agent_dm(agent, request, on_progress)
+        except JuntoAway:
+            return self._hold(agent, request)
+
+    @staticmethod
+    def _message(agent: dict, request: str, asked: str = "") -> str:
+        """What the agent gets to read."""
+        name = agent.get("name") or agent.get("handle")
+        if agent.get("kind") in CODING_KINDS:
+            return (f"{request.strip()}\n\n(Asked out loud through T2{asked}. When you finish, call the notify_t2 "
+                    f"tool once with one short spoken sentence about the outcome (source \"{name}\", "
+                    f"status \"failed\" if it didn't work).)")
+        return f"{request.strip()}\n\n(Asked out loud through T2{asked}; your reply will be read aloud, so keep it short and plain.)"
+
+    # ── Requests for when Junto's computer is awake again ────────────────────
+
+    @classmethod
+    def held(cls) -> list[dict]:
+        return [{"name": h["agent"]["name"], "request": h["request"]} for h in cls._held]
+
+    def _hold(self, agent: dict, request: str) -> Kept:
+        """Keep a request that couldn't reach Junto, and pass it on when it can. Returns what to tell the user."""
+        if JuntoClient.on_late_answer is None or len(JuntoClient._held) >= HELD_LIMIT:
+            raise JuntoAway("Junto unreachable")
+        name = str(agent.get("name") or agent.get("handle"))
+        said = (f"{name} can't be reached yet, because the computer Junto runs on is asleep or offline. "
+                f"T2 will pass this on by itself once that computer is awake, and say when {name} is done.")
+        entry = self.record("agent", request=request, reply=said, agent=agent, status="handoff")
+        JuntoClient._held.append({
+            "agent": {"name": name, "handle": str(agent.get("handle", "")).lstrip("@").lower(), "kind": str(agent.get("kind", ""))},
+            "request": request.strip(), "at": time.time(), "asked": f" at {local_now():%-I:%M %p on %A}, while Junto was out of reach",
+            "entry": entry})
+        log.info("Junto is out of reach: keeping the request for %s", name)
+        self._save_held()
+        self._start_holder()
+        return Kept(said)
+
+    def _start_holder(self) -> None:
+        if JuntoClient._held and (JuntoClient._holder is None or JuntoClient._holder.done()):
+            JuntoClient._holder = asyncio.get_running_loop().create_task(self._pass_on_held())
+
+    @classmethod
+    def _save_held(cls) -> None:
+        if cls.held_file is None:
+            return
+        try:
+            if not cls._held:
+                cls.held_file.unlink(missing_ok=True)
+                return
+            new = cls.held_file.with_suffix(".new")
+            new.touch(mode=0o600)
+            new.write_text(json.dumps(cls._held), encoding="utf-8")
+            new.replace(cls.held_file)
+        except OSError as e:
+            log.warning("Couldn't save the requests waiting for Junto: %s", e)
+
+    def _load_held(self) -> None:
+        if JuntoClient.held_file is None or JuntoClient._held:
+            return
+        try:
+            JuntoClient._held = [h for h in json.loads(JuntoClient.held_file.read_text(encoding="utf-8"))
+                                 if h["agent"]["handle"] and h["request"] and h["at"] and h["entry"]]
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.warning("Couldn't read the requests waiting for Junto: %s", e)
+            return
+        self._start_holder()
+
+    async def _pass_on_held(self) -> None:
+        while JuntoClient._held:
+            await asyncio.sleep(HELD_POLL_S if self._transport is None else self._poll_s)
+            held = JuntoClient._held[0]
+            name, problem = held["agent"]["name"], ""
+            try:
+                if time.time() - held["at"] > HELD_FOR_S:
+                    raise JuntoError("Junto was out of reach for too long")
+                await self._pass_on(held)
+            except httpx.TransportError:
+                continue                        # still away
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code >= 500:
+                    continue
+                problem = "Junto refused it"
+            except JuntoError as e:
+                problem = str(e)
+            except Exception as e:  # noqa: BLE001 - one bad request mustn't keep the rest back
+                log.warning("Passing on a request for %s failed: %r", name, e)
+                problem = "Something went wrong"
+            JuntoClient._held.remove(held)
+            self._save_held()
+            if problem:
+                log.warning("The request kept for %s was dropped: %s", name, problem)
+                held["entry"].update(reply=problem, status="failed")
+                if JuntoClient.on_late_answer is not None:
+                    await JuntoClient.on_late_answer(name, f"Your request never reached {name}, so ask again if you still "
+                                                           f"want it. {problem}. It was: {held['request']}")
+            self._schedule_report()
+
+    async def _pass_on(self, held: dict) -> None:
+        handle, body = held["agent"]["handle"], self._message(held["agent"], held["request"], held["asked"])
+        async with self._client() as http:
+            r = await http.get("/rooms")
+            r.raise_for_status()
+            found = [(room, m["agent"]) for room in r.json() if room.get("kind") == "dm" and not room.get("archived_at")
+                     for m in room.get("members", []) if str((m.get("agent") or {}).get("handle", "")).lower() == handle]
+            if not found:
+                raise JuntoError(f"No direct-message room with @{handle} in Junto")
+            room, agent = found[0]
+            posted = None
+            if held.get("tried"):               # it may have got there just before the link was lost
+                r = await http.get(f"/rooms/{room['id']}/messages", params={"limit": 100})
+                r.raise_for_status()
+                posted = next((m for m in r.json() if m.get("body") == body), None)
+            if posted is None:
+                held["tried"] = True
+                self._save_held()
+                r = await http.post(f"/rooms/{room['id']}/messages", json={"body": body})
+                r.raise_for_status()
+                posted = r.json()
+        name, entry = held["agent"]["name"], held["entry"]
+        log.info("Junto is back: passed on the request for %s", name)
+        entry.update(room_id=str(room["id"])[:80], message_id=str(posted.get("id") or "")[:80],
+                     reply=self._still_working(name))
+        if entry not in JuntoClient._recent:                    # Core restarted meanwhile
+            JuntoClient._recent.append(entry)
+        if held["agent"]["kind"] not in CODING_KINDS:           # (those tell T2 themselves)
+            self._answer_later({**held["agent"], "id": agent["id"]}, str(room["id"]), int(posted["seq"]), handle, entry)
+
+    async def _ask_agent_dm(self, agent: dict, request: str,
+                            on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> str:
         handle = str(agent.get("handle", "")).lower()
         coding = agent.get("kind") in CODING_KINDS
         async with self._client() as http:
-            r = await self._rooms(http, on_progress)
+            r = await self._rooms(http, on_progress, can_keep=True)
             r.raise_for_status()
             room = next((x for x in r.json() if x.get("kind") == "dm" and not x.get("archived_at")
                          and any(str((m.get("agent") or {}).get("handle", "")).lower() == handle
                                  for m in x.get("members", []))), None)
             if room is None:
                 raise JuntoError(f"No direct-message room with @{handle} in Junto")
-            if coding:
-                body = (f"{request.strip()}\n\n(Asked out loud through T2. When you finish, call the notify_t2 "
-                        f"tool once with one short spoken sentence about the outcome (source \"{agent.get('name', handle)}\", "
-                        f"status \"failed\" if it didn't work).)")
-            else:
-                body = f"{request.strip()}\n\n(Asked out loud through T2; your reply will be read aloud, so keep it short and plain.)"
+            body = self._message(agent, request)
             # An agent T2 can't wait for: it isn't looking at Junto, and nothing can wake it
             later = JuntoClient.on_late_answer is not None and agent.get("kind") in SLOW_KINDS
             patience = PATIENCE_S if later else self._patience()
@@ -674,15 +820,16 @@ class JuntoClient:
         return f"{name} hasn't answered yet; it's still working on it. T2 will let you know when it does."
 
     async def _rooms(self, http: httpx.AsyncClient,
-                     on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> httpx.Response:
+                     on_progress: Callable[[str, float], Awaitable[None]] | None = None,
+                     can_keep: bool = False) -> httpx.Response:
         """Junto's chats: the first thing every request needs, so this is where a lost link shows up."""
-        give_up = time.monotonic() + REACH_FOR_S
+        give_up = time.monotonic() + (HOLD_AFTER_S if can_keep and JuntoClient.on_late_answer is not None else REACH_FOR_S)
         while True:
             try:
-                return await http.get("/rooms")
+                return await http.get("/rooms", timeout=httpx.Timeout(10.0, connect=4.0))
             except httpx.TransportError as e:
                 if time.monotonic() >= give_up:
-                    raise JuntoError("Junto unreachable") from e
+                    raise JuntoAway("Junto unreachable") from e
             if on_progress is not None:
                 await on_progress("Reaching Junto", 0.12)
             await asyncio.sleep(self._poll_s)
@@ -729,9 +876,10 @@ class JuntoClient:
         )
 
     async def _find_room(self, http: httpx.AsyncClient,
-                         on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> None:
+                         on_progress: Callable[[str, float], Awaitable[None]] | None = None,
+                         can_keep: bool = False) -> None:
         """Looked up every time: the user may have disconnected it in Junto and connected it again since."""
-        r = await self._rooms(http, on_progress)
+        r = await self._rooms(http, on_progress, can_keep)
         if r.status_code == 401:
             raise JuntoError("Junto rejected Core's device token")
         r.raise_for_status()
@@ -766,11 +914,17 @@ class JuntoClient:
         ``settle_s`` optionally overrides the quiet period after the latest reply. Callers which
         accept delayed corrections can keep this request open longer without changing global state.
         """
+        try:
+            return await self._ask(request, on_progress, settle_s)
+        except JuntoAway:
+            return self._hold({"name": self.cfg.agent_name, "handle": self.cfg.agent_handle}, request)
+
+    async def _ask(self, request: str, on_progress: Callable[[str, float], Awaitable[None]] | None,
+                   settle_s: float | None) -> str:
         self._followup_in_flight = False
         async with self._client() as http:
-            await self._find_room(http, on_progress)
-            body = f"{request.strip()}\n\n(Asked out loud through T2; your reply will be read aloud, so keep it short and plain.)"
-            r = await http.post(f"/rooms/{self._room_id}/messages", json={"body": body})
+            await self._find_room(http, on_progress, can_keep=True)
+            r = await http.post(f"/rooms/{self._room_id}/messages", json={"body": self._message({}, request)})
             r.raise_for_status()
             posted = r.json()
             after = int(posted["seq"])

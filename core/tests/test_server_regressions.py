@@ -749,6 +749,32 @@ async def test_assigned_coder_handoff_keeps_working_on_its_side(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_coder_whose_task_waits_for_its_computer_does_not_look_busy(monkeypatch):
+    from franklin.junto import JuntoClient, Kept
+
+    monkeypatch.setattr(JuntoClient, "_t2", {"light_strips": [{"slot": 1, "handle": "codex", "name": "Codex"}]})
+    monkeypatch.setattr("franklin.server.MIN_SPIN_S", 0.0)
+    monkeypatch.setattr("franklin.server.ANSWER_START_S", 0.1)
+    session = make_session(mode="duplex")
+    monkeypatch.setattr(JuntoClient, "enabled", property(lambda self: True))
+    monkeypatch.setattr(JuntoClient, "_reporter", None)
+    provider = session._provider = FakeProvider()
+    session.junto.default_agent = lambda: {"handle": "codex", "name": "Codex", "kind": "codex"}
+
+    async def ask(agent, request, on_progress=None):
+        return Kept("Codex can't be reached yet.")
+
+    async def classic(text, tint="none"): ...
+
+    session.junto.ask_agent_dm, session._speak_classic = ask, classic
+    await session._run_delegated_job(provider, "call", "ask_agent", {"request": "fix the bug"}, "job")
+    assert provider.tool_results[-1][2] == "Codex can't be reached yet."
+    assert not session._agents_working
+    await eventually(lambda: session.ws.json_sent("strip_state")[-1]["state"] not in ("working", "done"))
+    await dispose(session)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dot_request,dot_assigned", [
     ("", True), ("check my calendar", True), ("check my calendar", False),
 ])

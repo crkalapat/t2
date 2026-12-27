@@ -58,6 +58,8 @@ core/**/__pycache__/
 core/.pytest_cache/
 core/*.egg-info/
 core/models/
+# Requests waiting for Junto's computer to wake up (the user's own words)
+core/held-requests.*
 
 
 # Editor state (clangd index, machine-specific VS Code settings)

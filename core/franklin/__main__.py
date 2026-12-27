@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 
 from .config import load_config
+from .junto import JuntoClient
 from .server import run_server
 from .setup_ui import SetupHttpServer
 from .usb_bridge import UsbAutoConnector
@@ -61,6 +62,7 @@ def main() -> None:
         cfg.voice_mode = args.mode
 
     env_path = Path(args.config).expanduser().resolve().parent / ".env"
+    JuntoClient.held_file = env_path.parent / "held-requests.json"
     try:
         asyncio.run(_run_all(cfg, enable_usb=not args.no_usb, usb_port=args.usb_port, ui_port=args.ui_port, env_path=env_path))
     except KeyboardInterrupt:

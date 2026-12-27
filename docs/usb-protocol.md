@@ -114,6 +114,10 @@ if the USB link drops or the window expires.
 T2 sends `volume` (`{"pct": 85}`) when a button changes it, and after a `set_volume` it couldn't follow all the way,
 because the USB-C power it gets caps how loud it may be.
 
+`mute` (`{"muted": true}`) means the mute switch changed. It only turns the microphone off: T2 stops sending audio, and
+plays the rest of a reply. Core answers what the user had already said and then ends the conversation. Unmuting before
+that turns the microphone back on in the same conversation.
+
 `barge_in` means someone talked over T2 during a conversation. T2 finds that out by itself: it learns how
 much of its own voice leaks into the mic, turns itself down 18 dB when the mic is louder than that, and
 stops if someone is still talking. It then ignores reply audio until Core answers with `audio_stop` (1.5 s
