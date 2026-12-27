@@ -101,6 +101,7 @@ OVER_AFTER_S = 8.0           # T2's canceller needs about this much of its own v
 OVER_MIN_DB = -67.0
 OVER_DROP_DB = 12.0          # a sound that got this much quieter along with T2 was its own echo
 OVER_USER_DB = 14.0          # much quieter than the user in this conversation is someone else, further away
+CALLED_S = 4.0             # how long T2 shows it's listening after its name, while an agent works
 CUT_UNHEARD_S = 2.0          # the model hears an interruption within this, or carries on with its reply
 # After a reply, someone talking keeps the session open, pauses for thought included, but only this
 # long without the model making out any words: a TV or a fan must not hold it for minutes.
@@ -355,6 +356,7 @@ class T2DeviceSession:
         self._over_false = 0                    # false alarms in this conversation
         self._room_db = -96.0                   # the room's noise, as T2 last reported it
         self._user_db: float | None = None      # how loud the user is in this conversation
+        self._called_at = 0.0                   # the last "Franklin" said during a conversation
         self._audio_gen = 0                     # goes up when a reply is cut off, to stop sending it
         self._reading_lock = asyncio.Lock()     # Core reads one thing aloud at a time
         self._reading_hushed = 0                # goes up when the user cancels everything, read or still to read
@@ -567,8 +569,8 @@ class T2DeviceSession:
         elif self._asked_here(self._ring_jobs):
             want = "working"
         elif self._strip_jobs:
-            # Firmware renders agent strips in the idle scene.
-            want = "idle"
+            # Firmware renders agent strips in the idle scene. (Called meanwhile, it shows that it's listening.)
+            want = "listening" if now - self._called_at < CALLED_S and not self.muted else "idle"
         elif (self._command_turn and self._agents_working
                 and self._play_end > self._cmd_at):
             # Handed off to a coding agent and Franklin said so: show the working spin for the
@@ -1186,6 +1188,8 @@ class T2DeviceSession:
                 await self.send_json({"type": "sound", "id": "error"})
                 return False
             finally:
+                log.info("Read %d characters aloud: %s, %.1f s", len(text),
+                         "all of it" if gen == self._audio_gen else "stopped", time.monotonic() - began if began else 0.0)
                 if gen == self._audio_gen:          # else T2 is already doing something else
                     await self.set_state("idle")
             return gen == self._audio_gen or self._reading_stopped or bool(began and time.monotonic() - began > READ_HEARD_S)
@@ -2204,6 +2208,11 @@ class T2DeviceSession:
             return
         if self._provider is None:
             self._stop_reading()
+        else:
+            # T2 lit up blue by itself when it heard its name. Not knowing, Core left it blue until the agent
+            # the user was waiting for had answered (2026-12-27)
+            self._called_at = time.monotonic()
+            self._state = "listening"
         self._cancel_classic_tasks()
         self._opening = True
         # T2 holds back the chime and lights for a wake its less certain detector made, until Core
@@ -2248,6 +2257,8 @@ class T2DeviceSession:
         said = bytes(self._opening_buf)
         self._opening_buf.clear()
         await self.send_json({"type": "wake_reject"})
+        if self._provider is not None:                  # what T2 shows now: see "wake_reject" in its firmware
+            self._state = "speaking" if time.monotonic() < self._play_end else "listening"
         if said and self._provider is not None:         # mid-conversation: it was just talk
             await self._hear(said)
 

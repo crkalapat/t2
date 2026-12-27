@@ -365,6 +365,25 @@ static void expire_talking(void)
     t2_leds_notify_change();
 }
 
+/* Core says when it starts and stops talking. If the second message never makes it, T2 kept its talking lights on, and
+ * took the next "Franklin" for an interruption, minutes later. A voice that has yet to start gets this long. */
+#define SPEAKING_ALONE_US       25000000LL
+static void expire_silent_speaking(void)
+{
+    static int64_t s_heard_us = 0;
+    t2_status_t st;
+    t2_status_get(&st);
+    const int64_t now = esp_timer_get_time();
+    if (st.state != T2_STATE_SPEAKING || st.live_active || t2_audio_is_playing()) {
+        s_heard_us = now;
+        return;
+    }
+    if (now - s_heard_us < SPEAKING_ALONE_US) return;
+    ESP_LOGW(TAG, "Core never said it was done talking; going idle");
+    t2_status_set_state(T2_STATE_IDLE);
+    t2_leds_notify_change();
+}
+
 /* "Good night", quiet mode and night mode: nothing T2 wasn't asked for makes a sound */
 static bool hush(const t2_status_t *st)
 {
@@ -789,6 +808,7 @@ static void conductor_task(void *arg)
         expire_quiet_turn();
         expire_lone_listening();
         expire_talking();
+        expire_silent_speaking();
         check_wifi_failure_announcement();
         if (s_recording && esp_timer_get_time() >= s_recording_until_us) {
             set_recording_mode(false, 0);

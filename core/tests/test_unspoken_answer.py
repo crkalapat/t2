@@ -1,7 +1,10 @@
 """An agent's answer must be heard even when the voice model drops the request that asked for it."""
 import asyncio
 import json
+import time
 import types
+
+import pytest
 
 from franklin import server
 from franklin.config import CoreConfig
@@ -102,3 +105,27 @@ def test_gemini_reports_a_dropped_request():
         return [(ev.kind, ev.call_id) async for ev in provider.events()]
 
     assert asyncio.run(go()) == [("tool_cancelled", "c1"), ("tool_cancelled", "c2")]
+
+
+def test_lights_follow_a_name_said_while_an_agent_works():
+    """T2 turns blue by itself when it hears its name. Core didn't know, and it stayed blue until Dot had answered."""
+    async def go():
+        from test_mute import _talking
+        from test_server_regressions import dispose
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(server, "CALLED_S", 0.2, raising=False)
+            s, _ = await _talking(patch)
+            s._strip_jobs["c1"] = "dot"
+            await s._sync_live_state(time.monotonic())
+            assert s._state == "idle"
+            sent = len(s.ws.sent)
+            await s._begin_confirmed_turn(follow_up=False)
+            await s._sync_live_state(time.monotonic())
+            assert s._state == "listening"
+            await asyncio.sleep(0.25)
+            await s._sync_live_state(time.monotonic())
+            states = [m for m in map(str, s.ws.sent[sent:]) if '"state": "idle"' in m or "'state': 'idle'" in m]
+            await dispose(s)
+            return states
+
+    assert asyncio.run(go())
