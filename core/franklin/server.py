@@ -33,7 +33,8 @@ from .clock import find_place, find_timezone, is_evening, local_now, next_mornin
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
 from .duplex.turns import TurnsProvider
-from .schedule import Schedule, next_time, say_due, spoken_when
+from .notebook import NOTEBOOK, routine_label, routine_name
+from .schedule import ROUTINE, ROUTINE_LATE_S, Schedule, day_mask, next_time, say_due, spoken_when
 from .notify_mcp import gist
 from .skills import LocalSkills, SkillResult, spoken_duration
 from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
@@ -76,7 +77,8 @@ WAKE_RECORD_RE = re.compile(
 # One-shot device commands: a turn that only used these closes right after the short reply,
 # with no follow-up window ("turn the lights down" needs nobody listening afterwards)
 COMMAND_TOOLS = {"set_lights", "set_brightness", "set_volume", "set_timer", "cancel_timer",
-                 "set_alarm", "set_reminder", "record_wake_words"}
+                 "set_alarm", "set_reminder", "record_wake_words", "change_timer", "change_list", "play_sound",
+                 "do_not_disturb"}
 MUTED_WAIT_S = 8.0          # muted right after asking: this long for the answer to start
 COMMAND_LINGER_S = 1.2       # after the reply ends: room for "...and also" to keep it open
 COMMAND_SILENT_S = 4.0       # if the model never answers the command, close this long after it
@@ -176,6 +178,17 @@ def asks_for_status(request: str) -> bool:
     return STATUS_ASKED.fullmatch(" ".join(re.sub(r"[^a-z' ]", " ", request.lower()).split())) is not None
 
 
+# "Stop" with a sleep sound on. The voice model once said it was off without turning it off (tests, 2026-12-27)
+STOP_SOUND = re.compile(
+    r"(?:franklin )*(?:(?:ok(?:ay)?|please|now) )*(?:stop|quiet|be quiet|enough|that s enough|shut up|silence|"
+    r"(?:stop|turn off|shut off|cut|kill) (?:it|that|this|playing|(?:the |that |playing )*(?:rain|ocean|waves?|fire|fan|noise|(?:white|pink|brown) noise|"
+    r"sounds?|(?:rain|ocean|fire|fan) (?:sounds?|noise)))|turn (?:it|that|the (?:rain|ocean|noise|sounds?|fan|fire)) off)(?: (?:please|now|franklin))*")
+
+
+def wants_sound_off(said: str) -> bool:
+    return STOP_SOUND.fullmatch(" ".join(re.sub(r"[^a-z]+", " ", said.lower()).split())) is not None
+
+
 def mentions_agent(said: str, names: set[str]) -> bool:
     """Whether the user said an agent's name. Transcripts misspell them: "cloud code", "effects" for fx."""
     words = re.sub(r"[^a-z0-9 ]", " ", said.lower()).split()
@@ -260,6 +273,11 @@ class T2DeviceSession:
             lambda: TurnsProvider(cfg, self.speech))
         self.wake_confirmer = wake_confirmer
 
+        self.notebook = NOTEBOOK                # the user's lists and routines
+        self.playing = "off"                    # T2's sleep sound
+        self._can_play = False                  # its firmware has them (and can change a running timer)
+        self._alone = False                     # a routine runs by itself: nobody is talking, and the mic is off
+        self._routine_steps = ""                # what the routine that runs now says to do
         self.memory = ConversationMemory(cfg.duplex.context_minutes)
         self.voice_log = VoiceLog()             # this conversation, for Junto's history
         self.mode = cfg.voice_mode
@@ -597,7 +615,7 @@ class T2DeviceSession:
         elif getattr(self._provider, "busy", False):
             want = "thinking"
         else:
-            want = "idle" if self.muted else "listening"
+            want = "idle" if self.muted or self._alone else "listening"
         if self._state in ("speaking", "working", "listening", "thinking", "idle") and self._state != want:
             await self.set_state(want)
 
@@ -645,6 +663,12 @@ class T2DeviceSession:
                 self.quiet_mode = bool(cmd["quiet"])
             elif cmd.get("type") == "set_night":
                 self.night_mode = bool(cmd["night"])
+
+    async def _stop_sound_if_asked(self) -> None:
+        if self.playing != "off" and self._heard_words_at and wants_sound_off(self.memory.latest_user()):
+            log.info("Stopping the %s sound", self.playing)
+            self.playing = "off"
+            await self.apply_skill_result(self.skills.play_sound("off"))
 
     def _strip_slot(self, source: str | None) -> int | None:
         """The T2 ring side assigned to an agent (in Junto's T2 tab), if any."""
@@ -1278,20 +1302,8 @@ class T2DeviceSession:
                 await provider.close("connect_cancelled")
             raise
 
-    async def _start_duplex(self, follow_up: bool, wake_generation: int | None = None) -> bool:
-        def wake_is_current() -> bool:
-            return wake_generation is None or wake_generation == self._wake_generation
-
-        if not wake_is_current():
-            return False
-        if self._provider is not None:
-            return True
-
-        if self._standby_task:
-            self._standby_task.cancel()
-            self._standby_task = None
-
-        ctx = SessionContext(
+    def _context(self, follow_up: bool = False) -> SessionContext:
+        return SessionContext(
             assistant_name=self.cfg.name,
             agent_name=(self.junto.default_agent() or {}).get("name") or self.cfg.agent.name,
             now_str=local_now().strftime("%A, %B %d, %Y, %I:%M %p"),
@@ -1306,12 +1318,56 @@ class T2DeviceSession:
             team_room=self.junto.team_room(),
             can_decide=self.junto.enabled,
             memory=JuntoClient.memory if self.junto.enabled else "",
+            routines=[r["text"] for r in self.notebook.routines()],
+            playing="" if self.playing == "off" else self.playing,
         )
+
+    def _new_conversation(self) -> None:
         self.decider = Decider()
         self.voice_log = VoiceLog()
         self._goal_change = self._memory_asked = None
         self._lights_asked = False
         self._turn_began, self._turn_clean = 0.0, True
+        self._routine_steps = ""
+
+    def _take_on(self, provider: DuplexProvider, turn, ctx: SessionContext) -> None:
+        """This is the voice model T2 talks with from here on."""
+        self._provider = provider
+        self._turn = turn
+        self._ctx = ctx
+        self._unanswered.clear()
+        self._last_activity = time.monotonic()
+        self._play_end = 0.0
+        self._model_hears_user = False
+        self._voice_at = self._user_voice_at = 0.0
+        self._asked_db = None
+        self._model_replied = False
+        self._heard_words_at = 0.0
+        self._command_turn = self._conversational = False
+        self._cmd_at = 0.0
+        self._reply_open = False
+        self._cut_over()
+        self._speech_at = 0.0
+        self._user_db = None
+        self._duck_at = self._over_rest_until = 0.0
+        self._over_false = 0
+        self._talk_over_buf.clear()
+
+    async def _start_duplex(self, follow_up: bool, wake_generation: int | None = None) -> bool:
+        def wake_is_current() -> bool:
+            return wake_generation is None or wake_generation == self._wake_generation
+
+        if not wake_is_current():
+            return False
+        if self._provider is not None:
+            return True
+
+        if self._standby_task:
+            self._standby_task.cancel()
+            self._standby_task = None
+
+        ctx = self._context(follow_up)
+        self._new_conversation()
         live = [self._duplex_factory] if self.mode == "duplex" and self.cfg.duplex.provider != "turns" else []
         if self._turns_factory is not None:
             live = [make for make in live if Resting.awake("live")] + [self._turns_factory]
@@ -1334,30 +1390,37 @@ class T2DeviceSession:
             await provider.close("wake_invalidated")
             return False
 
-        self._provider = provider
-        self._turn = turn
-        self._ctx = ctx
-        self._unanswered.clear()
-        self._last_activity = time.monotonic()
-        self._play_end = 0.0
-        self._model_hears_user = False
-        self._voice_at = self._user_voice_at = 0.0
-        self._asked_db = None
-        self._model_replied = False
-        self._heard_words_at = 0.0
-        self._command_turn = self._conversational = False
-        self._cmd_at = 0.0
-        self._reply_open = False
-        self._cut_over()
-        self._speech_at = 0.0
-        self._user_db = None
-        self._duck_at = self._over_rest_until = 0.0
-        self._over_false = 0
-        self._talk_over_buf.clear()
+        self._take_on(provider, turn, ctx)
         await self.send_json({"type": "live", "active": True, "standby": False})
         if not wake_is_current():
             await self._close_duplex("wake_invalidated", enter_standby=False)
             return False
+        self._provider_task = asyncio.create_task(self._duplex_reader(provider))
+        self._linger_task = asyncio.create_task(self._duplex_watchdog())
+        return True
+
+    async def _run_alone(self, entry: dict) -> bool:
+        """A routine starts by itself, at its time. T2 does what it says and talks, but nobody asked it to listen, so
+        its mic stays off. False if that can't be done now."""
+        if self._turns_factory is None or self._provider is not None:
+            return False
+        task = (f"(Nobody is talking to you now. It's time for the user's routine \"{entry['text']}\", which they set up to start "
+                f"by itself. Do this, in this order, using your tools: {entry.get('steps', '')}\nThen say in one go what's worth "
+                "telling them, starting with a short greeting that fits. Don't ask anything: they can't answer.)")
+        ctx = self._context()
+        self._new_conversation()
+        provider = TurnsProvider(self.cfg, self.speech, alone=task)
+        try:
+            await provider.connect(ctx)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Couldn't run the routine %r: %s", entry["text"], e or type(e).__name__)
+            await provider.close("connect_failed")
+            return False
+        log.info("Running the routine %r by itself", entry["text"])
+        self._take_on(provider, None, ctx)
+        self._alone, self._routine_steps = True, str(entry.get("steps", ""))
+        self._muted_at = time.monotonic()           # (the watchdog treats it like a conversation with the mic off)
+        await self.set_state("working")
         self._provider_task = asyncio.create_task(self._duplex_reader(provider))
         self._linger_task = asyncio.create_task(self._duplex_watchdog())
         return True
@@ -1369,6 +1432,7 @@ class T2DeviceSession:
             self.voice_log = VoiceLog()
         provider, self._provider = self._provider, None
         reader, self._provider_task = self._provider_task, None
+        self._alone, self._routine_steps = False, ""
         self._session_closed_at = time.monotonic()
         # The watchdog itself calls this on idle: cancelling the running task would abort the
         # close at its next await, before T2 is told the session ended (its lights stayed on).
@@ -1445,13 +1509,13 @@ class T2DeviceSession:
                 # A reply to the bare name ("Yeah?") must not start the short close either, so the
                 # session also stays open at least FIRST_ASK_S from the wake.
                 working = self._asked_here(self._active_jobs)
-                if self.muted:
+                if self.muted or self._alone:
                     # They can't say anything more, so it's over once T2 has said what it had to
                     answered = (self._play_end > self._muted_at and self._model_audio_at > self._told_at
                                 and not self._reply_open)
                     quiet = now - max(self._last_activity, self._play_end, self._muted_at)
                     if not working and quiet >= (COMMAND_LINGER_S if answered else MUTED_WAIT_S):
-                        await self._close_duplex("muted", enter_standby=False)
+                        await self._close_duplex("routine_done" if self._alone else "muted", enter_standby=False)
                         return
                     continue
                 if self._command_turn and not working and not speaking:
@@ -1492,7 +1556,7 @@ class T2DeviceSession:
                 answered = self._model_replied and self._heard_words_at <= self._model_audio_at
                 if not answered:
                     log.warning("The voice model hung up before it answered: %s", why or "it didn't say why")
-                if answered or not await self._carry_on_by_turns(provider, why):
+                if answered or self._alone or not await self._carry_on_by_turns(provider, why):
                     await self._close_duplex("provider_ended", enter_standby=answered)
                     if not answered:
                         self._run_light_task(self._speak_classic(f"Sorry, {voice_failure(why)}", tint="failed"))
@@ -1550,6 +1614,7 @@ class T2DeviceSession:
             self._reply_open = getattr(provider, "marks_reply_end", False)
             starting = now >= self._play_end
             if starting:
+                await self._stop_sound_if_asked()
                 self._play_started = now
                 self._loudest_db = -96.0
                 self._asked_db = self._user_db
@@ -1601,6 +1666,7 @@ class T2DeviceSession:
             self._activity_src = f"model heard speech {ev.text}"
 
         elif ev.kind == "reply_end":
+            await self._stop_sound_if_asked()
             self._reply_open = False
             if self._cut_audio and not self._cut_noticed:
                 # It finished the reply without noticing anyone: let T2 finish it too
@@ -2048,7 +2114,7 @@ class T2DeviceSession:
 
     def _said_lately(self, turns: int = 2) -> str:
         said = [text for role, text in self.memory.turns if role == "user" and text.strip()]
-        return " ".join(said[-turns:])
+        return " ".join(said[-turns:] + [self._routine_steps])      # (they said that too, when they made the routine)
 
     async def _handoff_problem(self, agent: dict | str, request: str, must_name: bool) -> str:
         """Why an agent shouldn't get this yet, as the tool's answer, or "" if it should.
@@ -2102,6 +2168,18 @@ class T2DeviceSession:
             await self._quiet_moment(120.0)
             if self._elsewhere:
                 return
+            if label.startswith(ROUTINE) and late_s < ROUTINE_LATE_S:
+                await self.junto.notebook_now()
+                routine = self.notebook.find_routine(label.removeprefix(ROUTINE))
+                if routine is not None:
+                    if await self._run_alone(routine):
+                        await self.send_json({"type": "reminder_done", "id": item})
+                        return
+                    label = f"it's time for your {routine['text']} routine, but I couldn't start it"
+                elif JuntoClient.following or not self.junto.enabled:       # deleted, in the app or on another Core
+                    log.info("The routine %r is gone; T2 doesn't have to start it anymore", label.removeprefix(ROUTINE))
+                    await self.send_json({"type": "timer_cancel", "id": item})
+                    return
             await self.send_json({"type": "sound", "id": "timer"})
             await asyncio.sleep(0.6)
             if await self._speak_classic(say_due(kind, label, late_s), tint="done"):
@@ -2117,7 +2195,19 @@ class T2DeviceSession:
 
     async def _exec_named_skill(self, name: str, args: dict) -> SkillResult:
         if name == "get_weather":
-            return await self.skills.get_weather(str(args.get("location") or ""), str(args.get("date") or ""))
+            return await self.skills.get_weather(str(args.get("location") or ""), str(args.get("date") or ""), more=True)
+        if name in ("change_list", "read_list", "save_routine", "run_routine", "list_routines", "delete_routine"):
+            return await self._use_notebook(name, args)
+        if name == "do_not_disturb":
+            return self.skills.set_quiet(args.get("on") is not False)
+        if name in ("play_sound", "change_timer") and not self._can_play:
+            return SkillResult(True, "NOT DONE: this T2's firmware is too old for that.")
+        if name == "play_sound":
+            return self.skills.play_sound(str(args.get("sound") or "off"), number(args.get("minutes")))
+        if name == "change_timer":
+            return self.schedule.change_timer(
+                str(args.get("label") or ""), action=str(args.get("action") or ""),
+                add_s=number(args.get("add_seconds")), set_s=number(args.get("set_seconds")))
         if name == "set_timer":
             seconds, label = int(number(args.get("seconds"))), str(args.get("label", "") or "")
             return (self.schedule.add("timer", label, seconds=seconds) if self.schedule is not None
@@ -2143,6 +2233,72 @@ class T2DeviceSession:
                                          "in a few words that tapping the Action button stops it.")
             return res
         return SkillResult(False)
+
+    async def _use_notebook(self, name: str, args: dict) -> SkillResult:
+        """The user's lists and routines"""
+        book = self.notebook
+        await self.junto.notebook_now()             # they may have changed something in the app just now
+        cmds: list[dict] = []
+        if name == "read_list":
+            reply = book.read_list(str(args.get("list") or ""))
+        elif name == "change_list":
+            things = lambda key: [args[key]] if isinstance(args.get(key), str) else args.get(key) or []  # noqa: E731
+            reply = book.change_list(str(args.get("list") or ""), things("add"), things("remove"), things("check_off"),
+                                     args.get("clear") is True)
+        elif name == "list_routines":
+            reply = book.describe_routines()
+        elif name == "save_routine":
+            return self._save_routine(args)
+        else:
+            entry = book.find_routine(str(args.get("name") or ""))
+            if entry is None:
+                reply = f"There's no routine called {args.get('name') or 'that'}. {book.describe_routines()}"
+            elif name == "run_routine":
+                log.info("Running the routine %r", entry["text"])
+                self._routine_steps = str(entry.get("steps", ""))
+                reply = (f"Do this now, in this order, with your tools: {self._routine_steps}\nSay nothing until you have the result of "
+                         "every one of them. Then talk once: what the user wanted to hear, or if there's nothing to hear, two or three words.")
+            else:
+                cmds = self._unschedule(entry["text"])
+                if args.get("keep_name") is True:
+                    book.save_routine(entry["text"], str(entry.get("steps", "")))
+                    reply = f"The {entry['text']} routine doesn't start by itself anymore. Saying its name still works."
+                else:
+                    book.delete_routine(entry)
+                    reply = f"Deleted the {entry['text']} routine."
+        if book.changed:
+            self._run_light_task(self.junto.notebook_now(10.0))
+        return SkillResult(True, reply, device_cmds=cmds)
+
+    def _unschedule(self, routine: str) -> list[dict]:
+        label = routine_label(routine).lower()
+        return [{"type": "timer_cancel", "id": i.id} for i in (self.schedule.items if self.schedule is not None else [])
+                if i.kind == "reminder" and i.label.lower() == label]
+
+    def _save_routine(self, args: dict) -> SkillResult:
+        name, steps = routine_name(str(args.get("name") or "")), str(args.get("steps") or "").strip()
+        if not name or not steps:
+            return SkillResult(True, "NOT SAVED: ask what it should be called and what it should do.")
+        old = self.notebook.find_routine(name)
+        name, when, cmds = old["text"] if old and old["text"].lower() == name.lower() else name, "", []
+        if clock := str(args.get("time") or ""):
+            if self.schedule is None:
+                return SkillResult(True, "NOT SAVED: this T2's firmware is too old to start one by itself.")
+            days = args.get("repeat") or "daily"
+            added = self.schedule.add("reminder", routine_label(name), clock=clock, days=days)
+            if not added.device_cmds:
+                return added
+            when = spoken_when(next_time(clock, "", day_mask(days)), day_mask(days))
+            cmds = added.device_cmds
+        elif old:
+            when = str(old.get("when") or "")       # only what it does changed
+        if cmds:
+            cmds = self._unschedule(name) + cmds
+        name = self.notebook.save_routine(name, steps, when)
+        self._run_light_task(self.junto.notebook_now(10.0))
+        log.info("Saved the routine %r%s", name, f", {when}" if when else "")
+        return SkillResult(True, f"Saved the {name} routine. It starts when they say \"{name}\""
+                                 f"{', and by itself ' + when if when else ''}.", device_cmds=cmds)
 
     # ── Classic Turn-Based Pipeline ──────────────────────────────────────────
 
@@ -2260,6 +2416,8 @@ class T2DeviceSession:
     ) -> None:
         if wake_generation is not None and wake_generation != self._wake_generation:
             return
+        if self._alone:
+            await self._close_duplex("called_during_routine", enter_standby=False)
         if self._provider is None:
             self._stop_reading()
         else:
@@ -2428,6 +2586,8 @@ class T2DeviceSession:
                 log.info("T2 is plugged into a computer whose Core has it")
                 return                      # its next hello comes when it's back
             self._lights_return = "lights" in msg
+            self._can_play = "ambient" in msg
+            self.playing = str(msg.get("ambient") or "off")
             if msg.get("schedule"):
                 self.schedule = self.schedule or Schedule()
                 await self.send_time()
@@ -2443,6 +2603,11 @@ class T2DeviceSession:
                 await self.send_json(self._resting_task())
             if returning:
                 log.info("Showing T2 what its agents are doing: %s", ", ".join(sorted(returning)))
+
+        elif t == "ambient":
+            self.playing = str(msg.get("sound") or "off")
+            left = int(number(msg.get("left_s")))
+            log.info("T2's sleep sound: %s%s", self.playing, f" for {spoken_duration(left)}" if left else "")
 
         elif t == "timers":
             if self.schedule is not None:
@@ -2514,6 +2679,8 @@ class T2DeviceSession:
 
         elif t == "barge_in":
             log.info("T2 barge-in (%s): it stopped playback", msg.get("source", "?"))
+            if self._alone:
+                await self._close_duplex("talked_over_routine", enter_standby=False)
             await self._talked_over(TALK_OVER_KEEP_S)
             if self._provider is None and self._classic_turn_task and not self._classic_turn_task.done():
                 self._classic_turn_task.cancel()

@@ -101,9 +101,9 @@ follow one Core at a time; the new `hello` brings them up to date afterwards.
 Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
 
 - **T2 to Core:** `hello`, `wake`, `barge_in`, `vad`, `stop`, `mute`, `volume`,
-  `read_held`, `wifi_scan_result`, `config_saved`, `timing`, `elsewhere`, `timers`, `reminder_due`
+  `read_held`, `wifi_scan_result`, `config_saved`, `timing`, `elsewhere`, `timers`, `reminder_due`, `ambient`
 - **Core to T2:** `state`, `live`, `task`, `audio_stop`, `wake_reject`, `sound`,
-  `wake_accept`, `set_volume`, `set_brightness`, `set_lights`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `time`, `reminder_done`, `stream_ctrl`,
+  `wake_accept`, `set_volume`, `set_brightness`, `set_lights`, `set_quiet`, `set_night`, `timer_add`, `timer_cancel`, `timer_change`, `ambient`, `time`, `reminder_done`, `stream_ctrl`,
   `record_ctrl`, `wifi_scan`, `config_update`, `strips`, `strip_state`, `strips_clear`
 
 `record_ctrl` (`{"recording": true, "seconds": 30}`) is accepted only in USB Link mode. While
@@ -160,11 +160,14 @@ side glows green until cleared, and a `blocked` one pulses yellow while its agen
 which Core is connected. T2 says it keeps them with `schedule: true` in `hello`. It has no clock battery, so Core
 answers `hello` with `time` (`unix`, and `tz`, the user's time zone as a POSIX rule such as
 `CST6CDT,M3.2.0,M11.1.0`). T2 answers that, and every later change, with `timers`: `items` of `id`, `kind` (`timer`,
-`alarm` or `reminder`), `label`, `at` (Unix time), `days`, and `ringing` while it rings.
+`alarm` or `reminder`), `label`, `at` (Unix time), `days`, and `ringing` while it rings. A paused timer has `paused: true`,
+`left_s` and `at: 0`.
 
 - `timer_add`: `kind`, `label`, `seconds` from now, and for alarms and reminders `at` (Unix time), which wins once T2's
   clock is set. `days` repeats it: bit 0 is Sunday. T2 keeps 16 at most. (`is_alarm` is for older firmware.)
 - `timer_cancel`: an `id`, or every one with this `kind` and `label` (either may be left out).
+- `timer_change`: the `id` of a running timer, with `seconds` (what it should have left from now), `paused` (`true` stops
+  its countdown, `false` goes on), or both. A paused timer stays paused through a power cut.
 - `reminder_due` (`id`, `kind`, `label`, `late_s`): time to say it out loud. T2 rings timers and alarms by itself, but
   sends this for reminders, and for an alarm more than 30 minutes late or a timer more than 10 (T2 was off). Core
   says it once no one is talking and answers `reminder_done` with the `id`. Until then T2 keeps it, asks again
@@ -173,6 +176,16 @@ answers `hello` with `time` (`unix`, and `tz`, the user's time zone as a POSIX r
 An alarm or timer rings for up to 10 minutes; saying T2's name or tapping Action stops it. Its beeps can sound like
 the name, so T2 sends `wake` with `barge_in: true` and keeps ringing until `wake_accept`. Anything going off turns the
 lights back on if they were off. With the volume under 30%, it starts ringing at 30%. T2 keeps 79 bytes of a label.
+
+**Routines** that start by themselves are reminders on T2 whose label is `Routine: ` and the routine's name. When one is
+due, Core runs the routine instead of reading the label out, with T2's microphone off, and answers `reminder_done`. If the
+routine was deleted meanwhile, it answers `timer_cancel`.
+
+**Sleep sounds** are made on T2 (`t2_noise.c`), so they go on without Core or Wi-Fi. `ambient` to T2 has the `sound`
+(`white`, `pink`, `brown`, `fan`, `rain`, `ocean`, `fire`, or `off`) and optionally `seconds` until it fades out. T2 sends
+`ambient` (`sound`, `left_s`) whenever that changes: Core or the user stopped it, or its time was up. `hello` says what's
+playing as `ambient`; a T2 without that field has no sleep sounds and no `timer_change`. The sound is turned down while
+someone talks with T2 or something rings, an alarm ends it, and so does a tap on Action while T2 is idle.
 
 `set_lights` with `mode: "off"` carries `until`, the Unix time T2 turns them back on by itself: sunrise where the user
 is, but never before 6 AM (without it, T2 uses 6 AM). After a conversation that wasn't about the lights, Core sends
@@ -257,6 +270,15 @@ Core checks in with Junto's hub every 30 s. `GET /api/v1/t2?from=core` returns T
 `voice` is a conversation with Franklin itself. It also has `turns`: `[{you, t2}, …]`, at most 30. Core sends it
 when the voice link closes, and only while the setting `save_voice` is true (`franklin/voice_log.py` says what's
 left out). The hub keeps everything reported, by `id`; one the user deleted there stays deleted when it's reported again.
+
+## Core and Junto: lists and routines
+
+The user's lists and routines are kept by every Core (`core/notebook.json`) and by Junto's hub, as entries of `id`, `kind`
+(`item` or `routine`), `at` (ms, when it last changed), `added`, `list`, `text`, `done`, and for routines `steps` and `when`
+(words: T2 keeps the actual time). `POST /api/v1/t2/notebook` with `{entries}` merges them into the hub's, where the later
+`at` of an `id` wins, and answers `{entries}` with whatever is newer there. Core sends all of its entries with every check-in,
+before it reads or changes a list while Junto is awake, and after a change. The app sends just the entry it changed. What was taken out stays
+as an entry with `gone: true` for 60 days, so that another copy doesn't bring it back. `GET` returns what isn't gone.
 
 ## Agent reports to Core
 

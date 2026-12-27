@@ -40,7 +40,7 @@ MAX_CLIP_S = 60.0
 ACK_AFTER_S = 1.2           # an agent takes a while: say so, unless it was quick
 # These answer in words meant for the user already. Asking the model to put them differently costs a second.
 SAYS_IT_ITSELF = {"set_timer", "cancel_timer", "list_timers", "set_alarm", "set_reminder", "set_volume",
-                  "set_brightness", "set_lights", "get_weather"}
+                  "set_brightness", "set_lights", "change_timer", "change_list", "read_list", "play_sound", "do_not_disturb"}
 HOW_TO_WRITE = (
     "\n\nWhat you write is read aloud by a speech engine: plain sentences, no emoji, no lists, no stage directions. "
     "What the user said comes from a transcriber and can have wrong words that sound alike. When you call a tool, write "
@@ -58,7 +58,7 @@ class _Call:
     @property
     def says_it_itself(self) -> bool:
         return (self.name in SAYS_IT_ITSELF and not self.args.get("gentle")         # "good night" deserves better
-                and self.result is not None and not self.result.startswith("NOT "))
+                and self.result is not None and not re.search(r"\bNOT [A-Z]{2}", self.result))
 
 
 @dataclass
@@ -91,7 +91,8 @@ class TurnsProvider(DuplexProvider):
     answer_start_s = 10.0       # it has to think and find its voice again after a tool's result
 
     def __init__(self, cfg: CoreConfig, speech: ClassicSpeech, ears: LiveEars | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None):
+                 transport: httpx.AsyncBaseTransport | None = None, alone: str = ""):
+        self._alone = alone                         # what to do without anyone talking to it: a routine whose time it is
         self.cfg = cfg
         self._key = cfg.duplex.gemini_live.api_key
         self._speech = speech
@@ -131,6 +132,11 @@ class TurnsProvider(DuplexProvider):
                 self._contents.append(_words("user" if role == "user" else "model", text.strip()))
         self._http = httpx.AsyncClient(base_url=GEMINI_BASE, headers={"x-goog-api-key": self._key},
                                        transport=self._transport, timeout=httpx.Timeout(20.0, connect=4.0))
+        if self._alone:
+            self._contents.append(_words("user", self._alone))
+            self._talker = asyncio.create_task(self._talk())
+            self._think()
+            return
         try:
             if self._ears is None:
                 self._ears = LiveEars(self._key, max(self.cfg.duplex.gemini_live.end_silence_ms,
@@ -180,7 +186,7 @@ class TurnsProvider(DuplexProvider):
     # ── Hearing ──────────────────────────────────────────────────────────────
 
     async def send_audio(self, pcm16_16k: bytes) -> None:
-        if self._closing or not pcm16_16k.strip(b"\0"):     # silence stands for the mic while T2 talks
+        if self._closing or self._alone or not pcm16_16k.strip(b"\0"):     # silence stands for the mic while T2 talks
             return
         try:
             await self._ears.hear(pcm16_16k)
@@ -188,7 +194,7 @@ class TurnsProvider(DuplexProvider):
             log.debug("Lost what the user said: %s", e)
 
     async def end_turn(self) -> None:
-        if self._closing:
+        if self._closing or self._alone:
             return
         self._ended_at = time.monotonic()
         if isinstance(self._ears, _Clip):           # takes about a second: T2's next messages mustn't wait

@@ -11,6 +11,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from typing import AsyncIterator
 
 from websockets.asyncio.client import connect
@@ -86,7 +87,7 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
         "functionDeclarations": extra + (_request_tools() if can_decide else []) + [
             {
                 "name": "get_weather",
-                "description": "The weather right now and today, or the forecast for one day up to two weeks ahead, in a city (or the user's own).",
+                "description": "The weather right now and today, or the forecast for one day up to two weeks ahead, in a city (or the user's own), with sunrise and sunset.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -117,6 +118,19 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
                         "label": {"type": "STRING", "description": "Which one: its name, what it's about, or its time like 7 AM. Empty cancels every one of that kind."},
                     },
                     "required": ["kind"],
+                },
+            },
+            {
+                "name": "change_timer",
+                "description": "Pause a running timer, go on with it, or change its time: \"pause the timer\", \"add five minutes to the pasta timer\".",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["pause", "resume"], "description": "Only to pause or go on"},
+                        "add_seconds": {"type": "INTEGER", "description": "Time to add; negative takes time off"},
+                        "set_seconds": {"type": "INTEGER", "description": "Instead: how much it should have left from now"},
+                        "label": {"type": "STRING", "description": "Which one, if they said"},
+                    },
                 },
             },
             {
@@ -155,6 +169,73 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
                     },
                     "required": ["text"],
                 },
+            },
+            {
+                "name": "change_list",
+                "description": "Change one of the user's lists, such as shopping or to-do: \"add eggs and milk to my shopping list\", \"take milk off\", \"I got the eggs\". After taking something off it also says what's left. Not for reminders at a time.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "list": {"type": "STRING", "description": "Which list: shopping (for anything to buy), to-do, or the name they gave it"},
+                        "add": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "One entry per thing, with its amount if they said one, like \"two avocados\""},
+                        "remove": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Things to take off"},
+                        "check_off": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Things they got or did"},
+                        "clear": {"type": "BOOLEAN", "description": "Empty the whole list, only when they ask for that"},
+                    },
+                    "required": ["list"],
+                },
+            },
+            {
+                "name": "read_list",
+                "description": "What's on one of the user's lists. Leave list empty for \"what lists do I have?\".",
+                "parameters": {"type": "OBJECT", "properties": {"list": {"type": "STRING"}}},
+            },
+            {
+                "name": "save_routine",
+                "description": "Make or change a routine: something the user can say, and what you then do. \"When I say movie time, dim the lights and turn on do not disturb\", \"every weekday at 7, tell me the weather\".",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING", "description": "What they'll say to start it. If they didn't choose one, a short name that fits"},
+                        "steps": {"type": "STRING", "description": "Everything it should do, in order, in plain words"},
+                        "time": {"type": "STRING", "description": "Only if it should also start by itself: 24-hour HH:MM in the user's time zone"},
+                        "repeat": {"type": "ARRAY", "items": {"type": "STRING", "enum": ["daily", "weekdays", "weekends", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]}, "description": "With time: which days"},
+                    },
+                    "required": ["name", "steps"],
+                },
+            },
+            {
+                "name": "run_routine",
+                "description": "Start one of the user's routines. It returns what to do.",
+                "parameters": {"type": "OBJECT", "properties": {"name": {"type": "STRING"}}, "required": ["name"]},
+            },
+            {
+                "name": "list_routines",
+                "description": "The user's routines and what each one does.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "delete_routine",
+                "description": "Delete one of the user's routines, or with keep_name true only stop it from starting by itself.",
+                "parameters": {"type": "OBJECT", "properties": {
+                    "name": {"type": "STRING"}, "keep_name": {"type": "BOOLEAN"}}, "required": ["name"]},
+            },
+            {
+                "name": "play_sound",
+                "description": "Play a sleep or background sound on T2 until told to stop, or for some time: \"play rain sounds\", \"white noise for an hour\". off stops it. Only these sounds: not for music, radio or podcasts, which T2 can't play by itself.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "sound": {"type": "STRING", "enum": ["rain", "ocean", "white", "pink", "brown", "fan", "fire", "off"]},
+                        "minutes": {"type": "INTEGER", "description": "Only if they said how long"},
+                    },
+                    "required": ["sound"],
+                },
+            },
+            {
+                "name": "do_not_disturb",
+                "description": "Turn do not disturb (quiet mode) on or off. While it's on, finished agents and notifications only show as lights. Alarms, timers and reminders still sound.",
+                "parameters": {"type": "OBJECT", "properties": {"on": {"type": "BOOLEAN"}}, "required": ["on"]},
             },
             {
                 "name": "set_volume",
@@ -269,6 +350,8 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
     }]
 
 
+MORE_CALLS_S = 0.12      # after a tool call, for the next one it makes along with it
+TOGETHER_S = 0.5         # ...and for the results of those, so they go back together
 PATIENT_MS = 2800        # longer than Core ever waits (franklin/turn.py), so Core decides
 
 
@@ -285,6 +368,9 @@ class GeminiLiveProvider(DuplexProvider):
         self._closing = False
         self._pending_audio: list[bytes] = []
         self._resampler = StreamingPCM16Resampler(24000, 16000)
+        self._calls: dict[str, float] = {}          # called and not answered yet: when
+        self._results: list[dict] = []              # waiting for the others called with them
+        self._results_task: asyncio.Task | None = None
 
     async def _send(self, payload: dict) -> None:
         if self._ws is None:
@@ -394,20 +480,29 @@ class GeminiLiveProvider(DuplexProvider):
     async def send_tool_result(self, call_id: str, tool_name: str, result_text: str) -> None:
         if not self._ready or self._closing:
             return
-        await self._send({
-            "toolResponse": {
-                "functionResponses": [{
-                    "id": call_id,
-                    "name": tool_name or "ask_agent",
-                    "response": {"result": result_text},
-                }]
-            }
-        })
+        self._results.append({"id": call_id, "name": tool_name or "ask_agent", "response": {"result": result_text}})
+        called = self._calls.pop(call_id, None)
+        if self._results_task is None:
+            self._results_task = asyncio.create_task(self._send_results(called or 0.0))
+
+    async def _send_results(self, called: float) -> None:
+        """It makes several calls a few hundredths of a second apart, and talks after each message with results. So
+        wait a moment for more calls, and a little longer for the results of those."""
+        now = time.monotonic
+        while now() - called < MORE_CALLS_S or (
+                now() - called < TOGETHER_S and any(abs(called - at) < TOGETHER_S for at in self._calls.values())):
+            await asyncio.sleep(0.02)
+        self._results_task = None
+        results, self._results = self._results, []
+        if results and not self._closing:
+            await self._send({"toolResponse": {"functionResponses": results}})
 
     async def close(self, reason: str = "client_close") -> None:
         if self._closing:
             return
         self._closing = True
+        if self._results_task is not None:
+            self._results_task.cancel()
         if self._ws is not None:
             try:
                 await asyncio.wait_for(self._ws.close(), timeout=2.0)
@@ -465,6 +560,7 @@ class GeminiLiveProvider(DuplexProvider):
 
                 tc = ev.get("toolCall")
                 if tc:
+                    self._calls.update({str(fc.get("id", "")): time.monotonic() for fc in tc.get("functionCalls", [])})
                     for fc in tc.get("functionCalls", []):
                         yield DuplexEvent(
                             kind="tool_call",
@@ -475,6 +571,7 @@ class GeminiLiveProvider(DuplexProvider):
 
                 # Speech during a pending tool call makes Gemini drop it and ignore the late result
                 for cid in (ev.get("toolCallCancellation") or {}).get("ids") or []:
+                    self._calls.pop(str(cid), None)
                     yield DuplexEvent(kind="tool_cancelled", call_id=str(cid))
 
         except ConnectionClosed as e:

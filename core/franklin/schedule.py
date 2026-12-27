@@ -16,6 +16,7 @@ from .skills import SkillResult, spoken_duration
 MAX_ITEMS = 16              # T2_TIMERS_MAX
 MAX_LABEL = 79              # LABEL_MAX there, in bytes, less its ending zero
 KINDS = ("timer", "alarm", "reminder")
+ROUTINE = "Routine: "        # a reminder with this in front runs that routine instead of being read out
 DAYS = ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
 EVERY_DAY, WEEKDAYS, WEEKENDS = 0b1111111, 0b0111110, 0b1000001
 
@@ -28,6 +29,7 @@ class Item:
     at: float
     days: int = 0
     ringing: bool = False
+    left_s: float = 0           # of a timer that's paused
 
 
 def day_mask(days) -> int:
@@ -58,7 +60,7 @@ def _spoken_days(mask: int) -> str:
     if mask == WEEKENDS:
         return "every weekend"
     names = [name.capitalize() for bit, name in enumerate(DAYS) if mask & (1 << bit)]
-    return "every " + _join(names) if names else ""
+    return "every " + spoken_list(names) if names else ""
 
 
 def fits_on_t2(label: str) -> str:
@@ -70,7 +72,7 @@ def fits_on_t2(label: str) -> str:
     return label.encode()[: MAX_LABEL - 3].decode(errors="ignore").rsplit(" ", 1)[0].rstrip(" ,.;:") + "..."
 
 
-def _join(parts: list[str]) -> str:
+def spoken_list(parts: list[str]) -> str:
     return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1] if parts else ""
 
 
@@ -124,7 +126,8 @@ class Schedule:
                 kind = str(item["kind"])
                 if kind in KINDS:
                     found.append(Item(int(item["id"]), kind, str(item.get("label", "")), float(item["at"]),
-                                      int(item.get("days", 0)), bool(item.get("ringing"))))
+                                      int(item.get("days", 0)), bool(item.get("ringing")),
+                                      float(item.get("left_s", 0)) if item.get("paused") else 0))
             except (KeyError, TypeError, ValueError):
                 continue
         self.items = sorted(found, key=lambda i: i.at)
@@ -174,29 +177,71 @@ class Schedule:
         what = kind if kind in KINDS else "timer, alarm or reminder"
         if not found:
             return SkillResult(True, f"There's no {what}{f' called {label}' if label else ''} to cancel.")
-        return SkillResult(True, f"Cancelled {_join([self._spoken(i) for i in found])}.",
+        return SkillResult(True, f"Cancelled {spoken_list([self._spoken(i) for i in found])}.",
                            device_cmds=[{"type": "timer_cancel", "id": i.id} for i in found])
+
+    def change_timer(self, label: str = "", *, action: str = "", add_s: float = 0, set_s: float = 0) -> SkillResult:
+        """Pause it, go on with it, or give it more, less or another amount of time"""
+        running = [i for i in self._matching("timer", label) if not i.ringing]
+        if action in ("pause", "resume"):       # "resume the timer" can only mean one that's paused
+            running = [i for i in running if bool(i.left_s) == (action == "resume")] or running
+        if not running:
+            return SkillResult(True, f"There's no {label + ' ' if label else ''}timer running.")
+        if len(running) > 1:
+            return SkillResult(True, f"NOT CHANGED: there are {len(running)} of them: "
+                                     f"{spoken_list([self._spoken(i) for i in running])}. Ask which one.")
+        item = running[0]
+        left = item.left_s or item.at - time.time()
+        named = f"{item.label} timer" if item.label.lower() != "timer" else "timer"
+        cmd: dict = {"type": "timer_change", "id": item.id}
+        if set_s or add_s:
+            left = set_s or left + add_s
+            if left < 1:
+                return SkillResult(True, f"NOT CHANGED: the {named} doesn't have that much time left. Ask if they want it cancelled.")
+            cmd["seconds"] = round(left)
+        if action == "pause":
+            if item.left_s and "seconds" not in cmd:
+                return SkillResult(True, f"The {named} is already paused, with {spoken_duration(left)} left.")
+            cmd["paused"] = True
+            return SkillResult(True, f"Paused the {named} with {spoken_duration(left)} left.", device_cmds=[cmd])
+        if action == "resume":
+            cmd["paused"] = False
+        elif "seconds" not in cmd:
+            return SkillResult(True, "How much time should I add or take off?")
+        return SkillResult(True, f"The {named} has {spoken_duration(left)} left"
+                                 f"{', and is still paused' if item.left_s and action != 'resume' else ''}.", device_cmds=[cmd])
 
     def _spoken(self, item: Item) -> str:
         named = item.label.lower() != item.kind
+        if item.left_s:
+            return f"the {item.label + ' ' if named else ''}timer, paused with {spoken_duration(item.left_s)} left"
         if item.kind == "timer":
             left = item.at - time.time()
             return (f"the {item.label + ' ' if named else ''}timer"
                     + (f" with {spoken_duration(left)} left" if left >= 1 else " that's going off"))
         if item.kind == "alarm":
             return f"the {item.label + ' ' if named else ''}alarm {spoken_when(item.at, item.days)}"
+        if item.label.startswith(ROUTINE):
+            return f"the {item.label.removeprefix(ROUTINE)} routine {spoken_when(item.at, item.days)}"
         return f"the reminder to {item.label} {spoken_when(item.at, item.days)}"
 
     def describe(self, kind: str = "") -> str:
         items = self._matching(kind, "")
         if not items:
             return f"There are no {kind + 's' if kind in KINDS else 'timers, alarms or reminders'} set."
-        return f"There {'is' if len(items) == 1 else 'are'} {_join([self._spoken(i) for i in items])}."
+        return f"There {'is' if len(items) == 1 else 'are'} {spoken_list([self._spoken(i) for i in items])}."
+
+
+ROUTINE_LATE_S = 20 * 60        # a routine this late isn't worth running anymore
 
 
 def say_due(kind: str, label: str, late_s: float) -> str:
     """What to say for a reminder that's due, or for something T2 was off for"""
     was = spoken_when(time.time() - late_s)
+    if label.startswith(ROUTINE):
+        name = label.removeprefix(ROUTINE)
+        return (f"It's time for your {name} routine, but I can't find it anymore." if late_s < ROUTINE_LATE_S
+                else f"I was off or offline for your {name} routine {was}.")
     if kind == "reminder":
         return (f"Reminder: {label}." if late_s < 120
                 else f"I was off or offline for this one. Your reminder for {was}: {label}.")

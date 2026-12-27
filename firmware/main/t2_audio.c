@@ -5,6 +5,7 @@
  */
 
 #include "t2_audio.h"
+#include "t2_ambient.h"
 #include "t2_board.h"
 #include "t2_codec.h"
 #include "t2_dsp.h"
@@ -696,6 +697,16 @@ static void audio_play_task(void *arg)
             }
         }
 
+        /* 5. Sleep sounds, under everything. Like the computer's sound they aren't T2 talking. Turned down while
+         * someone talks with T2, so it hears them, and while something rings. */
+        t2_status_t scene;
+        t2_status_get(&scene);
+        const bool ambient = t2_ambient_mix(frame, PLAY_FRAME_SAMPLES,
+                                            own_audio || s_streaming || scene.live_active ||
+                                            scene.state == T2_STATE_LISTENING || scene.state == T2_STATE_SPEAKING ||
+                                            scene.state == T2_STATE_ALARM);
+        if (ambient) has_audio = true;
+
         if (has_audio) {
             s_playing = own_audio;
             last_active_us = now_us;
@@ -715,7 +726,7 @@ static void audio_play_task(void *arg)
             }
 
             const bool host_heard = host_primed && host_quiet_frames < 60;
-            const bool only_voice = voice_is_playing() && !ec_ptr && !s_tone_active && !host_heard;
+            const bool only_voice = voice_is_playing() && !ec_ptr && !s_tone_active && !host_heard && !ambient;
             t2_dsp_set_ceiling(&s_dsp, only_voice ? T2_DSP_CEILING_VOICE : T2_DSP_CEILING_OTHER);
             float spk_rms = t2_dsp_process_pcm16(&s_dsp, frame, PLAY_FRAME_SAMPLES);
             t2_status_t st;

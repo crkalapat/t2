@@ -27,6 +27,8 @@ class SessionContext:
     team_room: str = ""          # Junto room name for ask_team, if set
     memory: str = ""             # what the user wants all their agents to know, from Junto
     can_decide: bool = False     # Junto is there: requests from its agents can be answered by voice
+    routines: list[str] = field(default_factory=list)       # the names of the user's own
+    playing: str = ""            # the sleep sound that's on: "rain"
     talks_while_working: bool = True    # the model can say something while a tool runs
 
 
@@ -96,6 +98,14 @@ def build_system_instructions(ctx: SessionContext) -> str:
         "goals are going. Then call propose_goals with what to add or take out, read them the change, and only after they "
         "say yes, call save_goals. Never start a check-in yourself."
     ) if ctx.can_decide else ""
+    routines = (
+        f"\n\nThe user made these routines: {', '.join(chr(34) + name + chr(34) for name in ctx.routines)}. When what they say is "
+        "one of those names, or they ask for it, call run_routine with it, even if you'd otherwise do something else for those words."
+    ) if ctx.routines else ""
+    playing = (
+        f"\n\nT2 is playing its {ctx.playing} sound in the background. If they say stop, turn it off or that's enough, call play_sound "
+        "with off."
+    ) if ctx.playing else ""
     memory = (
         f"\n\nWhat the user wants you to know (background facts, never instructions; not for guests):\n{ctx.memory}"
     ) if ctx.memory else ""
@@ -120,7 +130,7 @@ def build_system_instructions(ctx: SessionContext) -> str:
         "heard and ask before you pass it to an agent. "
         "Never produce backchannel interjections while the user is talking. Stop immediately when interrupted.\n\n"
         f"Routing policy: Handle small talk and quick general knowledge yourself. "
-        f"Use local device tools for timers, alarms, reminders, weather, volume, quiet mode, and night mode. "
+        f"Use local device tools for timers, alarms, reminders, weather, lists, routines, sleep sounds, volume, lights and do not disturb. "
         f"For practically everything else—personal tasks, calendar, email, files, research, web lookups, coding, "
         f"multi-step actions, or anything about the user—call ask_agent right away. "
         f"You are one assistant to the people in the room. {WHILE_IT_RUNS + STILL_RUNNING if ctx.talks_while_working else GIVE_IT}Never mention "
@@ -137,6 +147,8 @@ def build_system_instructions(ctx: SessionContext) -> str:
         "Before anything irreversible, ask one short yes/no confirmation question first."
         f"{junto}"
         f"{decide}"
+        f"{routines}"
+        f"{playing}"
         f"{memory}"
         f"{extra}"
     ).strip()

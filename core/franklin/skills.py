@@ -36,6 +36,9 @@ WMO_CODES = {
     95: "thunderstorms", 96: "thunderstorms with hail", 99: "severe thunderstorms",
 }
 FORECAST_DAYS = 14
+# What T2 can play by itself (firmware/main/t2_noise.c), and what to say when it does
+SOUNDS = {"rain": "Here's some rain", "ocean": "Here's the ocean", "fire": "Here's a fire", "fan": "Here's a fan",
+          "white": "Here's some white noise", "pink": "Here's some pink noise", "brown": "Here's some brown noise", "off": ""}
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 _WEATHER = re.compile(r"\b(weather|temperature|forecast|how (?:hot|cold|warm) (?:is|will)|is it going to (?:rain|snow)|will it (?:rain|snow)|"
@@ -320,8 +323,9 @@ class LocalSkills:
 
     # ── Structured tool entry points (used by Gemini Live / OpenAI tools / classic match) ──
 
-    async def get_weather(self, location: str = "", date: str = "") -> SkillResult:
-        """Right now and today, or the forecast for `date` (YYYY-MM-DD)."""
+    async def get_weather(self, location: str = "", date: str = "", more: bool = False) -> SkillResult:
+        """Right now and today, or the forecast for `date` (YYYY-MM-DD). `more` adds what a voice model can use to answer
+        "when does the sun set?" or "is it windy?"."""
         loc = (location or self.location).strip()
         if not loc:
             return SkillResult(True, "I don't have a location set yet. Tell me which city.")
@@ -357,8 +361,9 @@ class LocalSkills:
                     params={
                         "latitude": lat,
                         "longitude": lon,
-                        "current": "temperature_2m,weather_code,wind_speed_10m",
-                        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                        "current": "temperature_2m,weather_code,wind_speed_10m,apparent_temperature,relative_humidity_2m",
+                        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,uv_index_max,wind_speed_10m_max",
+                        **({"hourly": "precipitation_probability"} if more else {}),
                         "temperature_unit": temp_unit,
                         "wind_speed_unit": wind_unit,
                         "timezone": "auto",
@@ -391,10 +396,46 @@ class LocalSkills:
                     snow = "snow" in cond
                     a = "an" if 80 <= rain < 90 else "a"
                     reply += f" About {a} {rain} percent chance of {'snow' if snow else 'rain'}."
+                if more:
+                    reply += self._weather_details(data, ahead)
                 return SkillResult(True, reply)
         except Exception as e:
             log.warning("weather lookup failed: %s", e)
             return SkillResult(True, "I couldn't reach the weather service right now.")
+
+    def _weather_details(self, data: dict, ahead: int) -> str:
+        cur, daily, hourly = (data.get(k) or {} for k in ("current", "daily", "hourly"))
+        speed = "mph" if self.units == "imperial" else "km/h"
+
+        def clock(iso: str) -> str:
+            return dt.datetime.fromisoformat(iso).strftime("%-I:%M %p")
+
+        def that_day(what: str):
+            values = daily.get(what) or []
+            return values[ahead] if ahead < len(values) else None
+
+        facts = []
+        if not ahead:
+            if cur.get("apparent_temperature") is not None:
+                facts.append(f"feels like {round(cur['apparent_temperature'])}")
+            if cur.get("wind_speed_10m") is not None:
+                facts.append(f"wind {round(cur['wind_speed_10m'])} {speed} now")
+            if cur.get("relative_humidity_2m") is not None:
+                facts.append(f"humidity {round(cur['relative_humidity_2m'])} percent")
+        for what, words in (("wind_speed_10m_max", f"wind up to {{}} {speed}"), ("uv_index_max", "UV index up to {}")):
+            if that_day(what) is not None:
+                facts.append(words.format(round(that_day(what))))
+        for what in ("sunrise", "sunset"):
+            if that_day(what):
+                facts.append(f"{what} {clock(that_day(what))}")
+        times, chances = hourly.get("time") or [], hourly.get("precipitation_probability") or []
+        day = str(that_day("time") or "")
+        now = "" if ahead else str(cur.get("time") or "")[:13]
+        wet = [t for t, chance in zip(times, chances) if day and t.startswith(day) and t[:13] >= now and (chance or 0) >= 40]
+        if wet:
+            facts.append(f"rain or snow most likely between {clock(wet[0])} and "
+                         f"{(dt.datetime.fromisoformat(wet[-1]) + dt.timedelta(hours=1)).strftime('%-I:%M %p')}")
+        return f" (Only if they asked about it: {', '.join(facts)}.)" if facts else ""
 
     def set_timer(self, seconds: int, label: str = "Timer") -> SkillResult:
         if seconds <= 0:
@@ -439,9 +480,31 @@ class LocalSkills:
     def set_quiet(self, quiet: bool) -> SkillResult:
         return SkillResult(
             True,
-            "Quiet mode on." if quiet else "Quiet mode off.",
+            "Do not disturb is on." if quiet else "Do not disturb is off.",
             device_cmds=[{"type": "set_quiet", "quiet": quiet}],
         )
+
+    def play_sound(self, sound: str, minutes: float = 0) -> SkillResult:
+        if sound not in SOUNDS:
+            return SkillResult(True, "NOT PLAYING: T2 only has rain, ocean, fire, fan, white, pink and brown noise.")
+        cmd = {"type": "ambient", "sound": sound}
+        if sound == "off":
+            return SkillResult(True, "The sound is off.", device_cmds=[cmd])
+        seconds = max(0, min(24 * 3600, round(minutes * 60)))
+        if seconds:
+            cmd["seconds"] = seconds
+        return SkillResult(True, f"{SOUNDS[sound]}{f' for {spoken_duration(seconds)}' if seconds else ''}.", device_cmds=[cmd])
+
+    def _match_sound(self, t: str) -> SkillResult | None:
+        """"play rain sounds for an hour", "stop the white noise", for when no voice model sorts it out"""
+        m = re.search(r"\b(play|start|put on|turn on|stop|turn off|white noise for)\b.*?\b(rain|ocean|waves?|fire(?:place)?|fan|white|pink|brown)"
+                      r"(?: (?:sounds?|noise))\b|\b(stop|turn off) the (rain|ocean|waves|fire|noise|sounds?)\b", t)
+        if not m:
+            return None
+        if (m[1] or m[3]) in ("stop", "turn off"):
+            return self.play_sound("off")
+        sound = {"wave": "ocean", "waves": "ocean", "fireplace": "fire"}.get(m[2], m[2])
+        return self.play_sound(sound, (parse_duration_seconds(t) or 0) / 60)
 
     def set_night(self, night: bool) -> SkillResult:
         return SkillResult(
@@ -578,7 +641,13 @@ class LocalSkills:
             percent = re.search(rf"\b{v}\s*(?:%|percent\b)", text.lower())
             return self.set_volume(v if percent or v > 10 else v * 10)      # "volume 5" is halfway
 
+        # Sleep sounds
+        if schedule is not None and (found := self._match_sound(t)):
+            return found
+
         # Quiet mode & Night mode
+        if m := re.fullmatch(r"(?:please )?(?:turn |switch )?(on|off)? ?do not disturb(?: mode)?(?: (on|off))?", core):
+            return self.set_quiet("off" not in m.groups())
         if re.search(r"\bquiet mode on\b|\bturn on quiet mode\b", t):
             return self.set_quiet(True)
         if re.search(r"\bquiet mode off\b|\bturn off quiet mode\b", t):

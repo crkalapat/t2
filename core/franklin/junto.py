@@ -25,6 +25,7 @@ from websockets.asyncio.client import connect
 from .approvals import Request, speakable
 from .clock import local_now
 from .config import JuntoCfg
+from .notebook import NOTEBOOK
 
 
 class JuntoError(RuntimeError):
@@ -96,6 +97,7 @@ class JuntoClient:
     # when nobody is waiting for that answer any more
     on_answer_later: Callable[[str, bool], None] | None = None
     _late: set = set()
+    _notebook_lock = asyncio.Lock()
     # Requests for agents while Junto is away, oldest first, and where they're kept through a restart (set by main)
     _held: list[dict] = []
     held_file: Path | None = None
@@ -157,6 +159,7 @@ class JuntoClient:
                 await self._refresh_settings_once()
                 await self.refresh_memory()
                 await self.report()
+                await self.sync_notebook()
             except Exception as e:  # noqa: BLE001 - Junto may be closed; keep the last answer
                 log.debug("Junto T2 settings check failed: %s", e)
             await asyncio.sleep(30.0)
@@ -634,6 +637,34 @@ class JuntoClient:
         async with self._client() as http:
             r = await http.post("/t2/core", json=payload)
             r.raise_for_status()
+
+    async def sync_notebook(self) -> None:
+        """Lists and routines: both sides end up with the later version of each entry (see notebook.py)."""
+        if not self.enabled:
+            return
+        async with JuntoClient._notebook_lock:
+            NOTEBOOK.changed = False
+            try:
+                async with self._client() as http:
+                    r = await http.post("/t2/notebook", json={"entries": NOTEBOOK.entries()})
+                    if r.status_code == 404:        # a Junto from before it had this
+                        return
+                    r.raise_for_status()
+                    if news := NOTEBOOK.merge(r.json().get("entries")):
+                        log.info("Lists and routines: %d change(s) from Junto", news)
+            except BaseException:
+                NOTEBOOK.changed = True
+                raise
+
+    async def notebook_now(self, most_s: float = 1.5) -> None:
+        """What the app or another Core changed a moment ago, if Junto answers quickly."""
+        if not self.enabled or not JuntoClient.following:   # (nobody waits for a Junto that's asleep)
+            return
+        try:
+            async with asyncio.timeout(most_s):
+                await self.sync_notebook()
+        except (TimeoutError, httpx.HTTPError, ValueError) as e:
+            log.debug("Lists not brought up to date: %s", e or type(e).__name__)
 
     async def ask_together(self, agent: dict, partner: dict, request: str) -> str:
         """Give one agent a task to work out with another, in the smallest group chat that has both. From its own chat

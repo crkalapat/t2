@@ -4,6 +4,7 @@
  */
 
 #include "t2_link.h"
+#include "t2_ambient.h"
 #include "t2_board.h"
 #include "t2_leds.h"
 #include "t2_state.h"
@@ -116,7 +117,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
             {
                 /* Straight to this Core. While USB Link is up everything else goes to the computer's: this went there
                  * too, so that one started over in the middle of a conversation, and this one thought it had T2. */
-                char hello[400];
+                char hello[448];
                 hello_json(hello, sizeof(hello), t2_usb_link_is_active());
                 tx_enqueue(TX_TYPE_TEXT, hello, strlen(hello));
             }
@@ -330,19 +331,20 @@ static void hello_json(char *buf, size_t len, bool elsewhere)
     snprintf(buf, len,
              "{\"type\":\"hello\",\"device\":\"t2\",\"firmware\":\"0.1.0\","
              "\"name\":\"%s\",\"sample_rate\":%d,\"mode\":\"%s\",\"transport\":\"%s\","
-             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true,\"lights\":\"%s\"%s}",
+             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true,\"lights\":\"%s\",\"ambient\":\"%s\"%s}",
              cfg.device_name, T2_AUDIO_SAMPLE_RATE,
              cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
              t2_usb_link_is_active() && !elsewhere ? "usb" : "wifi",
              st.muted ? "true" : "false", st.volume_pct,
              st.quiet_mode ? "true" : "false", st.night_mode ? "true" : "false",
              lights == T2_LIGHT_OFF ? "off" : lights == T2_LIGHT_NIGHT ? "night" : "on",
+             t2_noise_name(t2_ambient_playing(NULL)),
              elsewhere ? ",\"elsewhere\":true" : "");
 }
 
 esp_err_t t2_link_send_hello(void)
 {
-    char buf[400];
+    char buf[448];
     hello_json(buf, sizeof(buf), false);
     return t2_link_send_json(buf);
 }

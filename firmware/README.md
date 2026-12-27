@@ -58,6 +58,7 @@ Connect via USB-C (`idf.py monitor`) and type `help` or run:
 | `mic 5` | Live dBFS meters for Right Mic, Left Mic, EchoRef (aim −3..−5 dBFS), Post-AEC |
 | `gain echo 3.0` | Tune ES7210 echo-ref or mic PGA gain (`gain mic 24.0`) |
 | `vol 50` | Test volume scaling & left-edge vertical LED bar |
+| `noise rain 60` | Sleep sounds: `off`, `white`, `pink`, `brown`, `fan`, `rain`, `ocean`, `fire`, and for how many seconds |
 | `leds wake` | Preview LED states (`idle`, `wake`, `listen`, `think`, `work`, `speak`, `error`, `alarm`, `setup`) |
 | `wifi <ssid> <pass>` | Add/update a Wi-Fi network (up to 8 remembered) and connect (or `wifi setup` / hold Vol+ & Vol− 3 s for `T2-Setup` web portal) |
 | `wifi list` | List remembered Wi-Fi networks, most recent first |

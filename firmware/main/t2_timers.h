@@ -35,6 +35,8 @@ esp_err_t t2_timers_init(t2_timer_say_cb_t say, t2_timer_change_cb_t changed, vo
 bool t2_timers_add(t2_timer_kind_t kind, const char *label, int seconds, int64_t at, uint8_t days);
 /* By id, or (id 0) every one of `kind` (-1 = any) with that label (NULL or "" = any). Returns how many. */
 int t2_timers_cancel(uint32_t id, int kind, const char *label);
+/* A running timer: `seconds` left from now (0 = as it is), and `pause` 1 to stop its countdown, 0 to go on, -1 as it is */
+bool t2_timers_change(uint32_t id, int seconds, int pause);
 /* Core said it out loud */
 void t2_timers_said(uint32_t id);
 

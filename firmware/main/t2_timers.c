@@ -4,6 +4,7 @@
  */
 
 #include "t2_timers.h"
+#include "t2_ambient.h"
 #include "t2_audio.h"
 #include "t2_leds.h"
 #include "t2_state.h"
@@ -48,9 +49,9 @@ typedef struct {
     uint32_t id;
     uint8_t kind;
     uint8_t days;
-    uint16_t reserved;
+    uint16_t paused;        /* a timer that isn't counting down */
     int32_t total_s;
-    int64_t at;             /* Unix time, 0 while the clock isn't set */
+    int64_t at;             /* Unix time, 0 while the clock isn't set; the seconds left while paused */
     char label[LABEL_MAX];
 } saved_t;
 
@@ -189,6 +190,7 @@ static void finish_locked(slot_t *slot)
 /* Time left, in microseconds. Alarms and reminders follow the clock; a running timer doesn't. */
 static int64_t left_us(slot_t *slot, int64_t now, int64_t wall)
 {
+    if (slot->s.paused) return INT64_MAX;
     if (slot->due_us && (slot->s.kind == T2_KIND_TIMER || !slot->s.at || !wall)) return slot->due_us - now;
     if (slot->s.at && wall) return slot->s.at * 1000000LL - wall;
     return INT64_MAX;       /* restored, and the clock isn't set yet */
@@ -273,6 +275,7 @@ static void timers_task(void *arg)
             /* Core may say "idle" meanwhile, for a wake that turned out to be the alarm's own beeps */
             t2_status_t st;
             t2_status_get(&st);
+            if (started && alarm_ring) t2_ambient_stop(1.0f);       /* time to get up */
             if (started && st.volume_pct < RING_MIN_VOL) t2_audio_set_volume(RING_MIN_VOL);  /* until it stops, or Vol- */
             if (started || st.state == T2_STATE_IDLE) {
                 t2_status_set_state(T2_STATE_ALARM);
@@ -399,6 +402,40 @@ int t2_timers_cancel(uint32_t id, int kind, const char *label)
     return removed;
 }
 
+bool t2_timers_change(uint32_t id, int seconds, int pause)
+{
+    const int64_t now = esp_timer_get_time(), wall = wall_us();
+    bool changed = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < T2_TIMERS_MAX; i++) {
+        slot_t *slot = &s_slots[i];
+        if (!slot->active || slot->s.id != id || slot->s.kind != T2_KIND_TIMER || slot->ringing || slot->saying) continue;
+        int64_t left_s = seconds;
+        if (left_s <= 0) {
+            const int64_t left = left_us(slot, now, wall);
+            left_s = slot->s.paused ? slot->s.at : left == INT64_MAX ? 0 : (left + 500000LL) / 1000000LL;
+        }
+        if (left_s < 1) break;              /* going off this very moment */
+        if (left_s > slot->s.total_s) slot->s.total_s = (int32_t)left_s;
+        if (pause >= 0) slot->s.paused = pause ? 1 : 0;
+        if (slot->s.paused) {
+            slot->s.at = left_s;
+            slot->due_us = 0;
+        } else {
+            slot->s.at = wall ? wall / 1000000LL + left_s : 0;
+            slot->due_us = now + left_s * 1000000LL;
+        }
+        ESP_LOGI(TAG, "'%s' has %d s left%s", slot->s.label, (int)left_s, slot->s.paused ? ", paused" : "");
+        save_locked();
+        changed = true;
+        break;
+    }
+    xSemaphoreGive(s_lock);
+    t2_leds_notify_change();
+    if (s_changed) s_changed(s_ctx);
+    return changed;
+}
+
 void t2_timers_said(uint32_t id)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -475,7 +512,11 @@ char *t2_timers_json(void)
         cJSON_AddNumberToObject(item, "id", slot->s.id);
         cJSON_AddStringToObject(item, "kind", KINDS[slot->s.kind]);
         cJSON_AddStringToObject(item, "label", slot->s.label);
-        cJSON_AddNumberToObject(item, "at", (double)slot->s.at);
+        if (slot->s.paused) {
+            cJSON_AddTrueToObject(item, "paused");
+            cJSON_AddNumberToObject(item, "left_s", (double)slot->s.at);
+        }
+        cJSON_AddNumberToObject(item, "at", slot->s.paused ? 0 : (double)slot->s.at);
         cJSON_AddNumberToObject(item, "days", slot->s.days);
         if (slot->ringing) cJSON_AddTrueToObject(item, "ringing");
         cJSON_AddItemToArray(items, item);
