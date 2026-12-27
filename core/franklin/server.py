@@ -57,6 +57,8 @@ MIN_SPIN_S = 2.0             # show the working animation at least this long bef
 STRIP_CHIME_AFTER_S = 10.0   # only chime when an agent's light-strip task took longer than this
 QUICK_DONE_S = 6.0           # a quick task nobody asked to hear about glows green only this long
 TASK_FAILED_PULSE_S = 2.0    # how long T2 shows a failed task before returning to idle glow
+ANSWER_GAP_S = 0.7           # between what T2 was saying and an agent's answer
+ANSWER_WAIT_S = 60.0         # an answer waits its turn for at most this long
 ANSWER_START_S = 3.0         # the voice model must start reading an agent's answer within this
 READ_AHEAD_S = 8.0           # read-aloud audio T2 gets before it's due: it holds 45 s and drops the rest
 READ_HEARD_S = 1.5           # talked over sooner than this, what was being read counts as not heard
@@ -1650,11 +1652,28 @@ class T2DeviceSession:
             await asyncio.sleep(0.1)
         return False
 
+    async def _answers_turn(self, provider: DuplexProvider, asked_at: float) -> None:
+        """Wait until T2 has said what it's saying, and the user isn't talking or waiting for a reply. Dot's answer once
+        hung up on a status report halfway (2026-12-27)."""
+        began = free_since = time.monotonic()
+        while self._provider is provider and (now := time.monotonic()) - began < ANSWER_WAIT_S:
+            owed = max(self._told_at, self._heard_words_at)     # what the model may still have to react to
+            if (now < self._play_end or self._reply_open or now - self._voice_at < ANSWER_GAP_S
+                    or (owed > max(self._model_audio_at, asked_at) and now - owed < ANSWER_START_S)):
+                free_since = now
+            elif now - free_since >= ANSWER_GAP_S or free_since == began:
+                return
+            await asyncio.sleep(0.05)
+
     async def _deliver_answer(self, provider: DuplexProvider, call_id: str, tool_name: str,
-                              result: str, aloud: str = "", tint: str = "done") -> bool:
+                              result: str, aloud: str = "", tint: str = "done", asked_at: float = 0.0) -> bool:
         """Give the voice model an agent's answer to read. If it dropped the request or stays
         silent, Core reads the answer itself (`aloud`, if that's worded differently), so it is always heard
         once. True if the model read it."""
+        await self._answers_turn(provider, asked_at)
+        if self._provider is not provider:       # the conversation ended meanwhile
+            self._answer_afterwards(aloud or result, tint=tint)
+            return False
         sent_at = self._told_at = self._last_activity = time.monotonic()
         await provider.send_tool_result(call_id, tool_name, result)
         if await self._answer_spoken(provider, call_id, sent_at):
@@ -1671,6 +1690,7 @@ class T2DeviceSession:
         target = self.cfg.agent.name
         show_ring = True
         told_at = self._told_at
+        asked_at = time.monotonic() + 0.5           # (the words that asked for this can come just after the call)
         try:
             junto_tool = f"ask_{self.cfg.junto.agent_handle.lower()}"
             to_junto = bool(tool_name) and tool_name == junto_tool and self.junto.enabled
@@ -1729,7 +1749,7 @@ class T2DeviceSession:
                     await self._agent_started(coder)
                 await self.send_json({"type": "task", "state": "none", "progress": 0.0})
                 if self._provider is provider and dot_req:
-                    await self._deliver_answer(provider, call_id, tool_name, result)
+                    await self._deliver_answer(provider, call_id, tool_name, result, asked_at=asked_at)
                 elif self._provider is provider:
                     await provider.send_tool_result(call_id, tool_name, result)
                 elif dot_req:                    # The conversation ended while Dot worked
@@ -1960,7 +1980,7 @@ class T2DeviceSession:
                         await self.send_json({"type": "task", "state": "none", "progress": 0.0})
                     else:
                         await self.send_json({"type": "task", "state": "done", "progress": 1.0})
-                spoken = await self._deliver_answer(provider, call_id, tool_name or "ask_agent", result)
+                spoken = await self._deliver_answer(provider, call_id, tool_name or "ask_agent", result, asked_at=asked_at)
                 if not strip_handled and not inline_junto_reply:
                     if spoken:
                         await asyncio.sleep(4.0)
@@ -1979,7 +1999,7 @@ class T2DeviceSession:
                 # After a long wait the conversation counted as over, and closed before this could be said
                 await self._deliver_answer(provider, call_id, tool_name or "ask_agent",
                                            f"FAILED. Tell the user in one sentence, in your own words: {plain_failure(e)}",
-                                           aloud=f"Sorry, {plain_failure(e)}", tint="failed")
+                                           aloud=f"Sorry, {plain_failure(e)}", tint="failed", asked_at=asked_at)
             else:                               # they hung up meanwhile, and would wait for an answer forever
                 self._answer_afterwards(f"Sorry, {plain_failure(e)}", tint="failed")
         finally:

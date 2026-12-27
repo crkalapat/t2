@@ -142,3 +142,55 @@ def test_the_voice_model_is_told_every_agent_is_an_it_and_not_to_ask_again():
     assert "never ask what to ask that agent" in told
     ctx.talks_while_working = False         # it can't hear anything while a tool runs
     assert "never ask what to ask that agent" not in build_system_instructions(ctx)
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_an_answer_waits_until_t2_has_finished_talking(cancelled):
+    """The user asked for a status report while Dot worked. Dot's answer hung up on it halfway (2026-12-27)."""
+    async def go():
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(server, "ANSWER_START_S", 0.3)
+            patch.setattr(server, "ANSWER_GAP_S", 0.1, raising=False)
+            cfg = CoreConfig()
+            cfg.junto.enabled = False
+            s = server.T2DeviceSession(FakeWs(), cfg)
+            read = []
+
+            async def classic(text, tint="none"):
+                read.append((text, time.monotonic()))
+            s._speak_classic = classic
+            p = FakeProvider()
+            p.marks_reply_end = True
+            s._provider = p
+            if cancelled:
+                await s._handle_duplex_event(p, DuplexEvent(kind="tool_cancelled", call_id="c1"), [False])
+            second = DuplexEvent(kind="audio", audio_pcm16=b"\x01\x02" * 16000)
+            await s._handle_duplex_event(p, second, [False])            # the report: 1 s now, 1 s that's still to come
+            job = asyncio.create_task(s._deliver_answer(p, "c1", "ask_dot", "January 21."))
+            await asyncio.sleep(0.3)
+            assert not p.results and not p.closed and not read
+            await s._handle_duplex_event(p, second, [False])
+            await s._handle_duplex_event(p, DuplexEvent(kind="reply_end"), [False])
+            ends = s._play_end
+            await job
+            assert [text for text, _ in read] == ["January 21."] and read[0][1] > ends
+
+    asyncio.run(asyncio.wait_for(go(), 10))
+
+
+def test_an_answer_isnt_lost_when_the_conversation_ends_while_it_waits():
+    async def go():
+        cfg = CoreConfig()
+        cfg.junto.enabled = False
+        s = server.T2DeviceSession(FakeWs(), cfg)
+        later, p = [], FakeProvider()
+        s._answer_afterwards = lambda text, **kw: later.append(text)
+        s._provider = p
+        s._play_end = time.monotonic() + 5
+        job = asyncio.create_task(s._deliver_answer(p, "c1", "ask_dot", "January 21."))
+        await asyncio.sleep(0.1)
+        await s._close_duplex("user_stop", enter_standby=False)
+        await job
+        assert later == ["January 21."] and not p.results
+
+    asyncio.run(asyncio.wait_for(go(), 10))
