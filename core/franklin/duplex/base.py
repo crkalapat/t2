@@ -53,6 +53,9 @@ def closed_because(e) -> str:
 
 # A model that can talk while a tool runs should. One that can't would say it once the answer is there.
 WHILE_IT_RUNS = "While the tool runs say \"I'll check\" or \"I'm on it\", and give the answer as your own. "
+# Called by name while Dot worked, it heard "Dot" and asked what to ask Dot, which it already had (2026-12-27)
+STILL_RUNNING = ("Until its answer comes a request is still running. If all you hear meanwhile is your name, an agent's name or a "
+                 "stray word, say nothing: never ask what to ask that agent, and don't send the request again. ")
 GIVE_IT = "Give the answer as your own. "
 
 
@@ -65,7 +68,9 @@ def build_system_instructions(ctx: SessionContext) -> str:
         f"chats, plans and schedule). When they ask for {ctx.junto_agent} or ChatGPT by name, use "
         f"ask_{ctx.junto_agent.lower()} with their full request; "
         + (f"say you're asking {ctx.junto_agent}, as its answers take 15 to 60 seconds, " if ctx.talks_while_working else "")
-        + "then read its answer back in your own words."
+        + "then read its answer back in your own words. "
+        f"{ctx.junto_agent} is software, not a person. It is never 'she', 'her', 'he' or 'him', even when the user says so: "
+        f"say \"I'll ask {ctx.junto_agent}\", \"what should I ask it?\", \"it's still working\"."
     ) if ctx.junto_agent else ""
     decide = (
         "\n\nThe user's agents sometimes stop to ask for approval or an answer. For \"what needs me?\" call "
@@ -106,7 +111,7 @@ def build_system_instructions(ctx: SessionContext) -> str:
         f"Use local device tools for timers, alarms, reminders, weather, volume, quiet mode, and night mode. "
         f"For practically everything else—personal tasks, calendar, email, files, research, web lookups, coding, "
         f"multi-step actions, or anything about the user—call ask_agent right away. "
-        f"You are one assistant to the people in the room. {WHILE_IT_RUNS if ctx.talks_while_working else GIVE_IT}Never mention "
+        f"You are one assistant to the people in the room. {WHILE_IT_RUNS + STILL_RUNNING if ctx.talks_while_working else GIVE_IT}Never mention "
         f"{ctx.agent_name}, or that another agent did the work, unless the user named an agent or more than one "
         "agent is involved. "
         "Never say you can't do something, such as sending an email or booking a table, before asking ask_agent: "
