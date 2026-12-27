@@ -57,9 +57,8 @@ def test_franklin_prompts_give_agents_no_gender():
     instructions = build_system_instructions(ctx)
     assert "it knows their ChatGPT" in instructions
     assert "its answer back" in instructions
-    rule = "call them by name or 'it', never 'he' or 'she'"
-    assert rule in instructions
-    assert rule in VOICE_AGENT_SYSTEM
+    assert "by name or as 'it', never as 'he'" in instructions
+    assert "call them by name or 'it', never 'he' or 'she'" in VOICE_AGENT_SYSTEM
 
 
 def test_franklin_prompt_answers_time_from_the_clock_line():

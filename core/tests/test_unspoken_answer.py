@@ -131,12 +131,14 @@ def test_lights_follow_a_name_said_while_an_agent_works():
     assert asyncio.run(go())
 
 
-def test_the_voice_model_is_told_dot_is_an_it_and_not_to_ask_again():
+def test_the_voice_model_is_told_every_agent_is_an_it_and_not_to_ask_again():
     """2026-12-27: "Since you mentioned Dot, I'll grab her attention. What would you like me to ask her?", with Dot at work."""
     from franklin.duplex.base import SessionContext, build_system_instructions
-    ctx = SessionContext(assistant_name="Franklin", agent_name="Dot", now_str="now", junto_agent="Dot")
+    ctx = SessionContext(assistant_name="Franklin", agent_name="Hermes", now_str="now", junto_agent="Dot",
+                         other_agents=["Claude Code", "Duet"])
     told = build_system_instructions(ctx)
-    assert "Dot is software, not a person. It is never 'she'" in told
+    assert "every AI agent (Dot, Hermes, fx, Claude Code, Duet, and any other) by name or as 'it'" in told
+    assert "never as 'he', 'him', 'his', 'she' or 'her'" in told
     assert "never ask what to ask that agent" in told
     ctx.talks_while_working = False         # it can't hear anything while a tool runs
     assert "never ask what to ask that agent" not in build_system_instructions(ctx)

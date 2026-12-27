@@ -59,6 +59,17 @@ STILL_RUNNING = ("Until its answer comes a request is still running. If all you 
 GIVE_IT = "Give the answer as your own. "
 
 
+def no_gender(names: list[str]) -> str:
+    """The rule for every agent there is. As one line near the end, the voice model once called Dot "her" anyway."""
+    named = ", ".join(dict.fromkeys(name for name in names if name))
+    # (Worded without "gender" or "not a person": it repeated that to the user)
+    return (
+        f"Refer to every AI agent ({named + ', and any other' if named else 'whatever its name'}) by name or as 'it', never as "
+        "'he', 'him', 'his', 'she' or 'her', whatever the name sounds like and whatever the user says: \"I'll ask it\", "
+        "\"what should I tell it?\", \"it's still working\". Just talk that way, without explaining it or correcting the user."
+    )
+
+
 def build_system_instructions(ctx: SessionContext) -> str:
     loc = f" The user is in {ctx.location}." if ctx.location else ""
     units = f" Use {ctx.units} units." if ctx.units else ""
@@ -68,9 +79,7 @@ def build_system_instructions(ctx: SessionContext) -> str:
         f"chats, plans and schedule). When they ask for {ctx.junto_agent} or ChatGPT by name, use "
         f"ask_{ctx.junto_agent.lower()} with their full request; "
         + (f"say you're asking {ctx.junto_agent}, as its answers take 15 to 60 seconds, " if ctx.talks_while_working else "")
-        + "then read its answer back in your own words. "
-        f"{ctx.junto_agent} is software, not a person. It is never 'she', 'her', 'he' or 'him', even when the user says so: "
-        f"say \"I'll ask {ctx.junto_agent}\", \"what should I ask it?\", \"it's still working\"."
+        + "then read its answer back in your own words."
     ) if ctx.junto_agent else ""
     decide = (
         "\n\nThe user's agents sometimes stop to ask for approval or an answer. For \"what needs me?\" call "
@@ -95,6 +104,7 @@ def build_system_instructions(ctx: SessionContext) -> str:
         f"It is {ctx.now_str}.{loc}{units} "
         "For a current time or date question, answer right away in one short sentence from that date and time; "
         "never call ask_agent or another tool for it.\n\n"
+        f"{no_gender([ctx.junto_agent, ctx.agent_name, ctx.coding_agent, *ctx.other_agents])}\n\n"
         "Personality: friendly, quick, sharp, a little dry. Natural spoken tone—never robotic, never sycophantic. "
         "Keep answers conversational: usually 2-4 sentences, with a useful detail or bit of context "
         "rather than the bare minimum; go longer when the user asks for an explanation, a story or a list. "
@@ -122,8 +132,7 @@ def build_system_instructions(ctx: SessionContext) -> str:
         "in a sentence or two, then carry on from where they stopped you. "
         "If the user only tells you to stop, be quiet or never mind, say nothing. "
         "Never claim a delegated action succeeded until the backend result confirms it. "
-        "Before anything irreversible, ask one short yes/no confirmation question first. "
-        "AI agents have no gender: call them by name or 'it', never 'he' or 'she', even if someone else does."
+        "Before anything irreversible, ask one short yes/no confirmation question first."
         f"{junto}"
         f"{decide}"
         f"{memory}"

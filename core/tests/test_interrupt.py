@@ -209,7 +209,7 @@ def test_no_agent_is_given_a_gender():
                          other_agents=["fx", "Dot"], team_room="T2")
     text = build_system_instructions(ctx) + str(tool_declarations("Hermes", "Dot", ["fx", "Dot"], "fx", "T2"))
     text = text.replace("never 'he' or 'she'", "")
-    text = text.replace("never 'she', 'her', 'he' or 'him'", "")
+    text = text.replace("never as 'he', 'him', 'his', 'she' or 'her'", "")
     assert not re.search(r"\b(he|him|his|she|her|hers)\b", text, re.IGNORECASE)
 
 
