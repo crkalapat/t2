@@ -99,6 +99,7 @@ class JuntoClient:
     # Requests for agents while Junto is away, oldest first, and where they're kept through a restart (set by main)
     _held: list[dict] = []
     held_file: Path | None = None
+    following = False                       # Junto's live events are coming in, so T2 sees agents finish
     _holder: "asyncio.Task | None" = None
     # By room: how many are waiting out loud, and the last reply they read, so a late one isn't told twice
     _waiting_in: dict[str, int] = {}
@@ -474,6 +475,7 @@ class JuntoClient:
             try:
                 async with connect(url, additional_headers=headers, open_timeout=10, max_size=None) as ws:
                     log.info("Following Junto's agents")
+                    JuntoClient.following = True
                     lost_at, wait = None, 5.0
                     changed.set()
                     try:
@@ -491,6 +493,7 @@ class JuntoClient:
             except Exception as e:  # noqa: BLE001 - Junto may be closed; keep trying
                 log.debug("Junto live events unavailable: %s", e)
             finally:
+                JuntoClient.following = False
                 for task in settling.values():
                     task.cancel()
             now = time.monotonic()
@@ -632,6 +635,28 @@ class JuntoClient:
             r = await http.post("/t2/core", json=payload)
             r.raise_for_status()
 
+    async def ask_together(self, agent: dict, partner: dict, request: str) -> str:
+        """Give one agent a task to work out with another, in the smallest group chat that has both. From its own chat
+        an agent can't reach anyone (Codex tried for three minutes, 2026-12-27)."""
+        lead, other = str(agent.get("name") or agent.get("handle")), str(partner.get("name") or partner.get("handle"))
+        async with self._client() as http:
+            r = await self._rooms(http)
+            r.raise_for_status()
+            both = {agent.get("id"), partner.get("id")}
+            shared = [room for room in r.json() if room.get("kind") == "group" and not room.get("archived_at")
+                      and both <= {(m.get("agent") or {}).get("id") for m in room.get("members", [])}]
+            if not shared:
+                raise JuntoError(f"{lead} and {other} don't share a group chat in Junto yet. Make one with both, then ask again.")
+            room = min(shared, key=lambda room: len(room["members"]))
+            body = (f"@{agent['handle']} {request.strip()}\n\n(Asked out loud through T2. {other} is in this chat, as "
+                    f"\"{partner['handle']}\": mention it with an @ to bring it in. {self._when_done(lead)})")
+            r = await http.post(f"/rooms/{room['id']}/messages", json={"body": body})
+            r.raise_for_status()
+        done = f"{lead} is on it with {other}, in their group chat {room.get('name')}. T2 will ping when {lead} is done."
+        self.record("agent", request=request, reply=done, agent=agent, status="handoff",
+                    room_id=str(room["id"]), message_id=str(r.json().get("id") or ""))
+        return done
+
     async def ask_agent_dm(self, agent: dict, request: str,
                            on_progress: Callable[[str, float], Awaitable[None]] | None = None) -> str:
         """Ask one agent in its direct-message room. A coding agent gets the task and pings T2
@@ -647,13 +672,21 @@ class JuntoClient:
             return self._hold(agent, request)
 
     @staticmethod
-    def _message(agent: dict, request: str, asked: str = "") -> str:
+    def _when_done(name: str) -> str:
+        """How T2 hears that an agent is done. Junto says so by itself; asking the agent to do it as well went wrong
+        when Codex's approval settings blocked the tool, and it then set out to repair that (2026-12-27)."""
+        if JuntoClient.following:
+            return ("T2 tells the user when you're done, so don't call notify_t2. Begin your last message with one or two "
+                    "short sentences about the outcome that can be read aloud.")
+        return (f"When you finish, call the notify_t2 tool once with one short spoken sentence about the outcome "
+                f"(source \"{name}\", status \"failed\" if it didn't work).")
+
+    @classmethod
+    def _message(cls, agent: dict, request: str, asked: str = "") -> str:
         """What the agent gets to read."""
         name = agent.get("name") or agent.get("handle")
         if agent.get("kind") in CODING_KINDS:
-            return (f"{request.strip()}\n\n(Asked out loud through T2{asked}. When you finish, call the notify_t2 "
-                    f"tool once with one short spoken sentence about the outcome (source \"{name}\", "
-                    f"status \"failed\" if it didn't work).)")
+            return f"{request.strip()}\n\n(Asked out loud through T2{asked}. {cls._when_done(str(name))})"
         return f"{request.strip()}\n\n(Asked out loud through T2{asked}; your reply will be read aloud, so keep it short and plain.)"
 
     # ── Requests for when Junto's computer is awake again ────────────────────
@@ -1133,8 +1166,7 @@ class JuntoClient:
             dot_body = None
             if coding_request:
                 coder_body = (f"@{coder} {coding_request.strip()}\n"
-                              f"When you finish, call the notify_t2 tool once with one short spoken sentence "
-                              f"about the outcome (source \"{coder}\", status \"failed\" if it didn't work).")
+                              f"{self._when_done(coder)}")
             if dot_request:
                 dot_body = (f"@{dot} {dot_request.strip()}\n(Asked out loud through T2; your reply will be "
                              f"read aloud, so keep it short and plain."

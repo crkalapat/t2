@@ -356,3 +356,23 @@ async def test_hooks_and_junto_light_a_connected_t2(monkeypatch, unused_tcp_port
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_t2_says_codex_is_done_though_codex_never_did(monkeypatch):
+    """Codex's approval settings blocked notify_t2, so nothing but Junto said that it was done (2026-12-27)."""
+    board = AgentBoard()
+    ws = FakeWS()
+    session = make_session(ws)
+    monkeypatch.setattr(type(session), "board", board)
+    monkeypatch.setattr(server, "MIN_SPIN_S", 0.0)
+    try:
+        await session._agent_started("codex")
+        assert board.start("codex", "Codex", "junto:a3")
+        change = board.finish("codex", "Codex", "junto:a3")
+        assert change and change.status == "done" and not change.auto
+        await session.show_agent_change(change)
+        sent = lambda: [json.loads(m) for m in ws.sent if isinstance(m, str)]       # noqa: E731
+        await eventually(lambda: {"type": "sound", "id": "done", "unasked": True} in sent())
+    finally:
+        await dispose(session)

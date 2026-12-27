@@ -3,7 +3,7 @@
 import pytest
 
 from franklin.junto import JuntoClient
-from franklin.server import DESTRUCTIVE, mentions_agent
+from franklin.server import DESTRUCTIVE, asks_for_status, mentions_agent
 from test_server_regressions import FakeProvider, dispose, make_session
 
 CLAUDE = {"id": "a1", "handle": "claude", "name": "Claude Code", "kind": "claude-code"}
@@ -104,5 +104,50 @@ async def test_ordinary_requests_go_straight_through(desk):
         session.memory.add("user", "have Claude Code run the tests")
         await call("Run the tests", "Claude Code")
         assert [name for name, _ in sent] == ["Dot", "Claude Code"]
+    finally:
+        await dispose(session)
+
+
+CODEX = {"id": "a3", "handle": "codex", "name": "Codex", "kind": "codex"}
+
+
+@pytest.mark.parametrize("said,status", [
+    ("status report", True), ("Give me your status.", True), ("Are you done yet?", True), ("progress update please", True),
+    ("Write a status report for my boss", False), ("check the status of my order", False), ("update the status page", False)])
+def test_which_requests_only_ask_how_its_going(said, status):
+    assert asks_for_status(said) == status
+
+
+@pytest.mark.asyncio
+async def test_an_agents_status_report_is_t2s_to_give(desk):
+    """"Claude Code status report" went to Claude Code as a task (2026-12-27)."""
+    session, call, sent = desk
+    try:
+        session.memory.add("user", "Claude Code status report")
+        told = await call("status report", "Claude Code")
+        assert sent == [] and ("asked about Claude Code" in told or "Nothing to report" in told)
+    finally:
+        await dispose(session)
+
+
+@pytest.mark.asyncio
+async def test_two_agents_work_together_only_if_the_user_named_both(desk):
+    session, call, sent = desk
+    together = []
+
+    async def ask_together(agent, partner, request):
+        together.append((agent["name"], partner["name"]))
+        return "On it together."
+    session.junto.find_agent = lambda name: {"claude code": CLAUDE, "codex": CODEX}.get(name.lower())
+    session.junto.ask_together = ask_together
+    run = lambda **args: session._run_delegated_job(session._provider, "c", "ask_agent", args, "j")    # noqa: E731
+    try:
+        session.memory.add("user", "have Kodak fix the tests")
+        await run(request="Fix the tests", agent="Codex", with_agent="Claude Code")
+        assert together == [] and sent == [("Codex", "Fix the tests")]
+        session.memory.add("user", "have codex and cloud code sort out the tests")
+        await run(request="Sort out the tests", agent="Codex", with_agent="Claude Code")
+        assert together == [("Codex", "Claude Code")] and len(sent) == 1
+        assert "On it together." in session._provider.tool_results[-1][-1]
     finally:
         await dispose(session)

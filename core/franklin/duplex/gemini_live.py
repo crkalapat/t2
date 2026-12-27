@@ -260,6 +260,7 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
                     "properties": {
                         "request": {"type": "STRING", "description": "The full user request to hand to the agent"},
                         "agent": {"type": "STRING", "description": "Only an agent whose name the user just said. Never one you mentioned yourself, such as in a status report. Otherwise leave it empty."},
+                        "with_agent": {"type": "STRING", "description": "Only when the user wants two agents to work on it together, or one to talk to the other (\"have Codex and Claude Code sort it out\"): the second one they named."},
                     },
                     "required": ["request"],
                 },

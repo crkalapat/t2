@@ -848,3 +848,32 @@ async def test_a_late_answer_from_the_outpost_is_not_mixed_up_with_junto(monkeyp
     assert "still working" in await client.ask_agent_dm(DOT, "Look it up")
     await asyncio.wait_for(asyncio.gather(*JuntoClient._late), 3)
     assert late == [("Dot", "Answer 1.")]
+
+
+@pytest.mark.asyncio
+async def test_two_agents_are_asked_in_the_smallest_chat_they_share(monkeypatch):
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    monkeypatch.setattr(JuntoClient, "following", True)
+    codex = {"id": "x", "handle": "codex", "name": "Codex", "kind": "codex"}
+    claude = {"id": "c", "handle": "claude", "name": "Claude Code", "kind": "claude-code"}
+    member = lambda *ids: [{"agent": {"id": i}} for i in ids]       # noqa: E731
+    rooms = [{"id": "big", "name": "The Arena", "kind": "group", "members": member("x", "c", "d")},
+             {"id": "small", "name": "Powerhouse", "kind": "group", "members": member("x", "c")},
+             {"id": "old", "name": "Old", "kind": "group", "archived_at": 1, "members": member("x", "c")},
+             {"id": "dm", "name": "Codex", "kind": "dm", "members": member("x")}]
+    posts = []
+
+    def answer(request):
+        if request.method == "POST":
+            posts.append((request.url.path, json.loads(request.content)["body"]))
+            return httpx.Response(201, json={"id": "m1", "seq": 1})
+        return httpx.Response(200, json=rooms)
+    client = JuntoClient(JuntoCfg(url="http://junto.local"), httpx.MockTransport(answer))
+    said = await client.ask_together(codex, claude, "Sort out the tests")
+    assert "Powerhouse" in said and posts[0][0].endswith("/rooms/small/messages")
+    body = posts[0][1]
+    assert body.startswith("@codex Sort out the tests") and "@claude" not in body      # Codex brings it in
+    assert "don't call notify_t2" in body
+    rooms[:] = rooms[3:]
+    with pytest.raises(JuntoError, match="share a group chat"):
+        await client.ask_together(codex, claude, "Sort out the tests")
