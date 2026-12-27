@@ -4,7 +4,6 @@
  */
 
 #include "t2_timers.h"
-#include "t2_ambient.h"
 #include "t2_audio.h"
 #include "t2_leds.h"
 #include "t2_state.h"
@@ -275,7 +274,6 @@ static void timers_task(void *arg)
             /* Core may say "idle" meanwhile, for a wake that turned out to be the alarm's own beeps */
             t2_status_t st;
             t2_status_get(&st);
-            if (started && alarm_ring) t2_ambient_stop(1.0f);       /* time to get up */
             if (started && st.volume_pct < RING_MIN_VOL) t2_audio_set_volume(RING_MIN_VOL);  /* until it stops, or Vol- */
             if (started || st.state == T2_STATE_IDLE) {
                 t2_status_set_state(T2_STATE_ALARM);

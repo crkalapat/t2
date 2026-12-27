@@ -10,8 +10,6 @@ idf_component_register(
         "t2_neural_wake.c"
         "t2_audio.c"
         "t2_talkover.c"
-        "t2_noise.c"
-        "t2_ambient.c"
         "t2_leds.c"
         "t2_buttons.c"
         "t2_timers.c"

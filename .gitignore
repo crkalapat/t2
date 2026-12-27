@@ -60,8 +60,9 @@ core/*.egg-info/
 core/models/
 # Requests waiting for Junto's computer to wake up (the user's own words)
 core/held-requests.*
-# The user's lists and routines
-core/notebook.*
+# The user's routines
+core/routines.json*
+core/routines.new
 
 
 # Editor state (clangd index, machine-specific VS Code settings)

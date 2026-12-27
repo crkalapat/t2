@@ -27,7 +27,6 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
-#include "t2_ambient.h"
 #include "t2_audio.h"
 #include "t2_board.h"
 #include "t2_buttons.h"
@@ -197,16 +196,6 @@ static void on_timers_changed(void *ctx)
     char *json = t2_timers_json();
     if (json) t2_link_send_json(json);
     free(json);
-}
-
-static void tell_ambient(void)
-{
-    char json[80];
-    int left_s;
-    const t2_noise_kind_t kind = t2_ambient_playing(&left_s);
-    snprintf(json, sizeof(json), "{\"type\":\"ambient\",\"sound\":\"%s\",\"left_s\":%d}", t2_noise_name(kind), left_s);
-    ESP_LOGI(TAG, "Sleep sound: %s", t2_noise_name(kind));
-    t2_link_send_json(json);
 }
 
 /* ---- Helpers ---- */
@@ -760,11 +749,6 @@ static void handle_core_json(const char *json_str)
             t2_timers_change((uint32_t)id->valuedouble, cJSON_IsNumber(sec) ? sec->valueint : 0,
                              cJSON_IsBool(paused) ? cJSON_IsTrue(paused) : -1);
         }
-    } else if (strcmp(type, "ambient") == 0) {
-        /* Voice: "play rain sounds for an hour", "stop the rain" */
-        cJSON *sec = cJSON_GetObjectItem(root, "seconds");
-        t2_ambient_play(t2_noise_from(cJSON_GetStringValue(cJSON_GetObjectItem(root, "sound"))),
-                        cJSON_IsNumber(sec) ? sec->valueint : 0);
     } else if (strcmp(type, "reminder_done") == 0) {
         cJSON *id = cJSON_GetObjectItem(root, "id");
         if (cJSON_IsNumber(id)) t2_timers_said((uint32_t)id->valuedouble);
@@ -834,7 +818,6 @@ static void conductor_task(void *arg)
         expire_talking();
         expire_silent_speaking();
         check_wifi_failure_announcement();
-        if (t2_ambient_changed()) tell_ambient();
         if (s_recording && esp_timer_get_time() >= s_recording_until_us) {
             set_recording_mode(false, 0);
             ESP_LOGW(TAG, "Recording window expired; wake detection restored");
@@ -910,8 +893,6 @@ static void conductor_task(void *arg)
                     t2_link_send_stop(false);
                     t2_status_set_state(T2_STATE_IDLE);
                     t2_leds_notify_change();
-                } else if (st.state == T2_STATE_IDLE && t2_ambient_playing(NULL) != T2_NOISE_OFF) {
-                    t2_ambient_stop(1.0f);
                 } else if ((st.state == T2_STATE_IDLE || st.state == T2_STATE_ERROR) &&
                            (st.task_state == T2_TASK_READY || t2_leds_strip_finished())) {
                     /* Tap Action to hear waiting agent updates and clear the glow */
@@ -930,7 +911,6 @@ static void conductor_task(void *arg)
             case EV_BTN_ACTION_HOLD:
                 ESP_LOGI(TAG, "Action hold -> cancel everything & reset conversation");
                 t2_timers_dismiss_ringing();
-                t2_ambient_stop(0.5f);
                 t2_audio_playback_stop(true);
                 s_quiet_wake_us = 0;
                 t2_audio_set_streaming(false, false, 0);

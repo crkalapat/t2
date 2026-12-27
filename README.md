@@ -20,10 +20,8 @@ one custom board in its own enclosure.
   settings, so calls and music can use it. No driver needed.
 - **Device controls by voice.** Timers, alarms and reminders (kept on T2, so they survive a power cut), weather, volume, brightness, do not disturb,
   a night light, and "good night" (the lights fade out). Timers can be paused or given more time.
-- **Lists and routines.** "Add milk to my shopping list", or "when I say movie time, dim the lights and turn on do not
-  disturb". A routine can also start by itself, such as every weekday at 7. Both can be changed in Junto too.
-- **Sleep sounds.** Rain, ocean, fire, fan, and white, pink or brown noise, with a sleep timer. T2 makes them itself, so
-  they go on without Wi-Fi.
+- **Routines.** "When I say movie time, dim the lights and turn on do not disturb." One can also start by itself, such as
+  every weekday at 7. They can be changed in Junto too.
 - **Privacy switch.** A hardware mute latch physically cuts power to the microphones.
 
 ## Hardware

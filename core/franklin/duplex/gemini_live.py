@@ -24,7 +24,7 @@ from .base import DuplexEvent, DuplexProvider, SessionContext, build_system_inst
 
 log = logging.getLogger("franklin.duplex.gemini_live")
 
-def _request_tools() -> list[dict]:
+def _request_tools(memory_files: list[str] | None = None) -> list[dict]:
     """Answering the user's agents in Junto."""
     def tool(name: str, description: str, required: tuple = (), **fields: str) -> dict:
         return {"name": name, "description": description, "parameters": {
@@ -48,7 +48,7 @@ def _request_tools() -> list[dict]:
         {"name": "remember", "description": "Save one fact to the memory the user shares with all their agents, when they ask you to.",
          "parameters": {"type": "OBJECT", "properties": {
              "text": {"type": "STRING", "description": "One short fact, in the user's words"},
-             "file": {"type": "STRING", "enum": ["about-me", "preferences", "goals", "projects", "people"]}},
+             "file": {"type": "STRING", "enum": memory_files or ["about-me", "preferences", "goals", "projects", "people"]}},
              "required": ["text", "file"]}},
         tool("forget", "Take something out of that memory, when the user asks you to.", ("about",), about="What to forget"),
         tool("recall", "Look something up in that memory, for \"what do you know about...?\"", about="What about; empty for everything"),
@@ -65,7 +65,7 @@ def _request_tools() -> list[dict]:
 
 def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list[str] | None = None,
                       coding_agent: str = "fx", team_room: str = "", can_decide: bool = False,
-                      talks_while_working: bool = True) -> list[dict]:
+                      talks_while_working: bool = True, memory_files: list[str] | None = None) -> list[dict]:
     named = ", ".join(other_agents or [])
     room = f" '{team_room}'" if team_room else ""
     coder = coding_agent or "fx"
@@ -84,7 +84,7 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
         },
     }] if junto_agent else []
     return [{
-        "functionDeclarations": extra + (_request_tools() if can_decide else []) + [
+        "functionDeclarations": extra + (_request_tools(memory_files) if can_decide else []) + [
             {
                 "name": "get_weather",
                 "description": "The weather right now and today, or the forecast for one day up to two weeks ahead, in a city (or the user's own), with sunrise and sunset.",
@@ -171,26 +171,6 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
                 },
             },
             {
-                "name": "change_list",
-                "description": "Change one of the user's lists, such as shopping or to-do: \"add eggs and milk to my shopping list\", \"take milk off\", \"I got the eggs\". After taking something off it also says what's left. Not for reminders at a time.",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "list": {"type": "STRING", "description": "Which list: shopping (for anything to buy), to-do, or the name they gave it"},
-                        "add": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "One entry per thing, with its amount if they said one, like \"two avocados\""},
-                        "remove": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Things to take off"},
-                        "check_off": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Things they got or did"},
-                        "clear": {"type": "BOOLEAN", "description": "Empty the whole list, only when they ask for that"},
-                    },
-                    "required": ["list"],
-                },
-            },
-            {
-                "name": "read_list",
-                "description": "What's on one of the user's lists. Leave list empty for \"what lists do I have?\".",
-                "parameters": {"type": "OBJECT", "properties": {"list": {"type": "STRING"}}},
-            },
-            {
                 "name": "save_routine",
                 "description": "Make or change a routine: something the user can say, and what you then do. \"When I say movie time, dim the lights and turn on do not disturb\", \"every weekday at 7, tell me the weather\".",
                 "parameters": {
@@ -221,16 +201,10 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
                     "name": {"type": "STRING"}, "keep_name": {"type": "BOOLEAN"}}, "required": ["name"]},
             },
             {
-                "name": "play_sound",
-                "description": "Play a sleep or background sound on T2 until told to stop, or for some time: \"play rain sounds\", \"white noise for an hour\". off stops it. Only these sounds: not for music, radio or podcasts, which T2 can't play by itself.",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "sound": {"type": "STRING", "enum": ["rain", "ocean", "white", "pink", "brown", "fan", "fire", "off"]},
-                        "minutes": {"type": "INTEGER", "description": "Only if they said how long"},
-                    },
-                    "required": ["sound"],
-                },
+                "name": "stop_task",
+                "description": "Make an agent stop working on what the user gave it: \"stop\", \"tell Codex to stop\", \"cancel what Dot is doing\". Not for timers.",
+                "parameters": {"type": "OBJECT", "properties": {
+                    "agent": {"type": "STRING", "description": "Only the agent they named. Empty if they didn't"}}},
             },
             {
                 "name": "do_not_disturb",
@@ -258,7 +232,6 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
                     f"{junto_agent or 'their personal agent'} together. A request for one goes to its own chat, "
                     f"for both to their team room{room}. {coder} pings T2 when its code "
                     f"is done; the other answer comes back here in 15 to 60 seconds."
-                    + (" Say a quick 'on it' first." if talks_while_working else "")
                 ),
                 "parameters": {
                     "type": "OBJECT",
@@ -331,8 +304,7 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
                 "description": (
                     f"Route any personal, web-search, calendar, email, notes, to-do, smart-home, "
                     f"coding, or multi-step task to the user's agent."
-                    + (" Say \"I'll check\" or \"I'm on it\" first, without naming who does it unless the user did."
-                       if talks_while_working else "")
+                    + (" Say \"On it\" first, without naming who does it unless the user did." if talks_while_working else "")
                     + (f" If the user names one of their agents ({named}), put that name in agent; "
                        f"otherwise leave agent empty." if named else "")
                 ),
@@ -413,7 +385,8 @@ class GeminiLiveProvider(DuplexProvider):
                         "parts": [{"text": build_system_instructions(ctx)}]
                     },
                     "tools": tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents,
-                                               ctx.coding_agent, ctx.team_room, ctx.can_decide),
+                                               ctx.coding_agent, ctx.team_room, ctx.can_decide,
+                                               memory_files=ctx.memory_files),
                     # Transcribe the user: words, unlike mic level or T2's VAD, mean they were
                     # really talking. They only arrive once the user stops.
                     "inputAudioTranscription": {},

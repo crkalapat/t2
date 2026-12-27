@@ -6,7 +6,6 @@
  */
 
 #include "t2_cli.h"
-#include "t2_ambient.h"
 #include "t2_audio.h"
 #include "t2_board.h"
 #include "t2_codec.h"
@@ -177,16 +176,6 @@ static int cmd_tone(int argc, char **argv)
     printf("Playing %.0f Hz tone for %d ms (amp=%.2f) — run `mic` to check EchoRef peak (-3..-5 dBFS)\n",
            freq, ms, amp);
     t2_audio_play_test_tone(freq, ms, amp);
-    return 0;
-}
-
-static int cmd_noise(int argc, char **argv)
-{
-    if (argc >= 2) t2_ambient_play(t2_noise_from(argv[1]), argc >= 3 ? atoi(argv[2]) : 0);
-    int left_s;
-    const t2_noise_kind_t kind = t2_ambient_playing(&left_s);
-    printf("Sleep sound: %s%s", t2_noise_name(kind), left_s ? "" : "\n");
-    if (left_s) printf(", %d s left\n", left_s);
     return 0;
 }
 
@@ -730,7 +719,6 @@ static void register_cmds(void)
         { .command = "lights", .help = "Idle lights: lights on|night|off [fade_s] [back on after secs] (saved)", .func = cmd_lights },
         { .command = "glow",   .help = "Idle glow: glow <R> <G> <B> (0-255 steps, fractions dither)", .func = cmd_glow },
         { .command = "tone",   .help = "Play test tone [freq_hz] [ms] [amp]", .func = cmd_tone },
-        { .command = "noise",  .help = "Sleep sounds: noise off|white|pink|brown|fan|rain|ocean|fire [secs]", .func = cmd_noise },
         { .command = "vol",    .help = "Get/set volume percentage (0-100)",   .func = cmd_vol },
         { .command = "leds",   .help = "Preview LED state (wake/listen/think/work/speak/...)", .func = cmd_leds },
         { .command = "wifi",   .help = "Set Wi-Fi: wifi <ssid> [pass] | wifi setup", .func = cmd_wifi },

@@ -33,7 +33,7 @@ from .clock import find_place, find_timezone, is_evening, local_now, next_mornin
 from .config import CoreConfig
 from .duplex import DuplexEvent, DuplexProvider, SessionContext, create_duplex_provider
 from .duplex.turns import TurnsProvider
-from .notebook import NOTEBOOK, routine_label, routine_name
+from .routines import ROUTINES, routine_label, routine_name
 from .schedule import ROUTINE, ROUTINE_LATE_S, Schedule, day_mask, next_time, say_due, spoken_when
 from .notify_mcp import gist
 from .skills import LocalSkills, SkillResult, spoken_duration
@@ -77,8 +77,7 @@ WAKE_RECORD_RE = re.compile(
 # One-shot device commands: a turn that only used these closes right after the short reply,
 # with no follow-up window ("turn the lights down" needs nobody listening afterwards)
 COMMAND_TOOLS = {"set_lights", "set_brightness", "set_volume", "set_timer", "cancel_timer",
-                 "set_alarm", "set_reminder", "record_wake_words", "change_timer", "change_list", "play_sound",
-                 "do_not_disturb"}
+                 "set_alarm", "set_reminder", "record_wake_words", "change_timer", "do_not_disturb"}
 MUTED_WAIT_S = 8.0          # muted right after asking: this long for the answer to start
 COMMAND_LINGER_S = 1.2       # after the reply ends: room for "...and also" to keep it open
 COMMAND_SILENT_S = 4.0       # if the model never answers the command, close this long after it
@@ -115,6 +114,15 @@ FOLLOW_UP_MAX_S = 20.0
 USER_TALK_MAX_S = 180.0
 USER_TALK_DB = 8.0           # a voice this much quieter than the user's is someone, or something, further away
 FOLLOW_UP_PAUSE_S = 5.0      # they've said something and the model hasn't answered: wait this long
+
+
+def how_it_ended(e: BaseException) -> str:
+    """For the lights: what the user stopped didn't fail"""
+    return "idle" if isinstance(e, asyncio.CancelledError) else "failed"
+
+
+async def provider_result(provider: DuplexProvider, call_id: str, tool_name: str, result: str) -> None:
+    await provider.send_tool_result(call_id, tool_name, result)
 
 
 def number(value, default: float = 0.0) -> float:
@@ -178,15 +186,19 @@ def asks_for_status(request: str) -> bool:
     return STATUS_ASKED.fullmatch(" ".join(re.sub(r"[^a-z' ]", " ", request.lower()).split())) is not None
 
 
-# "Stop" with a sleep sound on. The voice model once said it was off without turning it off (tests, 2026-12-27)
-STOP_SOUND = re.compile(
-    r"(?:franklin )*(?:(?:ok(?:ay)?|please|now) )*(?:stop|quiet|be quiet|enough|that s enough|shut up|silence|"
-    r"(?:stop|turn off|shut off|cut|kill) (?:it|that|this|playing|(?:the |that |playing )*(?:rain|ocean|waves?|fire|fan|noise|(?:white|pink|brown) noise|"
-    r"sounds?|(?:rain|ocean|fire|fan) (?:sounds?|noise)))|turn (?:it|that|the (?:rain|ocean|noise|sounds?|fan|fire)) off)(?: (?:please|now|franklin))*")
+JUST_SENT_S = 30.0           # "stop" this soon after a request is about that, even if T2 was saying "on it"
+NEVER_MIND_S = 60.0          # "never mind" is about a request at most this old
+STOP_TALKING_S = 4.0         # "stop" this soon after T2 talked is about that (its words take a second or two to get here)
+STOP = re.compile(r"(?:(?:franklin|hey|ok|okay|no|please|just|wait|oh) )*"
+                  r"(?:(?P<stop>stop(?: (?:it|that|this|talking|please|now|stop))*|shut up|(?:be )?quiet|hush|(?:that s )?enough|silence)|"
+                  r"(?P<never>never ?mind(?: (?:that|it))?|forget (?:it|that|about it))|(?P<cancel>cancel(?: (?:it|that|this))?))"
+                  r"(?: (?:please|now|franklin|thanks|thank you))*")
 
 
-def wants_sound_off(said: str) -> bool:
-    return STOP_SOUND.fullmatch(" ".join(re.sub(r"[^a-z]+", " ", said.lower()).split())) is not None
+def stop_word(said: str) -> str:
+    """"stop", "never" (mind) or "cancel" if that's all they said, or """""
+    m = STOP.fullmatch(" ".join(re.sub(r"[^a-z]+", " ", said.lower()).split()))
+    return m.lastgroup if m else ""
 
 
 def mentions_agent(said: str, names: set[str]) -> bool:
@@ -273,11 +285,17 @@ class T2DeviceSession:
             lambda: TurnsProvider(cfg, self.speech))
         self.wake_confirmer = wake_confirmer
 
-        self.notebook = NOTEBOOK                # the user's lists and routines
-        self.playing = "off"                    # T2's sleep sound
-        self._can_play = False                  # its firmware has them (and can change a running timer)
+        self.routines = ROUTINES                # the user's own
+        self._can_change_timers = False         # T2's firmware can pause and change a running timer
         self._alone = False                     # a routine runs by itself: nobody is talking, and the mic is off
         self._routine_steps = ""                # what the routine that runs now says to do
+        self._asked: dict[str, tuple[str, str, float]] = {}     # by job: the agent whose answer T2 waits for, and since when
+        self._utterance = ""                    # what the user has said just now
+        self._stop_check: asyncio.Task | None = None
+        self._talked_until = 0.0                # when T2 last said something, or was cut off
+        self._rang_at = 0.0                     # when something last rang
+        self._hush = False                      # it has said it already: drop what the voice model still adds
+        self._hush_next = False                 # ...once what it's saying now is over
         self.memory = ConversationMemory(cfg.duplex.context_minutes)
         self.voice_log = VoiceLog()             # this conversation, for Junto's history
         self.mode = cfg.voice_mode
@@ -663,12 +681,6 @@ class T2DeviceSession:
                 self.quiet_mode = bool(cmd["quiet"])
             elif cmd.get("type") == "set_night":
                 self.night_mode = bool(cmd["night"])
-
-    async def _stop_sound_if_asked(self) -> None:
-        if self.playing != "off" and self._heard_words_at and wants_sound_off(self.memory.latest_user()):
-            log.info("Stopping the %s sound", self.playing)
-            self.playing = "off"
-            await self.apply_skill_result(self.skills.play_sound("off"))
 
     def _strip_slot(self, source: str | None) -> int | None:
         """The T2 ring side assigned to an agent (in Junto's T2 tab), if any."""
@@ -1220,7 +1232,7 @@ class T2DeviceSession:
                             break
                         now = time.monotonic()
                         began = began or now
-                        self._play_end = max(self._play_end, now) + len(pcm) / 32000
+                        self._play_end = self._talked_until = max(self._play_end, now) + len(pcm) / 32000
                         if not await self.send_audio(pcm):
                             return False
                         while gen == self._audio_gen and self._play_end - time.monotonic() > READ_AHEAD_S:
@@ -1241,7 +1253,7 @@ class T2DeviceSession:
     def _stop_reading(self, by_user: bool = False) -> None:
         """T2 stops what's being read aloud: the user stopped it, or started talking."""
         self._audio_gen += 1
-        self._play_end = 0.0
+        self._cut_talk()
         self._reading_stopped = by_user
 
     async def _quiet_moment(self, most_s: float) -> None:
@@ -1318,15 +1330,16 @@ class T2DeviceSession:
             team_room=self.junto.team_room(),
             can_decide=self.junto.enabled,
             memory=JuntoClient.memory if self.junto.enabled else "",
-            routines=[r["text"] for r in self.notebook.routines()],
-            playing="" if self.playing == "off" else self.playing,
+            memory_files=self.junto.memory_files(),
+            routines=[r["text"] for r in self.routines.all()],
         )
 
     def _new_conversation(self) -> None:
         self.decider = Decider()
         self.voice_log = VoiceLog()
         self._goal_change = self._memory_asked = None
-        self._lights_asked = False
+        self._lights_asked = self._hush = self._hush_next = False
+        self._utterance = ""
         self._turn_began, self._turn_clean = 0.0, True
         self._routine_steps = ""
 
@@ -1519,7 +1532,7 @@ class T2DeviceSession:
                         return
                     continue
                 if self._command_turn and not working and not speaking:
-                    replied = self._play_end > self._cmd_at
+                    replied = self._play_end > self._cmd_at or self._hush or self._hush_next
                     if ((replied and now - quiet_since >= COMMAND_LINGER_S)
                             or (not replied and now - self._cmd_at >= COMMAND_SILENT_S
                                 and now - self._last_activity >= COMMAND_LINGER_S)):
@@ -1602,6 +1615,10 @@ class T2DeviceSession:
         elif ev.kind == "audio":
             if self._recording_guard:
                 return
+            if self._utterance and await self._stop_if_asked():
+                return
+            if self._hush:
+                return
             now = time.monotonic()
             pcm = ev.audio_pcm16
             if self._cut_at:
@@ -1614,13 +1631,12 @@ class T2DeviceSession:
             self._reply_open = getattr(provider, "marks_reply_end", False)
             starting = now >= self._play_end
             if starting:
-                await self._stop_sound_if_asked()
                 self._play_started = now
                 self._loudest_db = -96.0
                 self._asked_db = self._user_db
                 if self._over_listener is not None:
                     self._over_listener.reset()
-            self._play_end = max(self._play_end, now) + len(pcm) / 2 / 16000
+            self._play_end = self._talked_until = max(self._play_end, now) + len(pcm) / 2 / 16000
             self._talked_s += len(pcm) / 32000
             if pcm.strip(b"\x00"):
                 if starting and self._speech_at:
@@ -1640,11 +1656,14 @@ class T2DeviceSession:
             if ev.role == "user":
                 self.voice_log.add("user", ev.text)
                 if ev.text.strip():
+                    self._utterance = (self._utterance if self._last_activity - self._heard_words_at < 1.5 else "") + ev.text
+                    self._hush = self._hush_next = False
+                    self._check_for_stop()
                     self.memory.add("user", ev.text)
                     self.decider.heard(ev.text, self._turn_began, self._turn_clean)
                     self._heard_words_at = self._last_activity
                     self._cut_over()
-            else:
+            elif not self._hush:
                 self.memory.add(ev.role or "assistant", ev.text)
                 self.voice_log.add("assistant", ev.text)
 
@@ -1654,6 +1673,7 @@ class T2DeviceSession:
             self._user_speaking = self._model_hears_user = ev.text == "start"
             self._voice_at = time.monotonic()
             if self._user_speaking:
+                self._hush = self._hush_next = False
                 self._turn_began = self._voice_at
                 self._turn_clean = self._voice_at > self._echo_sent_at + 0.5
             self._cut_noticed = True
@@ -1666,8 +1686,9 @@ class T2DeviceSession:
             self._activity_src = f"model heard speech {ev.text}"
 
         elif ev.kind == "reply_end":
-            await self._stop_sound_if_asked()
             self._reply_open = False
+            if self._hush_next:
+                self._hush, self._hush_next = True, False
             if self._cut_audio and not self._cut_noticed:
                 # It finished the reply without noticing anyone: let T2 finish it too
                 rest = bytes(self._cut_audio)
@@ -1683,7 +1704,7 @@ class T2DeviceSession:
             self._reply_open = False
             self._cut_over()
             self._last_activity = time.monotonic()
-            self._play_end = 0.0
+            self._cut_talk()
             await self.send_json({"type": "audio_stop"})
             await self.set_state("listening")
 
@@ -1705,6 +1726,7 @@ class T2DeviceSession:
             else:
                 self._command_turn = False
                 self._conversational = True
+                self._hush = self._hush_next = False    # its answer is worth hearing
             self._last_activity = time.monotonic()
             key = ev.call_id or f"tool-{time.monotonic_ns()}"
             self._job_session[key] = provider
@@ -1749,12 +1771,134 @@ class T2DeviceSession:
                 return
             await asyncio.sleep(0.05)
 
+    async def _confirm(self, provider: DuplexProvider, call_id: str, tool_name: str, result: str) -> None:
+        """Something was done. If the voice model has said so already ("On it"), it doesn't get to say it again."""
+        said_so = self._model_audio_at > self._heard_words_at > 0
+        if said_so and not re.search(r"\bNOT [A-Z]{2}|\?|Tell the user", result):
+            self._hush_the_rest(provider)
+        await provider.send_tool_result(call_id, tool_name, result)
+
+    def _hush_the_rest(self, provider: DuplexProvider) -> None:
+        """Drop what the voice model says next. (What it's still saying now is played to its end.)"""
+        if self._provider is provider:
+            self._hush, self._hush_next = not self._reply_open, self._reply_open
+
+    # ── "Franklin, stop" ─────────────────────────────────────────────────────
+
+    def _cut_talk(self) -> None:
+        now = time.monotonic()
+        if self._play_end > now:
+            self._talked_until = now
+        self._play_end = 0.0
+
+    def _tasks_out(self) -> dict[str, tuple[str, float]]:
+        """The agents still busy with something they got through T2: their names, and since when."""
+        found = {key: (name, at) for key, name, at in self._asked.values()}
+        for sent in JuntoClient.sent:
+            if sent.over:
+                continue
+            busy = (sent.late is not None if not sent.coding else
+                    self.board.is_open(sent.key, "voice") if self.board is not None else sent.key in self._agents_working)
+            if busy:
+                found[sent.key] = (sent.name, max(sent.at, found.get(sent.key, ("", 0.0))[1]))
+        now = time.time()
+        for held in JuntoClient._held:
+            found.setdefault(held["agent"]["handle"], (held["agent"]["name"], time.monotonic() - (now - held["at"])))
+        return found
+
+    def _check_for_stop(self) -> None:
+        """Their words come in pieces: see once there have been no more for a moment."""
+        if self._stop_check is not None:
+            self._stop_check.cancel()
+
+        async def check() -> None:
+            await asyncio.sleep(0.3)
+            self._stop_check = None
+            await self._stop_if_asked()
+        self._stop_check = asyncio.create_task(check()) if stop_word(self._utterance) else None
+
+    async def _stop_if_asked(self) -> bool:
+        """"Stop", and nothing else: T2 stops talking if it was, or else what it gave an agent to do. Without a word.
+        False if that isn't what they said, or it's for the voice model to ask which agent they mean."""
+        word, self._utterance = stop_word(self._utterance), ""
+        if not word or self._provider is None:
+            return False
+        now, tasks = time.monotonic(), self._tasks_out()
+        if now - max(self._talked_until, self._rang_at) < STOP_TALKING_S:
+            tasks = {key: task for key, task in tasks.items() if now - task[1] < JUST_SENT_S}
+        elif word != "stop":
+            tasks = {key: task for key, task in tasks.items() if now - task[1] < NEVER_MIND_S}
+        if word == "cancel" and not tasks:
+            return False                        # a timer, maybe
+        if len(tasks) > 1:
+            tasks = {key: task for key, task in tasks.items() if now - task[1] < JUST_SENT_S} or tasks
+            if len(tasks) > 1:
+                return False
+        log.info("Told to stop: %s", ", ".join(name for name, _at in tasks.values()) or "talking")
+        await self._fall_silent()
+        for key in tasks:
+            await self._stop_task(key)
+        return True
+
+    async def _fall_silent(self) -> None:
+        if self._stop_check is not None and self._stop_check is not asyncio.current_task():
+            self._stop_check.cancel()
+        self._stop_check = None
+        self._audio_gen += 1
+        self._cut_talk()
+        await self.send_json({"type": "audio_stop"})
+        await self._close_duplex("told_to_stop", enter_standby=False)
+
+    async def _stop_task(self, key: str) -> None:
+        name = self._tasks_out().get(key, (key, 0.0))[0]
+        for job, (agent, _name, _at) in list(self._asked.items()):
+            if agent == key and job in self._active_jobs:
+                self._active_jobs[job].cancel()
+        stopped = JuntoClient.drop_held(key)
+        failed = False
+        for sent in [s for s in JuntoClient.sent if s.key == key and not s.over]:
+            try:
+                stopped = await JuntoClient.stop_sent(sent) or stopped
+            except (httpx.HTTPError, ValueError) as e:
+                log.warning("Couldn't stop %s: %s", name, e or type(e).__name__)
+                failed = True
+            failed = failed or sent.coding and not stopped
+        still_on_it = self.board is not None and self.board.is_open(key)
+        self._agents_working.pop(key, None)
+        change = self.board.stop(key, name, "voice") if self.board is not None else None
+        if change is not None:
+            await self.show_agent_change(change)
+        await self._show_agent(key)
+        log.info("Stopped %s: %s", name, "no" if failed else "yes")
+        if failed and still_on_it:              # the one thing worth saying
+            self._run_light_task(self._speak_classic(f"I couldn't stop {name}. You can in Junto.", tint="failed"))
+
+    async def _stop_tool(self, provider: DuplexProvider, call_id: str, agent: str) -> None:
+        """The voice model understood it as stopping an agent: "tell Codex to stop"."""
+        tasks = self._tasks_out()
+        if agent.strip():
+            known = self.junto.find_agent(agent) or {}
+            wanted = {agent.strip().lower(), str(known.get("handle", "")).lower(), str(known.get("name", "")).lower()} - {""}
+            tasks = {key: task for key, task in tasks.items() if key in wanted or task[0].lower() in wanted}
+        if len(tasks) == 1:
+            await self._fall_silent()           # it worked: nothing to say
+            await self._stop_task(next(iter(tasks)))
+        elif tasks:
+            await provider.send_tool_result(call_id, "stop_task", "NOT STOPPED yet. Ask in a few words which one: "
+                                            + " or ".join(name for name, _at in tasks.values()) + "?")
+        elif agent.strip():
+            await provider.send_tool_result(call_id, "stop_task", f"T2 hasn't given {agent.strip()} anything that's still running.")
+        else:
+            self._hush_the_rest(provider)       # (told to say nothing, it said "No response")
+            await provider.send_tool_result(call_id, "stop_task", "Nothing is running.")
+
     async def _deliver_answer(self, provider: DuplexProvider, call_id: str, tool_name: str,
                               result: str, aloud: str = "", tint: str = "done", asked_at: float = 0.0) -> bool:
         """Give the voice model an agent's answer to read. If it dropped the request or stays
         silent, Core reads the answer itself (`aloud`, if that's worded differently), so it is always heard
         once. True if the model read it."""
         await self._answers_turn(provider, asked_at)
+        self._hush = self._hush_next = False
         if self._provider is not provider:       # the conversation ended meanwhile
             self._answer_afterwards(aloud or result, tint=tint)
             return False
@@ -1819,11 +1963,12 @@ class T2DeviceSession:
                 dot_started = await self._start_strip(dot, key) if dot_strip else None
                 if dot_req:
                     self._voice_targets[key] = JuntoClient.identify(dot)[0]
+                    self._asked[key] = (self._voice_targets[key], self.cfg.junto.agent_name, time.monotonic())
                 try:
                     result = await self.junto.ask_team(coding, dot_req, on_progress=team_progress)
-                except BaseException:
+                except BaseException as e:
                     if dot_started is not None:
-                        await self._finish_strip(dot, dot_started, "failed")
+                        await self._finish_strip(dot, dot_started, how_it_ended(e))
                     if not dot_req and coder_started is not None and self._agents_working.get(coder) == coder_started:
                         self._forget_working(coder)
                         await self._finish_strip(coder, coder_started, "failed")
@@ -1839,7 +1984,7 @@ class T2DeviceSession:
                 if self._provider is provider and dot_req:
                     await self._deliver_answer(provider, call_id, tool_name, result, asked_at=asked_at)
                 elif self._provider is provider:
-                    await provider.send_tool_result(call_id, tool_name, result)
+                    await self._confirm(provider, call_id, tool_name, result)
                 elif dot_req:                    # The conversation ended while Dot worked
                     self._answer_afterwards(result, chime=not dot_strip)
                 return
@@ -1859,7 +2004,7 @@ class T2DeviceSession:
                 done = {"night": "The night light is on.",
                         "on": "The lights are back to the normal glow.",
                         "off": "The lights are fading out." if gentle else "The lights are off."}[fw_mode]
-                await provider.send_tool_result(call_id, tool_name, done)
+                await self._confirm(provider, call_id, tool_name, done)
                 return
 
             # 0b. "Brightness to max" / "dim the lights": T2 saves it, still within its power cap
@@ -1872,8 +2017,8 @@ class T2DeviceSession:
                     cmd["until"] = int(next_morning().timestamp())
                 await self.send_json(cmd)
                 log.info("Brightness set to %d%%%s by voice", pct, " until morning" if tonight else "")
-                await provider.send_tool_result(
-                    call_id, tool_name, f"Light brightness set to {pct} percent"
+                await self._confirm(
+                    provider, call_id, tool_name, f"Light brightness set to {pct} percent"
                     + (" until morning, then it goes back to normal." if tonight else "."))
                 return
 
@@ -1897,11 +2042,15 @@ class T2DeviceSession:
                 await self._handle_record_wake_request(provider, call_id, tool_name)
                 return
 
+            if tool_name == "stop_task":
+                await self._stop_tool(provider, call_id, str((tool_args or {}).get("agent") or ""))
+                return
+
             # 1. Explicit local tool call from Gemini Live
             if tool_name and tool_name != "ask_agent" and not to_junto:
                 res = await self._exec_named_skill(tool_name, tool_args)
                 await self.apply_skill_result(res)
-                await provider.send_tool_result(call_id, tool_name, res.reply)
+                await (self._confirm if tool_name in COMMAND_TOOLS else provider_result)(provider, call_id, tool_name, res.reply)
                 return
 
             # 2. Extract request text (either explicit ask_agent arg or latest user transcript)
@@ -1975,6 +2124,7 @@ class T2DeviceSession:
                 log.info("Asking %s in Junto (%s)", target, "named" if named else "T2's default agent")
                 if not coding:
                     self._voice_targets[key] = JuntoClient.identify(agent_ref)[0]
+                    self._asked[key] = (self._voice_targets[key], target, time.monotonic())
                 if self._strip_slot(agent_ref) is not None:
                     # Strip-assigned: only its side cycles while it works.
                     show_ring = False
@@ -1990,13 +2140,13 @@ class T2DeviceSession:
                 try:
                     result = await (self.junto.ask_together(default, partner, request) if partner is not None
                                     else self.junto.ask_agent_dm(default, request, on_progress=on_progress))
-                except BaseException:
+                except BaseException as e:
                     if strip_started is not None:
                         agent_key = agent_ref.strip().lower()
                         if not coding or self._agents_working.get(agent_key) == strip_started:
                             if coding:
                                 self._forget_working(agent_key)
-                            await self._finish_strip(strip_agent, strip_started, "failed")
+                            await self._finish_strip(strip_agent, strip_started, how_it_ended(e))
                     raise
                 if isinstance(result, Kept):
                     if coding and strip_started is not None and self._agents_working.get(agent_ref.strip().lower()) == strip_started:
@@ -2024,6 +2174,7 @@ class T2DeviceSession:
                 log.info("Asking %s in Junto", self.cfg.junto.agent_name)
                 agent_ref = self.cfg.junto.agent_handle
                 self._voice_targets[key] = JuntoClient.identify(agent_ref)[0]
+                self._asked[key] = (self._voice_targets[key], target, time.monotonic())
                 if self._strip_slot(agent_ref) is not None:
                     show_ring = False
                     strip_agent = agent_ref
@@ -2033,15 +2184,16 @@ class T2DeviceSession:
                 self._junto_busy = True
                 try:
                     result = await self.junto.ask(request, on_progress=on_progress)
-                except BaseException:
+                except BaseException as e:
                     if strip_started is not None:
-                        await self._finish_strip(strip_agent, strip_started, "failed")
+                        await self._finish_strip(strip_agent, strip_started, how_it_ended(e))
                     raise
                 finally:
                     self._junto_busy = False
                 log.info("%s: %d characters to read out", self.cfg.junto.agent_name, len(result))
             else:
                 strip_agent = self.cfg.agent.name
+                self._asked[key] = (strip_agent.lower(), strip_agent, time.monotonic())
                 strip_started = await self._start_strip(strip_agent, key)
                 show_ring = strip_started is None
                 if show_ring:
@@ -2049,9 +2201,9 @@ class T2DeviceSession:
                 try:
                     self.agent.about_user = JuntoClient.agent_memory
                     result = await self.agent.ask(request, recent_turns=self.memory.turns, on_progress=on_progress)
-                except BaseException:
+                except BaseException as e:
                     if strip_started is not None:
-                        await self._finish_strip(strip_agent, strip_started, "failed")
+                        await self._finish_strip(strip_agent, strip_started, how_it_ended(e))
                     raise
             self._last_activity = time.monotonic()
 
@@ -2071,9 +2223,8 @@ class T2DeviceSession:
                                                 "Done. Result saved in quiet mode.")
             elif self._provider is provider and handed_off:
                 # It only took the task: the working animation runs until it pings T2
-                await provider.send_tool_result(call_id, tool_name or "ask_agent",
-                                                f"{result} (If you already told the user that it's being done, say nothing more. "
-                                                "Don't promise anything beyond this.)")
+                await self._confirm(provider, call_id, tool_name or "ask_agent",
+                                    f"{result} (Say only that it's on it, in two or three words, or nothing if you said so already.)")
             elif self._provider is provider:
                 if not strip_handled:
                     if inline_junto_reply:
@@ -2106,6 +2257,7 @@ class T2DeviceSession:
             self._ring_jobs.discard(key)
             self._strip_jobs.pop(key, None)
             self._voice_targets.pop(key, None)
+            self._asked.pop(key, None)
             self._active_jobs.pop(key, None)
             if self._job_session.pop(key, None) is self._provider and self._provider is not None:
                 self._last_activity = time.monotonic()
@@ -2169,8 +2321,8 @@ class T2DeviceSession:
             if self._elsewhere:
                 return
             if label.startswith(ROUTINE) and late_s < ROUTINE_LATE_S:
-                await self.junto.notebook_now()
-                routine = self.notebook.find_routine(label.removeprefix(ROUTINE))
+                await self.junto.routines_now()
+                routine = self.routines.find(label.removeprefix(ROUTINE))
                 if routine is not None:
                     if await self._run_alone(routine):
                         await self.send_json({"type": "reminder_done", "id": item})
@@ -2196,14 +2348,12 @@ class T2DeviceSession:
     async def _exec_named_skill(self, name: str, args: dict) -> SkillResult:
         if name == "get_weather":
             return await self.skills.get_weather(str(args.get("location") or ""), str(args.get("date") or ""), more=True)
-        if name in ("change_list", "read_list", "save_routine", "run_routine", "list_routines", "delete_routine"):
-            return await self._use_notebook(name, args)
+        if name in ("save_routine", "run_routine", "list_routines", "delete_routine"):
+            return await self._use_routines(name, args)
         if name == "do_not_disturb":
             return self.skills.set_quiet(args.get("on") is not False)
-        if name in ("play_sound", "change_timer") and not self._can_play:
+        if name == "change_timer" and not self._can_change_timers:
             return SkillResult(True, "NOT DONE: this T2's firmware is too old for that.")
-        if name == "play_sound":
-            return self.skills.play_sound(str(args.get("sound") or "off"), number(args.get("minutes")))
         if name == "change_timer":
             return self.schedule.change_timer(
                 str(args.get("label") or ""), action=str(args.get("action") or ""),
@@ -2234,25 +2384,19 @@ class T2DeviceSession:
             return res
         return SkillResult(False)
 
-    async def _use_notebook(self, name: str, args: dict) -> SkillResult:
-        """The user's lists and routines"""
-        book = self.notebook
-        await self.junto.notebook_now()             # they may have changed something in the app just now
+    async def _use_routines(self, name: str, args: dict) -> SkillResult:
+        """The user's routines"""
+        book = self.routines
+        await self.junto.routines_now()             # they may have changed something in the app just now
         cmds: list[dict] = []
-        if name == "read_list":
-            reply = book.read_list(str(args.get("list") or ""))
-        elif name == "change_list":
-            things = lambda key: [args[key]] if isinstance(args.get(key), str) else args.get(key) or []  # noqa: E731
-            reply = book.change_list(str(args.get("list") or ""), things("add"), things("remove"), things("check_off"),
-                                     args.get("clear") is True)
-        elif name == "list_routines":
-            reply = book.describe_routines()
-        elif name == "save_routine":
+        if name == "save_routine":
             return self._save_routine(args)
+        if name == "list_routines":
+            reply = book.describe()
         else:
-            entry = book.find_routine(str(args.get("name") or ""))
+            entry = book.find(str(args.get("name") or ""))
             if entry is None:
-                reply = f"There's no routine called {args.get('name') or 'that'}. {book.describe_routines()}"
+                reply = f"There's no routine called {args.get('name') or 'that'}. {book.describe()}"
             elif name == "run_routine":
                 log.info("Running the routine %r", entry["text"])
                 self._routine_steps = str(entry.get("steps", ""))
@@ -2261,13 +2405,13 @@ class T2DeviceSession:
             else:
                 cmds = self._unschedule(entry["text"])
                 if args.get("keep_name") is True:
-                    book.save_routine(entry["text"], str(entry.get("steps", "")))
+                    book.save(entry["text"], str(entry.get("steps", "")))
                     reply = f"The {entry['text']} routine doesn't start by itself anymore. Saying its name still works."
                 else:
-                    book.delete_routine(entry)
+                    book.delete(entry)
                     reply = f"Deleted the {entry['text']} routine."
         if book.changed:
-            self._run_light_task(self.junto.notebook_now(10.0))
+            self._run_light_task(self.junto.routines_now(10.0))
         return SkillResult(True, reply, device_cmds=cmds)
 
     def _unschedule(self, routine: str) -> list[dict]:
@@ -2279,7 +2423,7 @@ class T2DeviceSession:
         name, steps = routine_name(str(args.get("name") or "")), str(args.get("steps") or "").strip()
         if not name or not steps:
             return SkillResult(True, "NOT SAVED: ask what it should be called and what it should do.")
-        old = self.notebook.find_routine(name)
+        old = self.routines.find(name)
         name, when, cmds = old["text"] if old and old["text"].lower() == name.lower() else name, "", []
         if clock := str(args.get("time") or ""):
             if self.schedule is None:
@@ -2294,8 +2438,8 @@ class T2DeviceSession:
             when = str(old.get("when") or "")       # only what it does changed
         if cmds:
             cmds = self._unschedule(name) + cmds
-        name = self.notebook.save_routine(name, steps, when)
-        self._run_light_task(self.junto.notebook_now(10.0))
+        name = self.routines.save(name, steps, when)
+        self._run_light_task(self.junto.routines_now(10.0))
         log.info("Saved the routine %r%s", name, f", {when}" if when else "")
         return SkillResult(True, f"Saved the {name} routine. It starts when they say \"{name}\""
                                  f"{', and by itself ' + when if when else ''}.", device_cmds=cmds)
@@ -2477,7 +2621,7 @@ class T2DeviceSession:
     def _cut_reply(self) -> None:
         """T2 stopped playing: let the mic through again, and hold back what's left of this reply (the
         model sends a reply faster than it plays, so more of it may still be on its way)."""
-        self._play_end = 0.0
+        self._cut_talk()
         self._audio_gen += 1
         self._duck_at = 0.0
         if self._reply_open:
@@ -2586,8 +2730,7 @@ class T2DeviceSession:
                 log.info("T2 is plugged into a computer whose Core has it")
                 return                      # its next hello comes when it's back
             self._lights_return = "lights" in msg
-            self._can_play = "ambient" in msg
-            self.playing = str(msg.get("ambient") or "off")
+            self._can_change_timers = bool(msg.get("timer_change"))
             if msg.get("schedule"):
                 self.schedule = self.schedule or Schedule()
                 await self.send_time()
@@ -2604,14 +2747,12 @@ class T2DeviceSession:
             if returning:
                 log.info("Showing T2 what its agents are doing: %s", ", ".join(sorted(returning)))
 
-        elif t == "ambient":
-            self.playing = str(msg.get("sound") or "off")
-            left = int(number(msg.get("left_s")))
-            log.info("T2's sleep sound: %s%s", self.playing, f" for {spoken_duration(left)}" if left else "")
-
         elif t == "timers":
             if self.schedule is not None:
+                rang = any(item.ringing for item in self.schedule.items)
                 self.schedule.update(msg.get("items", []))
+                if rang or any(item.ringing for item in self.schedule.items):
+                    self._rang_at = time.monotonic()
                 kinds = collections.Counter(item.kind for item in self.schedule.items)
                 log.info("T2 has %s", ", ".join(f"{n} {kind}(s)" for kind, n in kinds.items()) or "no timers or alarms")
 

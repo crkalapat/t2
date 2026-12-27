@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .config import load_config
 from .junto import JuntoClient
-from .notebook import NOTEBOOK
+from .routines import ROUTINES
 from .server import run_server
 from .setup_ui import SetupHttpServer
 from .usb_bridge import UsbAutoConnector
@@ -64,7 +64,7 @@ def main() -> None:
 
     env_path = Path(args.config).expanduser().resolve().parent / ".env"
     JuntoClient.held_file = env_path.parent / "held-requests.json"
-    NOTEBOOK.use_file(env_path.parent / "notebook.json")
+    ROUTINES.use_file(env_path.parent / "routines.json")
     try:
         asyncio.run(_run_all(cfg, enable_usb=not args.no_usb, usb_port=args.usb_port, ui_port=args.ui_port, env_path=env_path))
     except KeyboardInterrupt:

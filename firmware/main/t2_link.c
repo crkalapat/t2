@@ -4,7 +4,6 @@
  */
 
 #include "t2_link.h"
-#include "t2_ambient.h"
 #include "t2_board.h"
 #include "t2_leds.h"
 #include "t2_state.h"
@@ -331,14 +330,13 @@ static void hello_json(char *buf, size_t len, bool elsewhere)
     snprintf(buf, len,
              "{\"type\":\"hello\",\"device\":\"t2\",\"firmware\":\"0.1.0\","
              "\"name\":\"%s\",\"sample_rate\":%d,\"mode\":\"%s\",\"transport\":\"%s\","
-             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true,\"lights\":\"%s\",\"ambient\":\"%s\"%s}",
+             "\"muted\":%s,\"volume\":%u,\"quiet\":%s,\"night\":%s,\"duck\":true,\"schedule\":true,\"timer_change\":true,\"lights\":\"%s\"%s}",
              cfg.device_name, T2_AUDIO_SAMPLE_RATE,
              cfg.voice_mode == T2_VOICE_DUPLEX ? "duplex" : "classic",
              t2_usb_link_is_active() && !elsewhere ? "usb" : "wifi",
              st.muted ? "true" : "false", st.volume_pct,
              st.quiet_mode ? "true" : "false", st.night_mode ? "true" : "false",
              lights == T2_LIGHT_OFF ? "off" : lights == T2_LIGHT_NIGHT ? "night" : "on",
-             t2_noise_name(t2_ambient_playing(NULL)),
              elsewhere ? ",\"elsewhere\":true" : "");
 }
 

@@ -36,9 +36,6 @@ WMO_CODES = {
     95: "thunderstorms", 96: "thunderstorms with hail", 99: "severe thunderstorms",
 }
 FORECAST_DAYS = 14
-# What T2 can play by itself (firmware/main/t2_noise.c), and what to say when it does
-SOUNDS = {"rain": "Here's some rain", "ocean": "Here's the ocean", "fire": "Here's a fire", "fan": "Here's a fan",
-          "white": "Here's some white noise", "pink": "Here's some pink noise", "brown": "Here's some brown noise", "off": ""}
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 _WEATHER = re.compile(r"\b(weather|temperature|forecast|how (?:hot|cold|warm) (?:is|will)|is it going to (?:rain|snow)|will it (?:rain|snow)|"
@@ -484,28 +481,6 @@ class LocalSkills:
             device_cmds=[{"type": "set_quiet", "quiet": quiet}],
         )
 
-    def play_sound(self, sound: str, minutes: float = 0) -> SkillResult:
-        if sound not in SOUNDS:
-            return SkillResult(True, "NOT PLAYING: T2 only has rain, ocean, fire, fan, white, pink and brown noise.")
-        cmd = {"type": "ambient", "sound": sound}
-        if sound == "off":
-            return SkillResult(True, "The sound is off.", device_cmds=[cmd])
-        seconds = max(0, min(24 * 3600, round(minutes * 60)))
-        if seconds:
-            cmd["seconds"] = seconds
-        return SkillResult(True, f"{SOUNDS[sound]}{f' for {spoken_duration(seconds)}' if seconds else ''}.", device_cmds=[cmd])
-
-    def _match_sound(self, t: str) -> SkillResult | None:
-        """"play rain sounds for an hour", "stop the white noise", for when no voice model sorts it out"""
-        m = re.search(r"\b(play|start|put on|turn on|stop|turn off|white noise for)\b.*?\b(rain|ocean|waves?|fire(?:place)?|fan|white|pink|brown)"
-                      r"(?: (?:sounds?|noise))\b|\b(stop|turn off) the (rain|ocean|waves|fire|noise|sounds?)\b", t)
-        if not m:
-            return None
-        if (m[1] or m[3]) in ("stop", "turn off"):
-            return self.play_sound("off")
-        sound = {"wave": "ocean", "waves": "ocean", "fireplace": "fire"}.get(m[2], m[2])
-        return self.play_sound(sound, (parse_duration_seconds(t) or 0) / 60)
-
     def set_night(self, night: bool) -> SkillResult:
         return SkillResult(
             True,
@@ -640,10 +615,6 @@ class LocalSkills:
             v = int(m_vol.group(1))
             percent = re.search(rf"\b{v}\s*(?:%|percent\b)", text.lower())
             return self.set_volume(v if percent or v > 10 else v * 10)      # "volume 5" is halfway
-
-        # Sleep sounds
-        if schedule is not None and (found := self._match_sound(t)):
-            return found
 
         # Quiet mode & Night mode
         if m := re.fullmatch(r"(?:please )?(?:turn |switch )?(on|off)? ?do not disturb(?: mode)?(?: (on|off))?", core):

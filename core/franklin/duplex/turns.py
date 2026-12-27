@@ -40,7 +40,7 @@ MAX_CLIP_S = 60.0
 ACK_AFTER_S = 1.2           # an agent takes a while: say so, unless it was quick
 # These answer in words meant for the user already. Asking the model to put them differently costs a second.
 SAYS_IT_ITSELF = {"set_timer", "cancel_timer", "list_timers", "set_alarm", "set_reminder", "set_volume",
-                  "set_brightness", "set_lights", "change_timer", "change_list", "read_list", "play_sound", "do_not_disturb"}
+                  "set_brightness", "set_lights", "change_timer", "do_not_disturb"}
 HOW_TO_WRITE = (
     "\n\nWhat you write is read aloud by a speech engine: plain sentences, no emoji, no lists, no stage directions. "
     "What the user said comes from a transcriber and can have wrong words that sound alike. When you call a tool, write "
@@ -126,7 +126,8 @@ class TurnsProvider(DuplexProvider):
         ctx = replace(ctx, talks_while_working=False)
         self._system = build_system_instructions(ctx) + HOW_TO_WRITE
         self._tools = tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents, ctx.coding_agent,
-                                        ctx.team_room, ctx.can_decide, talks_while_working=False)
+                                        ctx.team_room, ctx.can_decide, talks_while_working=False,
+                                        memory_files=ctx.memory_files)
         for role, text in ctx.history[-12:]:
             if text.strip() and (self._contents or role == "user"):
                 self._contents.append(_words("user" if role == "user" else "model", text.strip()))
