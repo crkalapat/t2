@@ -192,6 +192,7 @@ def test_a_soft_franklin_counts_even_when_silero_hears_no_speech(monkeypatch, sc
     monkeypatch.setattr(confirmer, "_run_oww", lambda pcm, hold_frames: score)
     monkeypatch.setattr(confirmer, "_run_sherpa", lambda pcm: pytest.fail("noise must not reach sherpa"))
     result = confirmer.verify(bytes(44800))
+    assert result.oww_score == score
     assert result.accepted is accepted and result.reason == ("oww" if accepted else "no_speech")
 
 
@@ -238,6 +239,7 @@ def test_ordinary_talking_makes_the_noisy_room_model_wake_less_easily(monkeypatc
 
 @pytest.mark.parametrize("scores,accepted", [
     ((0.995, 0.995), True), ((0.9999, 0.6), False), ((0.6, 0.9999), False), ((0.3, None), False),
+    ((float("nan"), 1.0), False), ((1.0, float("nan")), False), ((float("inf"), 1.0), False),
 ])
 def test_both_noisy_room_models_have_to_agree(monkeypatch, scores, accepted):
     import numpy as np
@@ -252,3 +254,29 @@ def test_both_noisy_room_models_have_to_agree(monkeypatch, scores, accepted):
     monkeypatch.setattr(confirmer, "_run_oww", lambda pcm, hold_frames: 0.0)
     monkeypatch.setattr(confirmer, "_run_sherpa", lambda pcm: False)
     assert confirmer.verify(bytes(32000)).accepted is accepted
+
+
+def test_corrupt_noisy_model_is_skipped(tmp_path):
+    import numpy as np
+    from franklin.wake_confirm import NOISY_NETS
+    from franklin.wake_net import WakeNet
+
+    model = tmp_path / NOISY_NETS[0]
+    model.write_bytes(b"T2MW")
+    assert not WakeConfirmer(WakeCfg(models_dir=str(tmp_path)))._noisy
+    header = struct.pack("<4sIIIIfII", b"T2MW", 2, 40, 64, 32, 0.9, 3, 0)
+    model.write_bytes(header + np.full(40, np.nan, dtype="<f4").tobytes())
+    with pytest.raises(ValueError, match="non-finite"):
+        WakeNet(model, np)
+
+
+@pytest.mark.parametrize("score,folder", [(0.94, "near_miss"), (0.1, "rejected")])
+def test_quiet_rejections_keep_the_word_score(monkeypatch, tmp_path, score, folder):
+    import numpy as np
+    confirmer = WakeConfirmer(WakeCfg(stage2_enabled=False, save_clips_dir=str(tmp_path)))
+    confirmer._np, confirmer.ready = np, True
+    monkeypatch.setattr(confirmer, "_run_silero_speech_ms", lambda pcm: 0)
+    monkeypatch.setattr(confirmer, "_run_oww", lambda pcm, hold_frames: score)
+    result = confirmer.verify(bytes(32000))
+    assert not result.accepted and result.oww_score == score
+    assert len(list((tmp_path / folder).glob(f"*_{int(score * 100):02d}.wav"))) == 1

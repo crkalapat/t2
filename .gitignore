@@ -41,6 +41,11 @@ PCB_REVIEW_ROUND_2.md
 
 # Wake-word training: the Mac build of the C detector, and Python caches
 firmware/tools/wakeword/host/harness
+# Training sets, recordings and checkpoints can contain or encode the owner's voice.
+*.npz
+*.wav
+*.bin.pt
+firmware/tools/wakeword/*.bin
 __pycache__/
 
 # ESP-IDF firmware build outputs

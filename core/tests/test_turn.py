@@ -63,9 +63,10 @@ def test_a_sentence_left_hanging_gets_longer_however_finished_it_sounded(words, 
 def test_the_real_ears_load_and_hear_nothing_in_silence():
     from pathlib import Path
     from franklin.wake_confirm import KWS_DIR_NAME, KWS_NET
-    if not (Path("models") / KWS_DIR_NAME).is_dir():
+    model = Path(__file__).resolve().parents[1] / "models" / KWS_DIR_NAME
+    if not model.is_dir():
         pytest.skip("needs the small speech model")
-    ears = LastWord(Path("models") / KWS_DIR_NAME, KWS_NET)
+    ears = LastWord(model, KWS_NET)
     assert ears.ready and ears.at_most(bytes(32000)) == 1.0 and ears.at_most(b"") == 1.0
 
 

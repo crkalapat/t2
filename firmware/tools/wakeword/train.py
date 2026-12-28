@@ -28,7 +28,9 @@ from gen import GROUPS  # noqa: E402
 TRAIN = ["pos_train", "neg_tts", "neg_noise", "neg_esc", "neg_speech", "pos_mac", "neg_mac", "pos_real", "neg_real"]
 STREAMS = ["neg_noise_eval", "neg_esc_eval", "neg_speech_eval"]       # false wakes an hour
 POS_EVAL = ["pos_eval", "pos_mac_eval", "pos_real_eval"]             # unheard Piper speakers, Mac voices, days
+NEG_CLIPS = ["neg_mac_eval", "neg_real_eval"]                       # sound-alikes and rejected recordings
 MAYBE_HOLD = 3           # as in t2_neural_wake.c
+MAYBE_WAIT = 8           # 160 ms for a sure wake to take priority
 MAYBE_PER_HOUR = 120     # "maybe"s an hour of nonstop talking that Core may be asked to check (0.2 s each)
 REFRACTORY = 50          # network runs (1 s) after a wake before it can wake again, as on T2
 DW_K = 5
@@ -173,25 +175,44 @@ def run_points(clip, grp_mask):
     return frames[keep]
 
 
-def triggers(scores, pts, clip, thr, hold):
-    """T2's trigger rule over a stream of runs (reset at every clip boundary): `hold` runs in a row at
-    or over thr, then REFRACTORY runs of nothing. Returns the frame index of every wake."""
-    out = []
-    run = cool = 0
+def trigger_events(scores, pts, clip, thr, hold, maybe=0.0):
+    """Yield (frame, firmware hit code) for the normal, non-eager detector."""
+    run = cool = soft = wait = 0
     last_clip = -1
     above = scores >= thr
+    lower = scores >= maybe if maybe else None
     c_of = clip[pts]
     for i in range(len(pts)):
         if c_of[i] != last_clip:
-            last_clip, run, cool = c_of[i], 0, 0
+            last_clip = c_of[i]
+            run = cool = soft = wait = 0
         if cool:
             cool -= 1
-            continue
-        run = run + 1 if above[i] else 0
-        if run >= hold:
-            out.append(pts[i])
-            run, cool = 0, REFRACTORY
-    return np.array(out, np.int64)
+            if cool:
+                continue
+            # Firmware starts counting soft hits on the last cooldown step.
+        else:
+            run = run + 1 if above[i] else 0
+            if run >= hold:
+                yield pts[i], 1
+                run = soft = wait = 0
+                cool = REFRACTORY
+                continue
+        if lower is not None:
+            soft = soft + 1 if lower[i] else 0
+            if wait:
+                wait -= 1
+                if not wait:
+                    yield pts[i], 2
+                    run = soft = 0
+                    cool = REFRACTORY
+            elif soft >= MAYBE_HOLD:
+                wait = MAYBE_WAIT
+
+
+def triggers(scores, pts, clip, thr, hold):
+    """Sweep a single threshold before selecting the lower one."""
+    return np.fromiter((f for f, _ in trigger_events(scores, pts, clip, thr, hold)), np.int64)
 
 
 def load(paths):
@@ -222,6 +243,8 @@ def main():
     ap.add_argument("--eval-only", action="store_true", help="only measure --init, and export it again unless OUT is -")
     ap.add_argument("--qat-rounds", type=int, default=2, help="last rounds trained through int8 rounding")
     args = ap.parse_args()
+    if args.eval_only and not args.init:
+        ap.error("--eval-only requires a trained checkpoint via --init")
     if not 8 <= args.hidden <= 128:
         ap.error("T2 accepts between 8 and 128 hidden channels")
     torch.manual_seed(0)
@@ -235,14 +258,17 @@ def main():
     neg_idx = np.flatnonzero(in_train & (lab == 0))
     print(f"{len(mel) / 360000:.1f} h of frames; train windows: {len(pos_idx)} wake, {len(neg_idx)} other", flush=True)
 
-    samp = mel[rng.choice(np.flatnonzero(in_train), 200000)].astype(np.float32)
-    net = Net(args.hidden, samp.mean(0).astype(np.float32), (samp.std(0) + 1e-3).astype(np.float32))
-    dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     if args.init:
-        net.load_state_dict(torch.load(args.init, map_location="cpu"))
+        # Normalization comes from the checkpoint. Evaluation may have no training rows.
+        net = Net(args.hidden, np.zeros(N_MELS, np.float32), np.ones(N_MELS, np.float32))
+        net.load_state_dict(torch.load(args.init, map_location="cpu", weights_only=True))
+    else:
+        samp = mel[rng.choice(np.flatnonzero(in_train), 200000)].astype(np.float32)
+        net = Net(args.hidden, samp.mean(0).astype(np.float32), (samp.std(0) + 1e-3).astype(np.float32))
     if args.eval_only:
         net.eval()
         return evaluate(quantized_layers(net), mel, lab, grp, clip, "" if args.out == "-" else args.out, args.hidden)
+    dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     net.to(dev)
     mu_cpu = net.mu.detach().cpu()
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -307,11 +333,13 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
     sound, and sound-alike clips (Mac voices) that wake it."""
     gid = {g: i for i, g in enumerate(GROUPS)}
     res, hours = {}, {}
-    for g in POS_EVAL + STREAMS + ["neg_mac_eval"]:
+    for g in POS_EVAL + STREAMS + NEG_CLIPS:
         pts = run_points(clip, grp == gid[g])
         if len(pts) == 0:
             continue
         sc = np.concatenate([q_scores(ql, windows(mel, pts[i:i + 8192])) for i in range(0, len(pts), 8192)])
+        if not np.isfinite(sc).all():
+            raise ValueError(f"Non-finite scores on {g}, cannot evaluate this model")
         res[g] = (pts, sc)
         hours[g] = (grp == gid[g]).sum() / 360000
     first_pos = {}
@@ -338,7 +366,7 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
 
     print("\nheld out: " + ", ".join(f"{g} {h:.1f} h" for g, h in hours.items()))
     print("thr  hold | caught: Piper  Mac  real | median after word end | false wakes/h: noise  ESC  speech | "
-          "Mac sound-alikes that woke it")
+          "negative clips triggered: Mac  real")
     best, maybe = None, 0.0
     for hold in (2, 3, 4):
         for thr in (0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
@@ -346,16 +374,19 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
             cm, lat_m = caught("pos_mac_eval", thr, hold)
             cr, lat_r = caught("pos_real_eval", thr, hold)
             fw = {g: (len(triggers(res[g][1], res[g][0], clip, thr, hold)) / hours[g] if g in res else float("nan")) for g in STREAMS}
-            sa = ""
-            if "neg_mac_eval" in res:
-                pts, sc = res["neg_mac_eval"]
+            counts = []
+            for g in NEG_CLIPS:
+                if g not in res:
+                    counts.append("-")
+                    continue
+                pts, sc = res[g]
                 woke = len(np.unique(clip[triggers(sc, pts, clip, thr, hold)]))
-                sa = f"{woke / len(np.unique(clip[pts])) * 100:5.1f}%"
+                counts.append(f"{woke}/{len(np.unique(clip[pts]))}")
             lat = lat_p + lat_m + lat_r
             print(f"{thr:.2f}  {hold}    |        {cp:5.1f}%  {cm:5.1f}% {cr:5.1f}% | {np.median(lat) if lat else float('nan'):5.0f} ms"
-                  f"              | {fw['neg_noise_eval']:6.1f} {fw['neg_esc_eval']:5.1f} {fw['neg_speech_eval']:6.1f}  | {sa}",
+                  f"              | {fw['neg_noise_eval']:6.1f} {fw['neg_esc_eval']:5.1f} {fw['neg_speech_eval']:6.1f}  | {'  '.join(counts)}",
                   flush=True)
-            if hold == MAYBE_HOLD and not maybe and max(fw.values()) <= MAYBE_PER_HOUR:
+            if hold == MAYBE_HOLD and not maybe and max(fw[g] for g in STREAMS if g in res) <= MAYBE_PER_HOUR:
                 maybe = thr                                      # the lowest one that's quiet enough
             score = np.nansum([cp, cm, cr])
             if sum(fw[g] for g in STREAMS if g in res) <= 3.0 and (best is None or score > best[0]):
@@ -366,7 +397,8 @@ def evaluate(ql, mel, lab, grp, clip, out, hidden):
         best = (0, 0.9, 4)
         print("nothing stays under 3 false wakes/h; exporting the strictest setting")
     _, thr, hold = best
-    export_t2mw(ql, out, hidden, thr, hold, maybe if maybe < thr else 0.0)
+    maybe = maybe if maybe < thr else 0.0
+    export_t2mw(ql, out, hidden, thr, hold, maybe)
     print(f"\nexported {out}: threshold {thr}, {hold} in a row; maybe from {maybe}")
 
 

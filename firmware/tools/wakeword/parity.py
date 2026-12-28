@@ -6,21 +6,23 @@ Runs the same audio (a macOS voice saying "Franklin" in some noise) through feat
 and through the C, and compares every network run's score.
 """
 import os
+from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 
 import numpy as np
 
-from features import EVAL_STRIDE, N_FRAMES, log_mel
-from train import N_BLOCKS, T_OUT, q_scores, triggers
-import struct
+from features import EVAL_STRIDE, N_FRAMES, N_MELS, log_mel
+from train import N_BLOCKS, T_OUT, q_scores, trigger_events
 
 
 def load_t2mw(path):
-    b = open(path, "rb").read()
-    magic, ver, n_mels, n_frames, ch, thr, hold, _ = struct.unpack_from("<4sIIIIfII", b, 0)
-    assert magic == b"T2MW" and ver == 2
+    b = Path(path).read_bytes()
+    magic, ver, n_mels, n_frames, ch, thr, hold, maybe = struct.unpack_from("<4sIIIIfII", b, 0)
+    if (magic, ver, n_mels, n_frames) != (b"T2MW", 2, N_MELS, N_FRAMES) or not 8 <= ch <= 128:
+        raise ValueError("Expected a version 2 T2 wake model")
     o = 32
 
     def take(n, dt):
@@ -35,13 +37,14 @@ def load_t2mw(path):
         q = take(ch * n_in, np.int8).reshape(ch, n_in)
         out[name] = (q, take(ch, "<f4"), take(ch, "<f4"))
     out["head"] = (take(T_OUT * ch, "<f4"), take(1, "<f4")[0])
-    assert o == len(b), "trailing bytes"
-    return out, thr, hold
+    if o != len(b):
+        raise ValueError("Unexpected trailing bytes in T2 wake model")
+    return out, thr, hold or 3, np.float32(maybe / 10000)
 
 
 def main():
     model = sys.argv[1]
-    ql, thr, hold = load_t2mw(model)
+    ql, thr, hold, maybe = load_t2mw(model)
     with tempfile.TemporaryDirectory() as td:
         wav = os.path.join(td, "a.wav")
         subprocess.run(["say", "-v", "Samantha", "-o", wav, "--file-format=WAVE", "--data-format=LEI16@16000",
@@ -69,10 +72,10 @@ def main():
     if not len(pts) or not np.array_equal(actual_frames, pts):
         sys.exit(f"Inference frames differ: expected {len(pts)} runs, received {len(rows)}")
     cs = np.array([float(value) for _, value, _ in rows])
-    actual_hits = [int(frame) for frame, _, hit in rows if int(hit)]
-    expected_hits = triggers(py, pts, np.zeros(len(mel), dtype=int), thr, hold)
-    if not np.array_equal(actual_hits, expected_hits):
-        sys.exit(f"Trigger frames differ: C {actual_hits}, Python {expected_hits.tolist()}")
+    actual_hits = [(int(frame), int(hit)) for frame, _, hit in rows if int(hit)]
+    expected_hits = list(trigger_events(py, pts, np.zeros(len(mel), dtype=int), thr, hold, maybe))
+    if actual_hits != expected_hits:
+        sys.exit(f"Trigger events differ: C {actual_hits}, Python {expected_hits}")
     d = np.abs(cs - py)
     print(f"{len(pts)} runs compared; max |C - Python| = {d.max():.2e}, mean {d.mean():.2e}")
     i = np.argmax(d)

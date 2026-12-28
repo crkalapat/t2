@@ -11,7 +11,7 @@ Native C firmware rebuilt from scratch for the **T2 v2.0 EVT PCB** (`ESP32-S3-WR
 - **USB-C CC Power-Budget Enforcement:** Samples `CC1`/`CC2` (`GPIO4`/`GPIO5`, ADC1) at boot to cap LED current (120 mA on default 500 mA USB; 240 mA safe / 360 mA high-power on 1.5 A / 3 A USB-C) and amplifier volume so U13 stays ≥ 4.55 V.
 - **Hardware Privacy Mute (`SW2` / `GPIO40`):** Senses the hardware flip-flop that physically cuts `MIC_VDD` and lights `LED1`.
 - **2-Stage Wake Word Engine (`t2_wake.c`, `t2_neural_wake.c`, Core `wake_confirm.py`):**
-  - **Stage 1 (on ESP32-S3):** VADNet-gated ESP-SR MultiNet7 with a 320 ms pre-speech ring buffer & 9 `"Franklin"`/mumbled forms (eliminates MultiNet's 6 s boundary reset bug) running in parallel with a native INT8 streaming DS-CNN (`t2_neural_wake.c`, loads `/storage/franklin_mww.bin` exported by `firmware/tools/train_franklin_s3.py`).
+  - **Stage 1 (on ESP32-S3)** runs VADNet-gated ESP-SR MultiNet7 with a 320 ms pre-speech ring buffer and nine forms of "Franklin" alongside a streaming DS-CNN. The neural detector loads `/storage/franklin_mww.bin` exported by [the wake-word trainer](tools/wakeword/README.md). If mounting storage fails, the device leaves that partition intact and can still use MultiNet when available.
   - **Stage 2 (in Franklin Core):** verifies T2's 1.4 s post-AEC preroll in ~20 ms using v1's battle-tested Nov 24 `franklin.onnx` + `sherpa-onnx` KWS + `silero_vad.onnx`, rejecting false wakes (`wake_reject`) before any billed GPT-Live/Gemini session opens.
 
 ## Building & Flashing

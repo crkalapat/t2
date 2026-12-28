@@ -281,12 +281,12 @@ class WakeConfirmer:
         if quiet and oww_score < max(QUIET_OWW_THRESHOLD, self.cfg.oww_threshold):
             ms = (time.monotonic() - t0) * 1000.0
             res = WakeConfirmResult(
-                accepted=False, speech_ms=speech_ms, elapsed_ms=ms, reason="no_speech",
+                accepted=False, oww_score=oww_score, speech_ms=speech_ms, elapsed_ms=ms, reason="no_speech",
             )
             log.info("Stage-2 REJECTED (no speech: %d ms < %d ms, %.0f ms)",
                      speech_ms, self.cfg.speech_min_ms, ms)
             if self.cfg.save_clips_dir:
-                self._save_clip(pcm16_bytes, False, 0.0, folder="rejected")
+                self._save_clip(pcm16_bytes, False, oww_score)
             return res
 
         # 2. Custom Nov 24 openWakeWord "franklin.onnx"
@@ -309,7 +309,9 @@ class WakeConfirmer:
             needed = (CHATTER_THRESHOLD_ALONE if alone else CHATTER_THRESHOLD) if chatter else usual
             noisy = 1.0
             for net in self._noisy:
-                noisy = min(noisy, net.score(pcm_i16))
+                score = net.score(pcm_i16)
+                # min(1.0, NaN) is 1.0, which would count a failed inference as agreement.
+                noisy = min(noisy, score) if 0.0 <= score <= 1.0 else 0.0
                 if noisy < CHATTER_NOISY_MAX:
                     break                       # that's a no, whatever the other one says
             accepted = noisy >= needed
@@ -327,8 +329,7 @@ class WakeConfirmer:
         # Optional real-room clip harvesting for training future on-device T2 neural models
         # (other rejections go to "rejected", kept apart from the near misses used in training)
         if self.cfg.save_clips_dir:
-            folder = "pos" if accepted else ("near_miss" if oww_score >= 0.25 else "rejected")
-            self._save_clip(pcm16_bytes, accepted, oww_score, folder=folder)
+            self._save_clip(pcm16_bytes, accepted, oww_score)
 
         return WakeConfirmResult(
             accepted=accepted,
@@ -342,7 +343,8 @@ class WakeConfirmer:
     def _save_clip(self, pcm16_bytes: bytes, accepted: bool, score: float,
                    folder: str | None = None) -> None:
         try:
-            d = Path(self.cfg.save_clips_dir).expanduser() / (folder or ("pos" if accepted else "near_miss"))
+            category = "pos" if accepted else ("near_miss" if score >= 0.25 else "rejected")
+            d = Path(self.cfg.save_clips_dir).expanduser() / (folder or category)
             d.mkdir(parents=True, exist_ok=True)
             name = f"{time.strftime('%Y%m%d-%H%M%S')}_{time.time_ns()}_{int(score * 100):02d}.wav"
             (d / name).write_bytes(pcm16_to_wav(pcm16_bytes, RATE))

@@ -14,6 +14,7 @@ or the slower MultiNet catches the word, T2 sends the last 1.4 s to Franklin Cor
 | `gen_real.py` | Turns the real "Franklin"s Core saved into training data, and holds some days out to measure on |
 | `train.py` | Trains the network, exports it as int8, and measures it on held-out sets the way T2 runs it |
 | `parity.py` | Runs the same audio through the C (built for the Mac) and the Python and compares every score |
+| `check_training.py` | Checks the trainer and the C detector offline with synthetic data and a temporary model |
 | `host/` | `harness.c` and stub ESP-IDF headers, to build `t2_neural_wake.c` on a Mac |
 
 ## Making it
@@ -31,6 +32,7 @@ $D/.venv/bin/python train.py $D/t2_data.npz franklin_mww.bin
 
 clang -O2 -I host/stubs -I ../../main -o host/harness host/harness.c ../../main/t2_neural_wake.c -lm
 $D/.venv/bin/python parity.py franklin_mww.bin
+$D/.venv/bin/python check_training.py -v
 ```
 
 T2 improves most from being used. With `[wake] save_clips_dir` set, Core keeps the 1.4 s around every wake;
@@ -75,8 +77,17 @@ The file carries two thresholds. Over the higher one T2 lights up at once; over 
 stays dark and asks Core first. `train.py` sets the lower one to about 120 checks an hour of nonstop talking.
 
 dev-clean is trained on and test-clean only measured; every 9th Piper speaker and ESC-50 fold 5 are held
-out too. `train.py` picks the threshold and the number of runs in a row that catch the most held-out
-"Franklin"s at under 3 false wakes an hour, and writes them into the file.
+out too. `train.py` uses these sets to select the threshold and hold count. The target is at most
+3 false wakes per hour summed across the available background streams. If no setting meets the
+target, the trainer warns and exports the strictest setting. Use separate recordings for an
+independent test of a selected model.
+
+The table counts triggered Mac sound-alikes and real rejected clips separately. These are selected
+clips without a known listening duration, so neither count contributes to wakes per hour.
+The sweep tests one threshold at a time. `parity.py` checks the exported pair together, including
+the 160 ms wait for a stronger hit, the hit type and the cooldown. A request to Core is not a
+confirmed wake. To measure a saved checkpoint without writing a new model, pass `-` for the
+output and use `--eval-only --init MODEL.bin.pt` with the original hidden size.
 
 ## Putting it on T2
 

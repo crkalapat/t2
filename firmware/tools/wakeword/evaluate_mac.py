@@ -78,7 +78,7 @@ def main():
     clips = {(v, p): say(p, v) for v in vs for p in PHRASES + NEAR}
     conds = ((-12, -70, "normal voice, quiet room"), (-24, -60, "quieter voice, some noise"), (-30, -50, "far, noisy room"))
     for path in sys.argv[1:]:
-        ql, thr0, hold0 = load_t2mw(path)
+        ql, thr0, hold0, _ = load_t2mw(path)
         print(f"\n{path}: the file's setting is {thr0:.2f} x {hold0}", flush=True)
         rng = np.random.default_rng(0)
         sc = {c[2]: {k: scores(ql, x, rng, c[0], c[1]) for k, x in clips.items() if x is not None} for c in conds}

@@ -17,14 +17,18 @@ class WakeNet:
     def __init__(self, path: Path, np):
         self._np = np
         raw = path.read_bytes()
+        if len(raw) < 32:
+            raise ValueError(f"{path.name} has a truncated header")
         magic, version, mels, frames, ch, _thr, _hold, _maybe = struct.unpack_from("<4sIIIIfII", raw)
-        if magic != b"T2MW" or version != 2 or (mels, frames) != (MELS, FRAMES):
+        if magic != b"T2MW" or version != 2 or (mels, frames) != (MELS, FRAMES) or not 8 <= ch <= 128:
             raise ValueError(f"{path.name} isn't a wake-word model for this version")
         at = 32
 
         def take(n, dtype):
             nonlocal at
             out = np.frombuffer(raw, dtype, n, at)
+            if out.dtype.kind == "f" and not np.isfinite(out).all():
+                raise ValueError(f"{path.name} contains non-finite parameters")
             at += out.nbytes
             return out
 

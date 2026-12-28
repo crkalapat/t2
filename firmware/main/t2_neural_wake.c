@@ -438,7 +438,8 @@ esp_err_t t2_neural_wake_try_init(void)
         .base_path = "/storage",
         .partition_label = "storage",
         .max_files = 4,
-        .format_if_mount_failed = true,
+        /* A failed read must never erase the separately flashed wake model. */
+        .format_if_mount_failed = false,
     };
     esp_err_t err = esp_vfs_spiffs_register(&scfg);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
