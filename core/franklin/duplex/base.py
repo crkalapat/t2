@@ -187,6 +187,15 @@ class DuplexProvider(ABC):
     async def send_tool_result(self, call_id: str, tool_name: str, result_text: str) -> None:
         """Deliver a completed local skill or backend agent result to be spoken naturally."""
 
+    async def send_tool_update(self, call_id: str, tool_name: str, text: str) -> bool:
+        """Something to say about a request that's still running. False if this model can't be told anything until
+        it's done."""
+        return False
+
+    async def end_tool(self, call_id: str, tool_name: str) -> None:
+        """The request is done, and everything about it was in the updates."""
+        await self.send_tool_result(call_id, tool_name, "Done. The user has heard it all.")
+
     @abstractmethod
     async def close(self, reason: str = "client_close") -> None:
         """Cleanly terminate the billed realtime session."""

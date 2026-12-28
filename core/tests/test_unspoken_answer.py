@@ -35,6 +35,9 @@ class FakeProvider:
     async def send_progress(self, *a):
         pass
 
+    async def send_tool_update(self, *a):
+        return False
+
     async def close(self, reason=""):
         self.closed = reason
 

@@ -109,7 +109,7 @@ async def _ask_dot(monkeypatch, outcome):
     monkeypatch.setattr(JuntoClient, "enabled", True)
     session.voice_log.leave_out = lambda: None
 
-    async def ask(request, on_progress=None):
+    async def ask(request, on_progress=None, hears=None):
         session._last_activity = session._heard_words_at = time.monotonic() - 60     # a long wait
         session._play_end = time.monotonic() - 60
         session._model_replied = True

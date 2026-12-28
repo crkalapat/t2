@@ -38,7 +38,7 @@ def desk(monkeypatch):
     session.junto.default_agent = lambda: DOT
     session.junto.find_agent = lambda name: {"claude code": CLAUDE, "dot": DOT}.get(name.lower())
 
-    async def ask(agent, request, on_progress=None):
+    async def ask(agent, request, on_progress=None, hears=None):
         sent.append((agent["name"], request))
         return "On it."
     session.junto.ask_agent_dm = ask

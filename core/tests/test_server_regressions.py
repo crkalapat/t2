@@ -128,6 +128,9 @@ class FakeProvider:
     async def send_progress(self, call_id: str, text: str) -> None:
         return
 
+    async def send_tool_update(self, call_id: str, tool_name: str, text: str) -> bool:
+        return False
+
     async def interrupt(self) -> None:
         return
 
@@ -567,14 +570,14 @@ async def test_dot_reply_only_shows_completion_light_when_held(monkeypatch, tool
         agent = {"id": "a-dot", "handle": "dot", "name": "Dot", "kind": "dot"}
         session.junto.default_agent = lambda: agent
 
-        async def ask(agent, request, on_progress=None):
+        async def ask(agent, request, on_progress=None, hears=None):
             await on_progress("Waiting", 0.5)
             await session._sync_live_state(time.monotonic())
             assert session._state == ("idle" if assigned else "working")
             return "Friday at 8."
 
         session.junto.ask_agent_dm = ask
-        session.junto.ask = lambda request, on_progress=None: ask(agent, request, on_progress)
+        session.junto.ask = lambda request, on_progress=None, hears=None: ask(agent, request, on_progress)
         await session._handle_duplex_event(provider, DuplexEvent(
             kind="tool_call", call_id="call-1", tool_name=tool_name, tool_args={"request": "when?"},
         ), speaking_ref=[False])
@@ -611,7 +614,7 @@ async def test_an_agent_t2_stopped_waiting_for_keeps_its_light(monkeypatch):
     session.board = AgentBoard()
     provider = session._provider = FakeProvider()
 
-    async def ask(request, on_progress=None):
+    async def ask(request, on_progress=None, hears=None):
         session.board.start("dot", "Dot", "voice")
         return "Dot hasn't answered yet; it's still working on it."
 
@@ -651,7 +654,7 @@ async def test_dot_reply_after_conversation_closes_shows_completion_light(monkey
     provider = FakeProvider()
     session._provider = provider
 
-    async def ask(request, on_progress=None):
+    async def ask(request, on_progress=None, hears=None):
         await session._close_duplex("user_stop", enter_standby=False)
         return "Friday at 8."
 
@@ -727,7 +730,7 @@ async def test_assigned_coder_handoff_keeps_working_on_its_side(monkeypatch):
     session._provider = provider
     session.junto.default_agent = lambda: {"handle": "codex", "name": "Codex", "kind": "codex"}
 
-    async def ask(agent, request, on_progress=None):
+    async def ask(agent, request, on_progress=None, hears=None):
         assert session.ws.json_sent("strip_state")[-1] == {"type": "strip_state", "slot": 1, "state": "working"}
         await session._sync_live_state(time.monotonic())
         assert session._state == "idle"
@@ -761,7 +764,7 @@ async def test_a_coder_whose_task_waits_for_its_computer_does_not_look_busy(monk
     provider = session._provider = FakeProvider()
     session.junto.default_agent = lambda: {"handle": "codex", "name": "Codex", "kind": "codex"}
 
-    async def ask(agent, request, on_progress=None):
+    async def ask(agent, request, on_progress=None, hears=None):
         return Kept("Codex can't be reached yet.")
 
     async def classic(text, tint="none"): ...
@@ -793,7 +796,7 @@ async def test_assigned_team_agents_only_use_their_strips(monkeypatch, dot_reque
     session._provider = provider
     session._state = "listening"
 
-    async def ask_team(coding, dot, on_progress=None):
+    async def ask_team(coding, dot, on_progress=None, hears=None):
         await on_progress("Waiting", 0.5)
         await session._sync_live_state(time.monotonic())
         assert session._state == "idle"

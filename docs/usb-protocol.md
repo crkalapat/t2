@@ -254,7 +254,13 @@ because Core then owns the serial port; otherwise Junto talks to T2 directly wit
 Before asking a cloud agent (Claude, Duet, Grok Bot, Muse, Instinct), Core reads `GET /api/v1/agents/:id/chatgpt`. Its `reach` is
 `now` (listening), `wake` (Junto can wake it), `later` (it only looks in by itself) or `no`. For `later` Core doesn't wait; for the
 others it waits 30 seconds. After that T2 says so and Core keeps watching the chat for up to 6 hours. The answer then arrives on T2
-like any agent's note: a chime and a glow, read out when the user asks. An older Junto without `reach` is waited for as before.
+like any agent's note: a chime and a glow, read out when the user asks. If they asked less than 5 minutes ago, T2 reads it out
+right away. An older Junto without `reach` is waited for as before.
+
+An agent can say more than its answer. A message with `meta.ack` is its "on it" line: T2 passes it on and keeps waiting. For other
+messages Core checks `recent_runs` in `GET /api/v1/agents/:id`. While the agent still has an open run in that chat, a message of
+up to 160 characters is passed on the same way, and a longer one is read as the answer. Core then keeps looking until the run ends (3 minutes at most)
+and reads what else comes. Once the run has ended, nothing more is waited for. A Junto that doesn't say gets 2 seconds of quiet instead.
 
 ## Core and Junto: T2's history
 

@@ -458,6 +458,21 @@ class GeminiLiveProvider(DuplexProvider):
         if self._results_task is None:
             self._results_task = asyncio.create_task(self._send_results(called or 0.0))
 
+    async def send_tool_update(self, call_id: str, tool_name: str, text: str) -> bool:
+        # A call can have several responses. It says each one as soon as it isn't talking (tried 2026-12-28)
+        return await self._respond(call_id, tool_name, text, scheduling="WHEN_IDLE", willContinue=True)
+
+    async def end_tool(self, call_id: str, tool_name: str) -> None:
+        await self._respond(call_id, tool_name, "Done. The user has heard it all.", scheduling="SILENT")
+
+    async def _respond(self, call_id: str, tool_name: str, text: str, **how) -> bool:
+        if not self._ready or self._closing or not call_id:
+            return False
+        self._calls.pop(call_id, None)              # the results of others needn't wait for this one
+        await self._send({"toolResponse": {"functionResponses": [
+            {"id": call_id, "name": tool_name or "ask_agent", "response": {"result": text}, **how}]}})
+        return True
+
     async def _send_results(self, called: float) -> None:
         """It makes several calls a few hundredths of a second apart, and talks after each message with results. So
         wait a moment for more calls, and a little longer for the results of those."""

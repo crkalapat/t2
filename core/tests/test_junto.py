@@ -70,6 +70,37 @@ async def test_asks_the_dot_and_returns_its_new_replies(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_an_on_it_line_is_not_the_answer(monkeypatch):
+    """Junto's personal agents say they got it first. T2 keeps waiting for the answer, and says what they're doing."""
+    monkeypatch.setenv("JUNTO_TOKEN", "tok")
+    state = {"polls": 0, "posted": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v1/rooms":
+            return httpx.Response(200, json=[ROOM])
+        if request.method == "POST":
+            state["posted"] = json.loads(request.content)["body"]
+            return httpx.Response(201, json={"seq": 10, "id": "m-10"})
+        state["polls"] += 1
+        msgs = [{"seq": 10, "sender_type": "user", "body": state["posted"], "streaming": False}]
+        if state["polls"] >= 2:
+            msgs.append({"seq": 11, "sender_type": "agent", "sender_agent_id": "a-dot", "body": "On it, checking your calendar.",
+                         "streaming": False, "meta": {"ack": True}})
+        if state["polls"] >= 12:
+            msgs.append({"seq": 12, "sender_type": "agent", "sender_agent_id": "a-dot", "body": "Friday at 8.", "streaming": False, "meta": {}})
+        return httpx.Response(200, json=msgs)
+
+    labels: list[str] = []
+
+    async def progress(label: str, _: float) -> None:
+        labels.append(label)
+
+    client = JuntoClient(JuntoCfg(), transport=httpx.MockTransport(handler), poll_s=0.01, settle_s=0.03)
+    assert await client.ask("When is the show?", on_progress=progress) == "Friday at 8."
+    assert "dot: On it, checking your calendar." in labels
+
+
+@pytest.mark.asyncio
 async def test_times_out_without_a_reply(monkeypatch):
     monkeypatch.setenv("JUNTO_TOKEN", "tok")
     transport, _ = _hub(10**9, [])
