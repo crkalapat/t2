@@ -45,10 +45,13 @@ class WakeConfirmResult:
 
 # In noise: how sure the networks trained on it (128 channels) have to be, when T2 heard the name too. Two of them
 # vote and the less sure one counts: the second was trained further on what the first took for "Franklin", mostly the
-# user's own everyday talking. At 0.99 each, on recordings the second never saw, they turned down all 74 clips of
-# talking (the first alone took "the T2 enclosure"), let through 2 false wakes in 3.7 h of nonstop speech, and took
-# 90% of "Franklin"s with someone else talking at half the user's loudness and 70% with them just as loud. The first
-# alone, at 0.998, took 90% and 66%. Measure again and reset this whenever a network is trained again.
+# user's own everyday talking. This rule and 0.99 were picked as the best of 28 on the same recordings that gave these
+# numbers, so they flatter it: 2 false wakes in 3.7 h of nonstop speech, and 90% of "Franklin"s taken with someone else
+# talking at half the user's loudness, 70% with them just as loud (the first alone, at 0.998: 2, 90% and 66%).
+# On the talking T2 heard on a day kept out of training, it took none of 74 clips (the first alone: 1). But 25 more had
+# been left out as maybe a real "Franklin", partly by the first network's own score; with them it's 2 of 99 against 3,
+# hardly a difference. firmware/tools/wakeword/fair_test.py measures it on recordings nothing was picked on: use that,
+# and reset these whenever a network is trained again.
 NOISY_NETS = ("franklin_noisy.bin", "franklin_noisy_talk.bin")
 NOISY_THRESHOLD = 0.99
 NOISY_THRESHOLD_ALONE = 0.998       # with only the first

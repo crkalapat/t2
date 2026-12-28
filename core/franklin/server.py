@@ -67,6 +67,7 @@ READ_AHEAD_S = 8.0           # read-aloud audio T2 gets before it's due: it hold
 READ_HEARD_S = 1.5           # talked over sooner than this, what was being read counts as not heard
 UNANSWERED_S = 30            # how much of a request is kept in case the live model hangs up on it
 WAKE_RECORD_SECONDS = 30.0
+RECORD_RENEW_S = 30.0        # T2 stops recording by itself after 60 s unless Core asks again
 # Voice requests for a 30-second wake-word recording saved on the laptop (USB Link only).
 WAKE_RECORD_RE = re.compile(
     r"\b(?:record|collect|capture|make)\b.*\b(?:wake[- ]?words?|wake[- ]?word\s+"
@@ -385,6 +386,7 @@ class T2DeviceSession:
         self._recording_guard = False
         self._recording_active = False
         self._recording_buf = bytearray()
+        self.stop_recording = asyncio.Event()
 
         # What the user says while a wake is checked and the voice model connects
         self._opening = False
@@ -567,6 +569,69 @@ class T2DeviceSession:
                 await asyncio.sleep(0.7)  # keep discarding mic audio while the chime fades
             self._recording_guard = False
         return path
+
+    async def record_fair_test(self, seconds: float, cues: list[float], about: dict) -> Path:
+        """Record one part of the wake-word test (firmware/tools/wakeword/fair_test.py), with T2's wakes off.
+
+        T2 ticks at each of `cues` (seconds from the start), and the WAV gets a JSON file next to it that says where
+        in the audio those were. Setting `stop_recording` ends it early. Raises RuntimeError if there's no good recording.
+        """
+        if not self.is_usb or not self.cfg.wake.recordings_dir:
+            raise RuntimeError("T2 has to be plugged into this computer over USB")
+        if self.muted:
+            raise RuntimeError("T2 is muted")
+        if self._recording_guard or self._provider is not None or self._opening or self._pending_wake_active:
+            raise RuntimeError("T2 is busy: wait until its lights go off, then try again")
+        self._recording_guard, self._recording_active = True, False
+        self._recording_buf.clear()
+        self.stop_recording = asyncio.Event()
+        heard, left, problem = [], sorted(cues), ""
+        try:
+            await self.send_json({"type": "sound", "id": "tick"})
+            begin = time.monotonic()
+            renew = begin
+            while not self.stop_recording.is_set() and (now := time.monotonic()) - begin < seconds:
+                if now >= renew:
+                    renew = now + RECORD_RENEW_S
+                    ok = await self.send_json({"type": "record_ctrl", "recording": True, "seconds": 60})
+                    ok = ok and await self.send_json({"type": "stream_ctrl", "streaming": True})
+                    if not ok or not await self.set_state("listening"):     # lit, so everyone can see it's recording
+                        problem = "T2 was unplugged"
+                        break
+                    self._recording_active = True
+                if self.muted:
+                    problem = "T2 was muted"
+                    break
+                if left and now - begin >= left[0]:
+                    left.pop(0)
+                    heard.append(round(len(self._recording_buf) / 32000, 2))
+                    await self.send_json({"type": "sound", "id": "tick"})
+                until = min([renew, begin + seconds] + [begin + c for c in left[:1]])
+                try:
+                    await asyncio.wait_for(self.stop_recording.wait(), min(0.5, max(0.01, until - time.monotonic())))
+                except asyncio.TimeoutError:
+                    pass
+            took, got = time.monotonic() - begin, len(self._recording_buf) / 32000
+            if not problem and got < 0.9 * took - 1:
+                problem = f"Only {got:.0f} of {took:.0f} seconds arrived from T2"
+            if problem:
+                raise RuntimeError(problem)
+            folder = Path(self.cfg.wake.recordings_dir).expanduser() / "fair-test"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{about.get('kind', 'test')}.wav"
+            path.write_bytes(pcm16_to_wav(bytes(self._recording_buf), 16000))
+            path.with_suffix(".json").write_text(json.dumps({**about, "seconds": round(got, 1), "cues": heard}, indent=1))
+            log.info("Saved a part of the wake-word test: %s (%.0f s)", path.name, got)
+            return path
+        finally:
+            self._recording_active = False
+            await self.send_json({"type": "record_ctrl", "recording": False})
+            await self.send_json({"type": "stream_ctrl", "streaming": False})
+            await self.set_state("idle")
+            await self.send_json({"type": "sound", "id": "error" if problem else "done"})
+            await asyncio.sleep(0.7)
+            self._recording_buf.clear()
+            self._recording_guard = False
 
     async def _handle_record_wake_request(self, provider: DuplexProvider, call_id: str,
                                           tool_name: str) -> None:

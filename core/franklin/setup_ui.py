@@ -206,6 +206,7 @@ class SetupHttpServer:
         self.host = host
         self.port = port
         self.env_path = env_path            # None: choices last until Core restarts
+        self._test: asyncio.Task | None = None      # a part of the wake-word test being recorded
 
     @staticmethod
     def _response(status: str, ctype: str, payload: bytes) -> bytes:
@@ -388,6 +389,36 @@ class SetupHttpServer:
             if ok:
                 self.usb.note_config(data)
             return ok_json({"ok": ok})
+
+        # The wake-word test (firmware/tools/wakeword/fair_test.py). The audio stays on this computer.
+        if path == "/api/wake-test" and method == "GET":
+            test, sess = self._test, self.usb.active_session
+            if test is None:
+                return ok_json({"state": "none"})
+            if not test.done():
+                return ok_json({"state": "recording", "seconds": len(sess._recording_buf) / 32000 if sess else 0})
+            if test.cancelled() or test.exception():
+                return ok_json({"state": "failed", "error": "Stopped" if test.cancelled() else str(test.exception())})
+            return ok_json({"state": "saved", "file": str(test.result())})
+
+        if path == "/api/wake-test" and method == "POST":
+            sess = self.usb.active_session
+            if sess is None:
+                return ok_json({"ok": False, "error": "T2 isn't connected over USB"}, "503 Service Unavailable")
+            data = json.loads(body or b"{}")
+            if data.get("stop"):
+                sess.stop_recording.set()
+                return ok_json({"ok": True})
+            if self._test is not None and not self._test.done():
+                return ok_json({"ok": False, "error": "Already recording"}, "409 Conflict")
+            kind, seconds = data.get("kind"), float(data.get("seconds", 0))
+            cues = [float(c) for c in data.get("cues", [])]
+            if kind not in ("names", "talk") or not 0 < seconds <= 3600 or len(cues) > 100 \
+                    or not all(0 <= c < seconds for c in cues):
+                return ok_json({"ok": False, "error": "Unsupported test"}, "400 Bad Request")
+            about = {"kind": kind, "where": str(data.get("where", ""))[:80], "volume": sess.volume_pct}
+            self._test = asyncio.create_task(sess.record_fair_test(seconds, cues, about))
+            return ok_json({"ok": True})
 
         return ok_json({"error": "Not found"}, "404 Not Found")
 

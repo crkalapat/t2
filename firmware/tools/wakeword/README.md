@@ -14,6 +14,7 @@ or the slower MultiNet catches the word, T2 sends the last 1.4 s to Franklin Cor
 | `gen_real.py` | Turns the real "Franklin"s Core saved into training data, and holds some days out to measure on |
 | `train.py` | Trains the network, exports it as int8, and measures it on held-out sets the way T2 runs it |
 | `parity.py` | Runs the same audio through the C (built for the Mac) and the Python and compares every score |
+| `fair_test.py` | Records a test over USB that nothing is trained or tuned on, and says how often T2 and Core catch the name and wake by mistake |
 | `check_training.py` | Checks the trainer and the C detector offline with synthetic data and a temporary model |
 | `host/` | `harness.c` and stub ESP-IDF headers, to build `t2_neural_wake.c` on a Mac |
 
@@ -74,7 +75,8 @@ $D/.venv/bin/python train.py $D/t2_data.npz,$D/real.npz,$D/real_talk.npz talk.bi
 ```
 
 The file carries two thresholds. Over the higher one T2 lights up at once; over the lower one ("maybe") it
-stays dark and asks Core first. `train.py` sets the lower one to about 120 checks an hour of nonstop talking.
+stays dark and asks Core first. `train.py` sets the lower one to about 120 checks an hour of nonstop talking. (The
+model on T2 since 2026-12-23 has it set lower by hand, to 0.30: about 320 checks an hour.)
 
 dev-clean is trained on and test-clean only measured; every 9th Piper speaker and ESC-50 fold 5 are held
 out too. `train.py` uses these sets to select the threshold and hold count. The target is at most
@@ -88,6 +90,25 @@ The sweep tests one threshold at a time. `parity.py` checks the exported pair to
 the 160 ms wait for a stronger hit, the hit type and the cooldown. A request to Core is not a
 confirmed wake. To measure a saved checkpoint without writing a new model, pass `-` for the
 output and use `--eval-only --init MODEL.bin.pt` with the original hidden size.
+
+## How good is it really?
+
+Every number `train.py` prints is on recordings that also pick something, so it looks better than it is. Leaving out
+clips because of how a model scored them does the same: on 2026-12-26 that turned 2 mistakes in 99 clips into none in 74.
+For a number to believe, with T2 plugged into the Mac that runs Core:
+
+```bash
+P=../../../core/.venv/bin/python
+$P fair_test.py names --where "couch, quiet"            # say "Franklin" after each of T2's ten ticks
+$P fair_test.py names --where "across the room, quiet"
+$P fair_test.py names --where "couch, people talking"
+$P fair_test.py names --where "across the room, people talking"
+$P fair_test.py talk --minutes 60                       # talk near it without the name; Ctrl-C ends it early
+$P fair_test.py score --t2-model $D/spiffs_v4m3/franklin_mww.bin
+```
+
+T2 is lit while it records, and the recordings stay on the Mac. Tell whoever is in the room. Keep every part, also the
+bad ones, and never train on them. Once a setting has been picked with them, record new ones for the final number.
 
 ## Putting it on T2
 

@@ -73,6 +73,8 @@ def read(path):
 def load_clips(folders, kind):
     seen, out = set(), []
     for d in folders:
+        if "fair-test" in os.path.abspath(os.path.expanduser(d)).split(os.sep):
+            raise SystemExit(f"{d} is the test nothing may be trained on (fair_test.py)")
         for p in sorted(glob.glob(os.path.join(os.path.expanduser(d), kind, "*.wav"))):
             a = read(p)
             h = hashlib.md5(a.tobytes()).hexdigest()

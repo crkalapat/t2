@@ -109,7 +109,8 @@ Messages are JSON objects with a `type` field, identical on USB and Wi-Fi.
 `record_ctrl` (`{"recording": true, "seconds": 30}`) is accepted only in USB Link mode. While
 recording, T2 suppresses wake detection, barge-in, and VAD while continuing to stream clean
 16 kHz post-AEC audio; Core sends `{"recording": false}` when the clip is saved. It auto-closes
-if the USB link drops or the window expires.
+if the USB link drops or the window expires. T2 records for 60 s at most, so for the longer parts of the wake-word test
+(`firmware/tools/wakeword/fair_test.py`) Core sends it again every 30 s, which carries on without a gap.
 
 T2 sends `volume` (`{"pct": 85}`) when a button changes it, and after a `set_volume` it couldn't follow all the way,
 because the USB-C power it gets caps how loud it may be.
