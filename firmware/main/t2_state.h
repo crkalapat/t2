@@ -59,7 +59,8 @@ typedef struct {
     bool quiet_mode;            /* Hold finished background job results (green pulse) */
     bool night_mode;            /* Dim LEDs */
     bool wake_chime;            /* Play earcon on wake */
-    bool barge_in_voice;        /* Talking over T2 stops it (t2_talkover.h) */
+    bool barge_in_voice;        /* Anyone talking over T2 stops it (t2_talkover.h), not only its name.
+                                 * Off: it kept turning down for noises */
     bool high_power_ok;         /* Allow 24 mA/LED on 1.5A/3A USB-C (default false = 16 mA safe) */
     float mic_gain_db;          /* ES7210 mic PGA gain (default 24 dB) */
     float echo_gain_db;         /* ES7210 ch3 echo ref PGA gain (default 3 dB) */

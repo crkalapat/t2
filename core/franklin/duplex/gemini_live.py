@@ -322,6 +322,17 @@ def tool_declarations(agent_name: str, junto_agent: str = "", other_agents: list
     }]
 
 
+ENGLISH = ("\n\nThe user talks to you in English, often from across the room. If you seem to hear another language, or words that "
+           "make no sense here, you misheard: take it as the English request that sounds most like it and fits the conversation, "
+           "or if you can't tell, ask \"Sorry, say that again?\" Never answer the wrong words as if they were meant.")
+
+
+def names_to_know(ctx: SessionContext) -> list[str]:
+    """What the user says that no dictionary has."""
+    names = [ctx.assistant_name, "Junto", "T2", ctx.junto_agent, ctx.coding_agent, ctx.agent_name, *ctx.other_agents, ctx.team_room]
+    return list(dict.fromkeys(name.strip()[:60] for name in names if name and name.strip()))[:50]
+
+
 MORE_CALLS_S = 0.12      # after a tool call, for the next one it makes along with it
 TOGETHER_S = 0.5         # ...and for the results of those, so they go back together
 PATIENT_MS = 2800        # longer than Core ever waits (franklin/turn.py), so Core decides
@@ -382,14 +393,18 @@ class GeminiLiveProvider(DuplexProvider):
                         },
                     },
                     "systemInstruction": {
-                        "parts": [{"text": build_system_instructions(ctx)}]
+                        "parts": [{"text": build_system_instructions(ctx) + (ENGLISH if self.cfg.language.startswith("en") else "")}]
                     },
                     "tools": tool_declarations(ctx.agent_name, ctx.junto_agent, ctx.other_agents,
                                                ctx.coding_agent, ctx.team_room, ctx.can_decide,
                                                memory_files=ctx.memory_files),
                     # Transcribe the user: words, unlike mic level or T2's VAD, mean they were
                     # really talking. They only arrive once the user stops.
-                    "inputAudioTranscription": {},
+                    # The language and the names also steer what it understands: see tests/test_hearing.py
+                    "inputAudioTranscription": {
+                        **({"languageCodes": [self.cfg.language]} if self.cfg.language else {}),
+                        "customVocabulary": names_to_know(ctx),
+                    },
                     # Its default gives up on "the story of the, uh..." after about a second
                     "realtimeInputConfig": {
                         "automaticActivityDetection": {

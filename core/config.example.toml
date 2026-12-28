@@ -27,7 +27,8 @@ provider = "openai_live"
 linger_s = 6.0                       # close the duplex session this many seconds after T2 stops talking
 standby_s = 0.0                      # follow-up window without the wake word (0 = say "Franklin" again)
 max_session_s = 600.0
-mic_gain_db = 18.0                   # boost T2's quiet mic for the live model (soft-limited)
+# mic_gain_db = 18.0                 # a fixed boost for T2's quiet mic. Without it, Core brings your voice to one level
+talk_over = false                    # true: T2 also stops when anyone talks over it, but it turns down for noises too
 context_minutes = 10.0
 
 [duplex.openai_live]
@@ -41,6 +42,7 @@ ack_delay_ms = 400
 api_key_env = "GEMINI_API_KEY"
 model = "gemini-4-live"             # free tier (free-tier audio may be used to improve Google's products)
 voice = "en-us-cruz"                 # any id from GET /v1beta/voices?type=prebuilt (2,000+), e.g. en-us-cruz, kore, puck
+language = "en-US"                   # the language you speak to T2 in ("" = guess, which mistook a quiet question for Spanish)
 end_silence_ms = 1500                # pause before answering, when Core can't tell whether you're done (see README)
 
 # Direct agent backend: practically everything outside small instant skills

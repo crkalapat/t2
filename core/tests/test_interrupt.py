@@ -56,6 +56,7 @@ def _no_gain(monkeypatch):
 
 async def start(provider, confirmer=None):
     session = make_session(mode="duplex", wake_confirmer=confirmer or ImmediateConfirmer(), providers=[provider])
+    session.cfg.duplex.mic_gain_db = 18.0
     await session.handle_json({"type": "wake", "source": "button", "preroll_ms": 0})
     await eventually(lambda: session._provider is provider)
     return session
@@ -65,6 +66,7 @@ async def start(provider, confirmer=None):
 async def test_words_said_while_the_wake_is_checked_reach_the_model_in_order():
     provider, confirmer = Provider(connect_s=0.1), SlowConfirmer()
     session = make_session(mode="duplex", wake_confirmer=confirmer, providers=[provider])
+    session.cfg.duplex.mic_gain_db = 18.0
     await session.handle_json({"type": "wake", "source": "voice", "preroll_ms": 320})
     sent = [frame(n) for n in range(1, 31)]
     for pcm in sent[:10]:
@@ -398,6 +400,8 @@ async def test_only_a_t2_that_can_turn_down_is_listened_to(can_duck):
     confirmer = ImmediateConfirmer()
     confirmer.speech_over_reply = lambda: Listener(0.0)
     session = make_session(mode="duplex", wake_confirmer=confirmer)
+    session.cfg.duplex.mic_gain_db = 18.0
+    session.cfg.duplex.talk_over = True
     await session.handle_json({"type": "hello", "mode": "duplex", **({"duck": True} if can_duck else {})})
     assert (session._over_listener is not None) is can_duck
     await dispose(session)

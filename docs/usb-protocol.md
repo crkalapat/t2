@@ -118,15 +118,16 @@ because the USB-C power it gets caps how loud it may be.
 plays the rest of a reply. Core answers what the user had already said and then ends the conversation. Unmuting before
 that turns the microphone back on in the same conversation.
 
-`barge_in` means someone talked over T2 during a conversation. T2 finds that out by itself: it learns how
+`barge_in` means someone talked over T2 during a conversation. T2 only looks for that with the `barge4` setting on; it's off
+by default, because T2 turned itself down for every noise. Then T2 finds that out by itself: it learns how
 much of its own voice leaks into the mic, turns itself down 18 dB when the mic is louder than that, and
 stops if someone is still talking. It then ignores reply audio until Core answers with `audio_stop` (1.5 s
 at most), which marks the end of the old reply. Above 65% volume its own voice is too loud in the mics to tell,
 so only its name or Action stops it. (T2 holds the peaks of its voice down, because a distorting speaker can't be
 cancelled out, but that isn't enough at high volume.) `wake` with `barge_in: true` means T2 heard its name while
-talking: a voice one is only turned down until Core sends `wake_accept` (stop) or `wake_reject` (carry on).
+talking: it plays on until Core sends `wake_accept` (stop) or `wake_reject` (carry on).
 
-Core listens too, with a speech model, for people too quiet for T2 to notice over its own echo. When it may
+With `talk_over = true` Core listens too, with a speech model, for people too quiet for T2 to notice over its own echo. When it may
 have heard one it sends `duck` with `on: true`, and T2 turns itself down 18 dB until `on: false`, `audio_stop`
 or 1.5 s later. If the voice is still there, Core sends `audio_stop`. T2 says it can do this with `duck: true`
 in `hello`.

@@ -70,6 +70,7 @@ class GeminiLiveCfg:
     model: str = "gemini-4-live"
     voice: str = "en-us-cruz"
     end_silence_ms: int = 1500          # how long the user may pause before it counts as done talking
+    language: str = "en-US"             # what the user speaks ("" = let the model guess)
 
     @property
     def api_key(self) -> str:
@@ -83,9 +84,11 @@ class DuplexCfg:
     standby_s: float = 0.0
     max_session_s: float = 600.0
     context_minutes: float = 10.0
-    # T2's post-AEC mic reaches Core at about -50 dBFS for normal speech; the live models' own
-    # speech detectors miss much of that, so boost it (soft-limited) before sending
-    mic_gain_db: float = 18.0
+    # T2's post-AEC mic reaches Core at -45 to -60 dBFS, too quiet for the live models. None brings the user's
+    # voice to one level (audio_util.VoiceLevel); a number is a fixed boost
+    mic_gain_db: float | None = None
+    # Stop for anyone who talks over T2, not only for its name. Off: it turned T2 down for every noise (2026-12-28)
+    talk_over: bool = False
     openai_live: OpenAILiveCfg = field(default_factory=OpenAILiveCfg)
     gemini_live: GeminiLiveCfg = field(default_factory=GeminiLiveCfg)
 
@@ -212,7 +215,8 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
             standby_s=float(dp.get("standby_s", 0.0)),
             max_session_s=float(dp.get("max_session_s", 600.0)),
             context_minutes=float(dp.get("context_minutes", 10.0)),
-            mic_gain_db=float(dp.get("mic_gain_db", 18.0)),
+            mic_gain_db=float(dp["mic_gain_db"]) if "mic_gain_db" in dp else None,
+            talk_over=bool(dp.get("talk_over", False)),
             openai_live=OpenAILiveCfg(
                 api_key_env=oa.get("api_key_env", "OPENAI_API_KEY"),
                 url=oa.get("url", "wss://api.openai.com/v1/live/sessions"),
@@ -225,6 +229,7 @@ def load_config(path: str | Path | None = None) -> CoreConfig:
                 model=gm.get("model", "gemini-4-live"),
                 voice=gm.get("voice", "en-us-cruz"),
                 end_silence_ms=int(gm.get("end_silence_ms", 1500)),
+                language=str(gm.get("language", "en-US")).strip(),
             ),
         ),
         agent=AgentCfg(

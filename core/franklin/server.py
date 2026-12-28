@@ -37,7 +37,7 @@ from .routines import ROUTINES, routine_label, routine_name
 from .schedule import ROUTINE, ROUTINE_LATE_S, Schedule, day_mask, next_time, say_due, spoken_when
 from .notify_mcp import gist
 from .skills import LocalSkills, SkillResult, spoken_duration
-from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav
+from .audio_util import apply_gain_pcm16, pcm16_dbfs, pcm16_to_wav, VoiceLevel
 from .junto import Awaited, CODING_KINDS, Hears, JuntoClient, JuntoError, Kept, Told
 from .live_io import Resting
 from .remember import goal_changes, goal_request, keep_or_not, may_forget, may_save, suggestion_request
@@ -411,6 +411,7 @@ class T2DeviceSession:
         self._talked_s = 0.0                    # how much T2 has said since it connected
         self._over_false = 0                    # false alarms in this conversation
         self._room_db = -96.0                   # the room's noise, as T2 last reported it
+        self._voice_level = VoiceLevel()
         self._user_db: float | None = None      # how loud the user is in this conversation
         self._called_at = 0.0                   # the last "Franklin" said during a conversation
         self._audio_gen = 0                     # goes up when a reply is cut off, to stop sending it
@@ -1367,6 +1368,7 @@ class T2DeviceSession:
         self._cut_over()
         self._speech_at = 0.0
         self._user_db = None
+        self._voice_level = VoiceLevel()
         self._duck_at = self._over_rest_until = 0.0
         self._over_false = 0
         self._talk_over_buf.clear()
@@ -1605,7 +1607,7 @@ class T2DeviceSession:
         while self._opening_buf and self._provider is provider:
             more = bytes(self._opening_buf)
             self._opening_buf.clear()
-            await self._tell_model(apply_gain_pcm16(more, self.cfg.duplex.mic_gain_db))
+            await self._tell_model(self._louder(more))
         self._opening = False
         return True
 
@@ -2675,7 +2677,7 @@ class T2DeviceSession:
             return
         if ok and self._provider is not None:
             if preroll:
-                preroll = apply_gain_pcm16(preroll, self.cfg.duplex.mic_gain_db)
+                preroll = self._louder(preroll, start=True)
                 await self._provider.send_audio(preroll)
                 if self._turn is not None:
                     self._turn.before(preroll)
@@ -2683,7 +2685,7 @@ class T2DeviceSession:
             while self._opening_buf and self._provider is not None:
                 said = bytes(self._opening_buf)
                 self._opening_buf.clear()
-                await self._tell_model(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
+                await self._tell_model(self._louder(said))
             self._opening = False
             if self.muted:
                 await self._mic_off()           # they muted T2 while the conversation was opening
@@ -2815,7 +2817,7 @@ class T2DeviceSession:
             self._elsewhere = bool(msg.get("elsewhere", False))
             self._talked_s = 0.0
             self._over_listener = None
-            if msg.get("duck") and self.wake_confirmer and self.wake_confirmer.ready:
+            if self.cfg.duplex.talk_over and msg.get("duck") and self.wake_confirmer and self.wake_confirmer.ready:
                 self._over_listener = self.wake_confirmer.speech_over_reply()
             log.info("T2 hello: mode=%s vol=%d%% muted=%s quiet=%s stage2=%s",
                      self.mode, self.volume_pct, self.muted, self.quiet_mode,
@@ -3081,8 +3083,13 @@ class T2DeviceSession:
             else:
                 self._talk_over_buf.clear()
                 self._duck_at = 0.0
-                pcm16 = apply_gain_pcm16(pcm16, self.cfg.duplex.mic_gain_db)
-                await self._tell_model(pcm16)
+                await self._tell_model(self._louder(pcm16))
+
+    def _louder(self, pcm16: bytes, start: bool = False) -> bytes:
+        """T2's quiet mic, as loud as the voice model needs it. `start`: this has the "Franklin" that began it all."""
+        if self.cfg.duplex.mic_gain_db is not None:
+            return apply_gain_pcm16(pcm16, self.cfg.duplex.mic_gain_db)
+        return self._voice_level.start(pcm16) if start else self._voice_level.feed(pcm16)
 
     def _new_turn_watcher(self):
         make = getattr(self.wake_confirmer, "turn_watcher", None)
@@ -3124,7 +3131,7 @@ class T2DeviceSession:
             if said:
                 self._echo_sent_at = time.monotonic()
                 self._turn_clean = False
-                await self._tell_model(apply_gain_pcm16(said, self.cfg.duplex.mic_gain_db))
+                await self._tell_model(self._louder(said))
 
     async def _listen_over_reply(self, pcm16: bytes) -> None:
         """Hear someone talking over T2 who isn't loud enough for T2 to notice by itself."""

@@ -73,7 +73,7 @@ static SemaphoreHandle_t s_preroll_lock = NULL;
 /* Streaming & barge-in flags */
 static volatile bool s_streaming = false;
 static volatile bool s_recording = false;
-static volatile bool s_barge_in_voice = true;
+static volatile bool s_barge_in_voice = false;
 #define EAGER_US    (20 * 1000000LL)        /* Listen harder for "Franklin" this long after a conversation */
 static volatile int s_near_miss_pct = 0;
 static volatile bool s_flush_requested = false;
@@ -396,15 +396,11 @@ static void audio_fetch_task(void *arg)
             } else if (wake_hit && (wr != T2_WAKE_NEURAL || voice_playing || st.live_active)) {
                 /* MultiNet and a "maybe" also fire on "frankly", "Frank": stay dark and silent until
                  * Core's Stage-2 agrees. While T2 talks even a sure one is checked first, because its
-                 * own voice can sound like the name: turn down now, stop once Core agrees. Not for a
-                 * "maybe", which is usually T2 itself: a dip for each made it sound choppy.
+                 * own voice can sound like the name: it plays on, and stops once Core agrees (it used to
+                 * turn down meanwhile, and every false alarm sounded choppy).
                  * Mid-conversation the lights are on already, and flashing them for "manufacturer
                  * enclosure" only looked like T2 had stopped listening. */
                 last_wake_us = now_us;
-                if (voice_playing && wr == T2_WAKE_NEURAL && st.volume_pct <= TALK_OVER_MAX_VOL) {
-                    s_wake_dip = true;
-                    apply_dip();
-                }
                 if (s_evt_cb) {
                     s_evt_cb(T2_AUDIO_EVT_WAKE_QUIET, s_cb_ctx);
                 }
@@ -432,7 +428,7 @@ static void audio_fetch_task(void *arg)
                 reply_start_us = now_us;
                 t2_talkover_reset(&s_talkover);
                 /* Someone 5 ft away averages under the detector's usual -60 dBFS floor */
-                s_afe->set_vad_energy_threshold(s_afe_data, TALK_OVER_VAD_DB);
+                if (s_barge_in_voice) s_afe->set_vad_energy_threshold(s_afe_data, TALK_OVER_VAD_DB);
             }
             t2_talk_action_t act = !s_barge_in_voice ? T2_TALK_NONE
                 : s_core_dip_until_us != 0 ? T2_TALK_NONE    /* Core is on it */

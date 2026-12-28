@@ -227,6 +227,63 @@ def apply_gain_pcm16(pcm: bytes, gain_db: float, knee: int = 16384) -> bytes:
     return out.tobytes()
 
 
+class VoiceLevel:
+    """Brings the user's voice to the same loudness wherever they stand.
+
+    From across a room T2 hears them at about -57 dBFS. With a fixed gain that reached the voice model at -39, which it
+    mostly didn't understand: "what time is it?" became "¿cuántos años tienes?" (2026-12-28). The level comes from the
+    loudest speech so far, starting with the "Franklin" that opened the conversation, and stays put while nobody talks,
+    so a silence doesn't bring up the room."""
+    TARGET_DB = -21.0
+    MIN_DB, MAX_DB = 6.0, 36.0
+    ROOM_DB = -36.0             # the room's own noise isn't brought up past this
+    STEP_MS = 32
+    OVER_ROOM_DB = 8.0          # quieter than this over the room's noise isn't the user
+    FALL_DB_S = 6.0             # how fast it forgets a louder voice, while someone quieter talks
+
+    def __init__(self, start_db: float = 30.0):
+        self.gain_db = start_db
+        self._loud: float | None = None
+        self._room: float | None = None
+
+    def _levels(self, pcm: bytes) -> list[float]:
+        step = 32 * self.STEP_MS
+        return [pcm16_dbfs(pcm[i:i + step]) for i in range(0, max(1, len(pcm) - step // 2), step)]
+
+    def _listen(self, pcm: bytes) -> None:
+        for db in self._levels(pcm):
+            if db <= -100.0:
+                continue                                    # digital silence, which T2 sends while it can't listen
+            self._room = db if self._room is None or db < self._room else self._room + 0.001 * (db - self._room)
+            if db < self._room + self.OVER_ROOM_DB:
+                continue
+            if self._loud is None or db > self._loud:
+                self._loud = db if self._loud is None else self._loud + 0.5 * (db - self._loud)     # (a click isn't a voice)
+            else:
+                self._loud -= min(self.FALL_DB_S * self.STEP_MS / 1000, self._loud - db)
+        self._fit()
+
+    def _fit(self) -> None:
+        if self._loud is not None:
+            room = self.ROOM_DB - (self._room if self._room is not None else -96.0)
+            self.gain_db = max(self.MIN_DB, min(self.MAX_DB, room, self.TARGET_DB - self._loud))
+
+    def start(self, pcm: bytes) -> bytes:
+        """The recording with the name in it: all of it gets the gain that fits it."""
+        levels = sorted(db for db in self._levels(pcm) if db > -100.0)
+        if levels:
+            self._room = levels[len(levels) // 10]
+            loud = levels[int(len(levels) * 0.9)]
+            if loud > self._room + self.OVER_ROOM_DB:
+                self._loud = loud
+                self._fit()
+        return apply_gain_pcm16(pcm, self.gain_db)
+
+    def feed(self, pcm: bytes) -> bytes:
+        self._listen(pcm)
+        return apply_gain_pcm16(pcm, self.gain_db)
+
+
 def pcm16_dbfs(pcm: bytes) -> float:
     """RMS level of mono PCM16 in dBFS (-120 for silence)."""
     n = len(pcm) // 2
